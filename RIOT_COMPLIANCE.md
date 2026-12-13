@@ -1,5 +1,7 @@
 # Riot Games Third-Party Application Compliance Dossier — DraftSage
 
+> [Overview](./README.md) · [Architecture](./docs/ARCHITECTURE.md) · [Features & UX](./docs/FEATURES.md) · [LLM Routing & Config](./docs/LLM_ROUTING.md) · [API Reference](./docs/API_REFERENCE.md) · **Riot Compliance**
+
 This document maps every technical design decision in **DraftSage** to Riot Games' official Developer Policies, League of Legends Game-Specific Policies, Legal Jibber Jabber, and the October 6, 2026 Game Memory Access Policy. It is structured to be attached directly to a **Riot Developer Portal** product registration application (Personal Key or Production Key).
 
 ---
