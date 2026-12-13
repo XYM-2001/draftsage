@@ -1,0 +1,434 @@
+import { ArrowDown, ArrowUp, CheckCircle2, RefreshCw, X } from "lucide-react";
+import { useState } from "react";
+import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName } from "../types/draft";
+
+interface SettingsDrawerProps {
+  config: AppConfig;
+  secretsStatus: BootstrapPayload["secrets_status"];
+  providers: ProviderHealth[];
+  onClose: () => void;
+  onSaveConfig: (patch: {
+    riot?: Partial<AppConfig["riot"]>;
+    opgg?: Partial<AppConfig["opgg"]>;
+    lcu?: Partial<AppConfig["lcu"]>;
+    llm?: Partial<AppConfig["llm"]>;
+    notifications?: Partial<AppConfig["notifications"]>;
+    secrets?: Record<string, string>;
+  }) => Promise<void>;
+  onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<void>;
+  onResetProviders: () => Promise<void>;
+}
+
+const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1", "sg2", "tw2", "vn2", "tr1"];
+const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+const GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"];
+const ANTIGRAVITY_MODELS = [
+  "gemini-4-hydrogen-medium",
+  "gemini-4-hydrogen-high",
+  "gemini-4-neon-medium",
+  "gemini-4-carbon-medium",
+];
+
+export function SettingsDrawer({
+  config,
+  secretsStatus,
+  providers,
+  onClose,
+  onSaveConfig,
+  onSyncRiot,
+  onResetProviders,
+}: SettingsDrawerProps) {
+  const [gameName, setGameName] = useState(config.riot.game_name);
+  const [tagLine, setTagLine] = useState(config.riot.tag_line);
+  const [platform, setPlatform] = useState(config.riot.platform);
+  const [role, setRole] = useState<RoleName>(config.riot.preferred_role);
+
+  const [riotApiKey, setRiotApiKey] = useState("");
+  const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [openaiApiKey, setOpenaiApiKey] = useState("");
+
+  const [order, setOrder] = useState<string[]>([...config.llm.provider_order]);
+  const [providerConfigs, setProviderConfigs] = useState(() => ({ ...config.llm.providers }));
+  const [simulateExhausted, setSimulateExhausted] = useState(config.llm.simulate_antigravity_exhausted);
+
+  const [opggUrl, setOpggUrl] = useState(config.opgg.mcp_url);
+  const [opggTier, setOpggTier] = useState(config.opgg.tier);
+  const [autoPush, setAutoPush] = useState(config.notifications.auto_push_on_turn);
+  const [soundAlerts, setSoundAlerts] = useState(config.notifications.sound_alerts);
+
+  const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [feedback, setFeedback] = useState<string>("");
+
+  const moveProvider = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= order.length) return;
+    const next = [...order];
+    [next[index], next[target]] = [next[target], next[index]];
+    setOrder(next);
+  };
+
+  const updateProviderField = (pid: string, field: string, value: unknown) => {
+    setProviderConfigs((prev) => ({
+      ...prev,
+      [pid]: {
+        ...prev[pid],
+        [field]: value,
+      },
+    }));
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setFeedback("");
+    try {
+      const secrets: Record<string, string> = {};
+      if (riotApiKey.trim()) secrets.RIOT_API_KEY = riotApiKey.trim();
+      if (geminiApiKey.trim()) secrets.GEMINI_API_KEY = geminiApiKey.trim();
+      if (openaiApiKey.trim()) secrets.OPENAI_API_KEY = openaiApiKey.trim();
+
+      await onSaveConfig({
+        riot: { game_name: gameName, tag_line: tagLine, platform, preferred_role: role },
+        opgg: { mcp_url: opggUrl, tier: opggTier },
+        llm: {
+          provider_order: order,
+          providers: providerConfigs,
+          simulate_antigravity_exhausted: simulateExhausted,
+        },
+        notifications: {
+          auto_push_on_turn: autoPush,
+          sound_alerts: soundAlerts,
+        },
+        secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
+      });
+      setRiotApiKey("");
+      setGeminiApiKey("");
+      setOpenaiApiKey("");
+      setFeedback("Configuration saved.");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Failed to save settings.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSync = async () => {
+    setSyncing(true);
+    setFeedback("");
+    try {
+      if (riotApiKey.trim()) {
+        await onSaveConfig({ secrets: { RIOT_API_KEY: riotApiKey.trim() } });
+        setRiotApiKey("");
+      }
+      await onSyncRiot(gameName, tagLine, platform, role);
+      setFeedback("Synced Riot match history and champion mastery.");
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "Sync failed.");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const healthById = Object.fromEntries(providers.map((p) => [p.provider_id, p]));
+
+  return (
+    <div className="backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="DraftSage Settings">
+      <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-header">
+          <h2>Configuration &amp; LLM Failover</h2>
+          <button id="close-settings-btn" className="btn btn--ghost btn--icon" onClick={onClose} aria-label="Close settings">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="drawer-body">
+          {feedback && (
+            <div
+              className="status-chip status-chip--live"
+              style={{ borderRadius: 8, padding: "9px 12px", justifyContent: "flex-start" }}
+            >
+              <CheckCircle2 size={14} /> {feedback}
+            </div>
+          )}
+
+          {/* Section 1: Riot Account & API */}
+          <div className="form-section">
+            <h3>Riot ID &amp; Personal Stats (Official Riot API)</h3>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="riot-game-name">Riot Game Name</label>
+                <input
+                  id="riot-game-name"
+                  value={gameName}
+                  onChange={(e) => setGameName(e.target.value)}
+                  placeholder="e.g. Faker"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="riot-tag-line">Tag Line (without #)</label>
+                <input
+                  id="riot-tag-line"
+                  value={tagLine}
+                  onChange={(e) => setTagLine(e.target.value)}
+                  placeholder="e.g. NA1"
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="riot-platform">Platform / Shard</label>
+                <select id="riot-platform" value={platform} onChange={(e) => setPlatform(e.target.value)}>
+                  {PLATFORMS.map((p) => (
+                    <option key={p} value={p}>
+                      {p.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="riot-role">Primary Role</label>
+                <select id="riot-role" value={role} onChange={(e) => setRole(e.target.value as RoleName)}>
+                  {ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="riot-api-key">
+                Riot API Key {secretsStatus.riot_api_key_configured ? "(Configured in runtime)" : "(Optional for Demo Mode)"}
+              </label>
+              <input
+                id="riot-api-key"
+                type="password"
+                value={riotApiKey}
+                onChange={(e) => setRiotApiKey(e.target.value)}
+                placeholder={secretsStatus.riot_api_key_configured ? "•••••••• (leave blank to keep)" : "RGAPI-..."}
+              />
+              <span className="field-hint">
+                Stored in local runtime memory only — never written to git. Get yours at developer.riotgames.com.
+              </span>
+            </div>
+
+            <div>
+              <button id="sync-riot-btn" className="btn" onClick={handleSync} disabled={syncing}>
+                <RefreshCw size={13} /> {syncing ? "Syncing..." : "Sync Match History & Mastery"}
+              </button>
+            </div>
+          </div>
+
+          {/* Section 2: Configurable LLM Failover Chain */}
+          <div className="form-section">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <h3>LLM Provider Failover Chain</h3>
+              <button className="btn btn--ghost" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={onResetProviders}>
+                Reset Cooldowns
+              </button>
+            </div>
+            <p className="comp-note">
+              DraftSage executes providers from top to bottom. When Antigravity quota or your soft token budget is
+              exhausted, it automatically switches to Gemini API (and finally the zero-token statistical engine).
+            </p>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 9,
+                padding: "9px 11px",
+                borderRadius: 8,
+                background: "var(--amber-soft)",
+                border: "1px solid rgba(234,179,8,0.3)",
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                id="sim-exhausted-toggle"
+                type="checkbox"
+                checked={simulateExhausted}
+                onChange={(e) => setSimulateExhausted(e.target.checked)}
+              />
+              <span>
+                <strong>Simulate Antigravity Quota Exhausted</strong> (tests automatic switch to Gemini API)
+              </span>
+            </label>
+
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="gemini-api-key">
+                  Gemini API Key {secretsStatus.gemini_api_key_configured ? "(Configured)" : ""}
+                </label>
+                <input
+                  id="gemini-api-key"
+                  type="password"
+                  value={geminiApiKey}
+                  onChange={(e) => setGeminiApiKey(e.target.value)}
+                  placeholder={secretsStatus.gemini_api_key_configured ? "••••••••" : "AIza... (aistudio.google.com)"}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="openai-api-key">
+                  OpenAI / OpenRouter Key {secretsStatus.openai_api_key_configured ? "(Configured)" : ""}
+                </label>
+                <input
+                  id="openai-api-key"
+                  type="password"
+                  value={openaiApiKey}
+                  onChange={(e) => setOpenaiApiKey(e.target.value)}
+                  placeholder="Optional (not needed for Ollama)"
+                />
+              </div>
+            </div>
+
+            {order.map((pid, idx) => {
+              const pcfg = providerConfigs[pid];
+              const health = healthById[pid];
+              if (!pcfg) return null;
+
+              return (
+                <div key={pid} className="provider-config-card">
+                  <div className="provider-config-head">
+                    <label style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600, fontSize: 13 }}>
+                      <input
+                        type="checkbox"
+                        checked={pcfg.enabled}
+                        onChange={(e) => updateProviderField(pid, "enabled", e.target.checked)}
+                      />
+                      <span>
+                        #{idx + 1} {health?.display_name ?? pid}
+                      </span>
+                    </label>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                      {health && (
+                        <span className={`provider-badge provider-badge--${health.status}`}>{health.status}</span>
+                      )}
+                      <button
+                        className="btn btn--ghost btn--icon"
+                        onClick={() => moveProvider(idx, -1)}
+                        disabled={idx === 0}
+                        title="Move up priority"
+                      >
+                        <ArrowUp size={13} />
+                      </button>
+                      <button
+                        className="btn btn--ghost btn--icon"
+                        onClick={() => moveProvider(idx, 1)}
+                        disabled={idx === order.length - 1}
+                        title="Move down priority"
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {pid !== "statistical_fallback" && (
+                    <div className="form-grid">
+                      <div className="field">
+                        <label>Model</label>
+                        {pid === "gemini_api" ? (
+                          <select
+                            value={pcfg.model}
+                            onChange={(e) => updateProviderField(pid, "model", e.target.value)}
+                          >
+                            {GEMINI_MODELS.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                        ) : pid === "antigravity_cli" ? (
+                          <select
+                            value={pcfg.model}
+                            onChange={(e) => updateProviderField(pid, "model", e.target.value)}
+                          >
+                            {ANTIGRAVITY_MODELS.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input
+                            value={pcfg.model}
+                            onChange={(e) => updateProviderField(pid, "model", e.target.value)}
+                          />
+                        )}
+                      </div>
+
+                      <div className="field">
+                        <label>Soft Token Cap (0 = unlimited)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          step={10000}
+                          value={pcfg.soft_token_budget}
+                          onChange={(e) =>
+                            updateProviderField(pid, "soft_token_budget", Number(e.target.value) || 0)
+                          }
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {pid === "openai_compatible" && (
+                    <div className="field">
+                      <label>Base URL (Ollama / OpenRouter / OpenAI)</label>
+                      <input
+                        value={pcfg.base_url || ""}
+                        onChange={(e) => updateProviderField(pid, "base_url", e.target.value)}
+                        placeholder="http://localhost:11434/v1"
+                      />
+                    </div>
+                  )}
+
+                  {health?.quota_note && <span className="field-hint">{health.quota_note}</span>}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Section 3: OP.GG MCP & Auto-Push UX */}
+          <div className="form-section">
+            <h3>OP.GG Official MCP &amp; Turn Notifications</h3>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="opgg-url">OP.GG MCP Endpoint</label>
+                <input id="opgg-url" value={opggUrl} onChange={(e) => setOpggUrl(e.target.value)} />
+              </div>
+              <div className="field">
+                <label htmlFor="opgg-tier">Meta Tier Filter</label>
+                <select id="opgg-tier" value={opggTier} onChange={(e) => setOpggTier(e.target.value)}>
+                  <option value="emerald_plus">Emerald+</option>
+                  <option value="diamond_plus">Diamond+</option>
+                  <option value="master_plus">Master+</option>
+                  <option value="platinum_plus">Platinum+</option>
+                  <option value="all">All Ranks</option>
+                </select>
+              </div>
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input type="checkbox" checked={autoPush} onChange={(e) => setAutoPush(e.target.checked)} />
+              Automatically push recommendations when my Ban or Pick turn starts
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input type="checkbox" checked={soundAlerts} onChange={(e) => setSoundAlerts(e.target.checked)} />
+              Play subtle audio chime on turn push
+            </label>
+          </div>
+        </div>
+
+        <div className="drawer-footer">
+          <button className="btn btn--ghost" onClick={onClose}>
+            Cancel
+          </button>
+          <button id="save-settings-btn" className="btn btn--primary" onClick={handleSave} disabled={saving}>
+            {saving ? "Saving..." : "Save Configuration"}
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}

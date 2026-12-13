@@ -1,0 +1,67 @@
+# DraftSage Configuration Example
+# Copy to `config.yaml` (gitignored) or configure live from the Web UI Settings Drawer.
+
+riot:
+  game_name: ""
+  tag_line: ""
+  platform: "na1"        # na1, euw1, eun1, kr, jp1, br1, la1, la2, oc1, tr1, ru, sg2, tw2, vn2
+  region: "americas"     # americas, europe, asia, sea
+  preferred_role: "MIDDLE"  # TOP, JUNGLE, MIDDLE, BOTTOM, UTILITY
+  match_history_count: 20
+
+opgg:
+  mcp_url: "https://mcp-api.op.gg/mcp"
+  tier: "emerald_plus"
+  cache_ttl_seconds: 21600
+
+lcu:
+  enabled: true
+  lockfile_path: ""      # Auto-detected if empty
+  poll_interval_seconds: 1.5
+
+llm:
+  # Providers are attempted in order. When one runs out of quota, hits rate limits,
+  # or exceeds its configured soft token budget, DraftSage automatically switches
+  # to the next enabled provider and notifies the UI.
+  provider_order:
+    - antigravity_cli
+    - antigravity_sdk
+    - gemini_api
+    - openai_compatible
+    - statistical_fallback
+
+  providers:
+    antigravity_cli:
+      enabled: true
+      model: "gemini-4-hydrogen-medium"
+      soft_token_budget: 150000
+      timeout_seconds: 35
+      cli_binary: "agy"
+
+    antigravity_sdk:
+      enabled: false
+      model: "gemini-3.8-flash"
+      soft_token_budget: 150000
+      use_opgg_mcp_directly: true
+
+    gemini_api:
+      enabled: true
+      model: "gemini-4-hydrogen"
+      soft_token_budget: 500000
+      thinking_level: "low"
+
+    openai_compatible:
+      enabled: false
+      base_url: "http://localhost:11434/v1"
+      model: "qwen2.5:14b"
+      soft_token_budget: 0
+
+    statistical_fallback:
+      enabled: true
+      model: "draftsage-heuristic-v1"
+      soft_token_budget: 0
+
+notifications:
+  auto_push_on_turn: true
+  sound_alerts: true
+  browser_notifications: false

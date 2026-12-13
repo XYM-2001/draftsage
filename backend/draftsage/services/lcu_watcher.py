@@ -1,0 +1,463 @@
+"""Read-only League Client (LCU) watcher with Riot Compliance & Anonymity guards.
+
+Reads the local League Client `lockfile` (zero game memory reading, zero file
+modification, zero write/auto-pick endpoints) and monitors live Champion Select
+state to automatically trigger recommendations the moment it is your turn to
+ban or pick.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import os
+import platform
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal
+
+import httpx
+from pydantic import BaseModel, Field
+
+from draftsage.compliance.policy import (
+    anonymize_champ_select_session,
+    assert_lcu_request_compliant,
+)
+from draftsage.services.ddragon import DataDragonService
+
+logger = logging.getLogger(__name__)
+
+
+class DraftSlot(BaseModel):
+    cell_id: int
+    display_label: str  # "You", "Ally 1..4", "Enemy 1..5" (strictly anonymized!)
+    is_self: bool = False
+    assigned_role: str = ""
+    champion_id: int = 0
+    champion_name: str = ""
+    champion_key: str = ""
+    icon_url: str = ""
+    intent_champion_name: str = ""
+    is_acting_now: bool = False
+    action_type: str = ""  # "ban" | "pick" | ""
+    locked_in: bool = False
+
+
+class BanEntry(BaseModel):
+    champion_id: int = 0
+    champion_name: str = ""
+    champion_key: str = ""
+    icon_url: str = ""
+
+
+class TeamCompSummary(BaseModel):
+    ad_count: int = 0
+    ap_count: int = 0
+    tank_count: int = 0
+    engage_count: int = 0
+    peel_count: int = 0
+    needed_damage_type: str = ""
+    needs_engage: bool = False
+    gap_summary: str = "Early draft — balanced composition options open."
+
+
+class DraftState(BaseModel):
+    source: Literal["lcu", "simulator", "idle"] = "idle"
+    lcu_connected: bool = False
+    gameflow_phase: str = "None"
+    phase: str = "IDLE"  # IDLE, PLANNING, BAN_PICK, FINALIZATION
+    my_side: Literal["blue", "red"] = "blue"
+    local_cell_id: int = 0
+    local_role: str = "MIDDLE"
+    is_my_turn: bool = False
+    turn_action_type: Literal["ban", "pick"] | None = None
+    turn_action_id: int | None = None
+    time_left_ms: int = 0
+    my_team: list[DraftSlot] = Field(default_factory=list)
+    their_team: list[DraftSlot] = Field(default_factory=list)
+    my_bans: list[BanEntry] = Field(default_factory=list)
+    their_bans: list[BanEntry] = Field(default_factory=list)
+    team_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
+    anonymized: bool = True
+    draft_fingerprint: str = ""
+    scenario_name: str = ""
+
+
+@dataclass(frozen=True)
+class LockfileInfo:
+    process_name: str
+    pid: int
+    port: int
+    password: str
+    protocol: str = "https"
+
+    @property
+    def base_url(self) -> str:
+        return f"{self.protocol}://127.0.0.1:{self.port}"
+
+    @property
+    def auth_header(self) -> str:
+        token = base64.b64encode(f"riot:{self.password}".encode("utf-8")).decode("ascii")
+        return f"Basic {token}"
+
+
+_ROLE_NORMALIZE = {
+    "top": "TOP",
+    "jungle": "JUNGLE",
+    "middle": "MIDDLE",
+    "mid": "MIDDLE",
+    "bottom": "BOTTOM",
+    "adc": "BOTTOM",
+    "utility": "UTILITY",
+    "support": "UTILITY",
+}
+
+
+def normalize_role(raw: str | None, default: str = "MIDDLE") -> str:
+    if not raw:
+        return default
+    return _ROLE_NORMALIZE.get(raw.strip().lower(), default)
+
+
+def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
+    """Locate and parse the local League Client `lockfile` (read-only)."""
+    candidates: list[Path] = []
+    if custom_path:
+        candidates.append(Path(custom_path))
+
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        candidates.extend(
+            [
+                Path("C:/Riot Games/League of Legends/lockfile"),
+                Path("D:/Riot Games/League of Legends/lockfile"),
+                Path(os.getenv("LOCALAPPDATA", "")) / "Riot Games/League of Legends/lockfile",
+            ]
+        )
+    elif sys_name == "darwin":
+        candidates.append(
+            Path("/Applications/League of Legends.app/Contents/LoL/lockfile")
+        )
+    else:
+        # Linux / Wine / custom paths
+        candidates.append(Path.home() / "Games/league-of-legends/lockfile")
+
+    for path in candidates:
+        if path.is_file():
+            try:
+                content = path.read_text(encoding="utf-8", errors="ignore").strip()
+                parts = content.split(":")
+                if len(parts) >= 5:
+                    return LockfileInfo(
+                        process_name=parts[0],
+                        pid=int(parts[1]),
+                        port=int(parts[2]),
+                        password=parts[3],
+                        protocol=parts[4] or "https",
+                    )
+            except (OSError, ValueError):
+                continue
+    return None
+
+
+def compute_team_comp(
+    slots: list[DraftSlot], ddragon: DataDragonService
+) -> TeamCompSummary:
+    ad = ap = tanks = engage = peel = 0
+    picked_count = 0
+    for slot in slots:
+        name = slot.champion_name or slot.intent_champion_name
+        if not name:
+            continue
+        info = ddragon.get_by_name(name)
+        if not info:
+            continue
+        picked_count += 1
+        if info.damage_type == "AD":
+            ad += 1
+        elif info.damage_type == "AP":
+            ap += 1
+        elif info.damage_type == "MIXED":
+            ad += 1
+            ap += 1
+        traits = set(info.traits)
+        if "tank" in traits or "frontline" in traits:
+            tanks += 1
+        if "engage" in traits:
+            engage += 1
+        if "peel" in traits or "enchanter" in traits or "anti_dive" in traits:
+            peel += 1
+
+    needed_dmg = ""
+    gaps: list[str] = []
+    if picked_count >= 2:
+        if ap == 0 and ad >= 2:
+            needed_dmg = "AP"
+            gaps.append("Heavy AD draft — prioritize AP magic damage to prevent armor stacking")
+        elif ad == 0 and ap >= 2:
+            needed_dmg = "AD"
+            gaps.append("Heavy AP draft — AD threat prevents enemy MR stacking")
+    needs_engage = picked_count >= 2 and engage == 0
+    if needs_engage:
+        gaps.append("No primary engage tool yet")
+    if picked_count >= 3 and tanks == 0:
+        gaps.append("Squishy frontline — consider tank/bruiser or strong disengage")
+
+    summary_text = "; ".join(gaps) + "." if gaps else "Balanced damage profile and draft flexibility."
+    return TeamCompSummary(
+        ad_count=ad,
+        ap_count=ap,
+        tank_count=tanks,
+        engage_count=engage,
+        peel_count=peel,
+        needed_damage_type=needed_dmg,
+        needs_engage=needs_engage,
+        gap_summary=summary_text,
+    )
+
+
+def parse_champ_select_session(
+    raw_session: dict[str, Any],
+    ddragon: DataDragonService,
+    default_role: str = "MIDDLE",
+    source: Literal["lcu", "simulator"] = "lcu",
+    scenario_name: str = "",
+) -> DraftState:
+    """Anonymize and convert a raw LCU champ-select session into a typed DraftState."""
+    clean = anonymize_champ_select_session(raw_session)
+    local_cell_id = int(clean.get("localPlayerCellId", 0) or 0)
+
+    # Flatten action groups to inspect active turns and bans/picks
+    active_by_cell: dict[int, tuple[str, int]] = {}
+    my_turn = False
+    turn_type: Literal["ban", "pick"] | None = None
+    turn_action_id: int | None = None
+
+    completed_my_bans: list[int] = []
+    completed_their_bans: list[int] = []
+    my_team_cells = {int(m.get("cellId", -1)) for m in clean.get("myTeam", [])}
+
+    for group in clean.get("actions", []):
+        if not isinstance(group, list):
+            continue
+        for action in group:
+            if not isinstance(action, dict):
+                continue
+            actor = int(action.get("actorCellId", -1))
+            atype = str(action.get("type", "")).lower()
+            completed = bool(action.get("completed", False))
+            in_progress = bool(action.get("isInProgress", False))
+            cid = int(action.get("championId", 0) or 0)
+            aid = int(action.get("id", 0) or 0)
+
+            if in_progress and not completed and atype in {"ban", "pick"}:
+                active_by_cell[actor] = (atype, aid)
+                if actor == local_cell_id:
+                    my_turn = True
+                    turn_type = atype  # type: ignore[assignment]
+                    turn_action_id = aid
+
+            if completed and atype == "ban" and cid > 0:
+                if actor in my_team_cells:
+                    completed_my_bans.append(cid)
+                else:
+                    completed_their_bans.append(cid)
+
+    # Also read top-level `bans` field if populated
+    bans_obj = clean.get("bans") or {}
+    my_ban_ids = [int(x) for x in bans_obj.get("myTeamBans", []) if int(x) > 0] or completed_my_bans
+    their_ban_ids = [int(x) for x in bans_obj.get("theirTeamBans", []) if int(x) > 0] or completed_their_bans
+
+    def _to_ban(cid: int) -> BanEntry:
+        info = ddragon.get_by_id(cid)
+        return BanEntry(
+            champion_id=cid,
+            champion_name=info.name if info else f"Champion {cid}",
+            champion_key=info.key if info else str(cid),
+            icon_url=info.icon_url if info else "",
+        )
+
+    local_role = default_role
+
+    def _to_slots(members: list[dict[str, Any]]) -> list[DraftSlot]:
+        nonlocal local_role
+        slots: list[DraftSlot] = []
+        for m in members:
+            cid = int(m.get("championId", 0) or 0)
+            intent_id = int(m.get("championPickIntent", 0) or 0)
+            cell_id = int(m.get("cellId", 0) or 0)
+            role = normalize_role(m.get("assignedPosition"), default="")
+            is_self = bool(m.get("isSelf", False))
+            if is_self and role:
+                local_role = role
+
+            champ = ddragon.get_by_id(cid) if cid > 0 else None
+            intent = ddragon.get_by_id(intent_id) if intent_id > 0 else None
+            acting = active_by_cell.get(cell_id)
+
+            slots.append(
+                DraftSlot(
+                    cell_id=cell_id,
+                    display_label=str(m.get("displayLabel", "Player")),
+                    is_self=is_self,
+                    assigned_role=role,
+                    champion_id=cid,
+                    champion_name=champ.name if champ else "",
+                    champion_key=champ.key if champ else "",
+                    icon_url=champ.icon_url if champ else (intent.icon_url if intent else ""),
+                    intent_champion_name=intent.name if intent else "",
+                    is_acting_now=acting is not None,
+                    action_type=acting[0] if acting else "",
+                    locked_in=cid > 0 and (acting is None or acting[0] != "pick"),
+                )
+            )
+        return slots
+
+    my_slots = _to_slots(clean.get("myTeam", []))
+    their_slots = _to_slots(clean.get("theirTeam", []))
+
+    timer = clean.get("timer") or {}
+    phase = str(timer.get("phase", "BAN_PICK") or "BAN_PICK")
+    time_left = int(timer.get("adjustedTimeLeftInPhase", timer.get("timeLeftInPhase", 0)) or 0)
+    my_side: Literal["blue", "red"] = "blue" if local_cell_id < 5 else "red"
+
+    comp = compute_team_comp(my_slots, ddragon)
+    fingerprint_raw = json.dumps(
+        {
+            "phase": phase,
+            "my_turn": my_turn,
+            "turn_type": turn_type,
+            "turn_action_id": turn_action_id,
+            "my_picks": [s.champion_id for s in my_slots],
+            "their_picks": [s.champion_id for s in their_slots],
+            "my_bans": my_ban_ids,
+            "their_bans": their_ban_ids,
+        },
+        sort_keys=True,
+    )
+    fp = hashlib.sha256(fingerprint_raw.encode("utf-8")).hexdigest()[:16]
+
+    return DraftState(
+        source=source,
+        lcu_connected=(source == "lcu"),
+        gameflow_phase="ChampSelect",
+        phase=phase,
+        my_side=my_side,
+        local_cell_id=local_cell_id,
+        local_role=local_role,
+        is_my_turn=my_turn,
+        turn_action_type=turn_type,
+        turn_action_id=turn_action_id,
+        time_left_ms=time_left,
+        my_team=my_slots,
+        their_team=their_slots,
+        my_bans=[_to_ban(cid) for cid in my_ban_ids],
+        their_bans=[_to_ban(cid) for cid in their_ban_ids],
+        team_comp=comp,
+        anonymized=True,
+        draft_fingerprint=fp,
+        scenario_name=scenario_name,
+    )
+
+
+class ReadOnlyLcuClient:
+    """Read-only HTTP client for local League Client API guarded by Riot compliance checks."""
+
+    def __init__(self, lockfile: LockfileInfo) -> None:
+        self.lockfile = lockfile
+
+    async def get(self, path: str) -> Any:
+        assert_lcu_request_compliant("GET", path)
+        headers = {"Authorization": self.lockfile.auth_header}
+        # League Client uses a local self-signed TLS certificate on 127.0.0.1
+        async with httpx.AsyncClient(verify=False, timeout=4.0) as client:
+            resp = await client.get(f"{self.lockfile.base_url}{path}", headers=headers)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return resp.json()
+
+
+DraftUpdateCallback = Callable[[DraftState, bool], Awaitable[None]]
+
+
+class LcuWatcher:
+    """Background task polling the local League Client read-only endpoints."""
+
+    def __init__(
+        self,
+        ddragon: DataDragonService,
+        on_draft_update: DraftUpdateCallback,
+        lockfile_path: str = "",
+        poll_interval: float = 1.5,
+        default_role: str = "MIDDLE",
+    ) -> None:
+        self.ddragon = ddragon
+        self.on_draft_update = on_draft_update
+        self.lockfile_path = lockfile_path
+        self.poll_interval = poll_interval
+        self.default_role = default_role
+        self._running = False
+        self._task: asyncio.Task[None] | None = None
+        self._last_fingerprint = ""
+        self._last_turn_key = ""
+        self.connected = False
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop(), name="draftsage-lcu-watcher")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _loop(self) -> None:
+        while self._running:
+            try:
+                lockfile = discover_lockfile(self.lockfile_path)
+                if not lockfile:
+                    self.connected = False
+                    await asyncio.sleep(max(self.poll_interval, 2.0))
+                    continue
+
+                client = ReadOnlyLcuClient(lockfile)
+                phase = await client.get("/lol-gameflow/v1/gameflow-phase")
+                self.connected = True
+
+                if phase == "ChampSelect":
+                    raw_session = await client.get("/lol-champ-select/v1/session")
+                    if isinstance(raw_session, dict):
+                        state = parse_champ_select_session(
+                            raw_session,
+                            ddragon=self.ddragon,
+                            default_role=self.default_role,
+                            source="lcu",
+                        )
+                        if state.draft_fingerprint != self._last_fingerprint:
+                            self._last_fingerprint = state.draft_fingerprint
+                            turn_key = (
+                                f"{state.turn_action_type}:{state.turn_action_id}:{state.draft_fingerprint}"
+                                if state.is_my_turn
+                                else ""
+                            )
+                            should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
+                            if should_push:
+                                self._last_turn_key = turn_key
+                            await self.on_draft_update(state, should_push)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.connected = False
+                logger.debug("LCU poll waiting for League Client: %s", exc)
+            await asyncio.sleep(self.poll_interval)

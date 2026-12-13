@@ -1,0 +1,87 @@
+"""End-to-end FastAPI REST & WebSocket integration tests for DraftSage."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from draftsage.api.app import create_app
+from draftsage.config import AppConfig, SecretStore
+
+
+def _make_test_client(tmp_path) -> TestClient:
+    cfg = AppConfig()
+    cfg.lcu.enabled = False
+    cfg.llm.provider_order = ["antigravity_cli", "gemini_api", "statistical_fallback"]
+    cfg.opgg.mcp_url = "http://127.0.0.1:1/offline-test"
+    app = create_app(
+        config=cfg,
+        secrets=SecretStore(),
+        cache_path=tmp_path / "test_cache.db",
+        start_lcu=False,
+    )
+    return TestClient(app)
+
+
+def test_health_bootstrap_and_compliance_endpoint(tmp_path):
+    with _make_test_client(tmp_path) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
+        boot = client.get("/api/bootstrap")
+        assert boot.status_code == 200
+        body = boot.json()
+        assert body["draft_state"]["anonymized"] is True
+        assert len(body["simulator_scenarios"]) >= 3
+        assert "isn't endorsed by Riot Games" in body["legal_disclaimer"]
+
+        comp = client.get("/api/compliance/report")
+        assert comp.status_code == 200
+        report = comp.json()
+        assert report["passed"] is True
+        assert report["passed_count"] == report["total_count"]
+
+
+def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
+    with _make_test_client(tmp_path) as client:
+        with client.websocket_connect("/ws/draft") as ws:
+            init_msg = ws.receive_json()
+            assert init_msg["type"] == "draft_state"
+
+            # Enable simulated Antigravity exhaustion
+            sim_resp = client.post(
+                "/api/providers/simulate-exhaustion",
+                json={"exhausted": True},
+            )
+            assert sim_resp.status_code == 200
+            status_msg = ws.receive_json()
+            assert status_msg["type"] == "provider_status"
+
+            # Jump directly to Mid Pick Turn (Step 2) -> must auto-push recommendation & failover event!
+            step_resp = client.post(
+                "/api/simulator/select",
+                json={"scenario_id": "mid_ranked_draft", "step_index": 2, "auto_recommend": True},
+            )
+            assert step_resp.status_code == 200
+            payload = step_resp.json()
+            rec = payload["latest_recommendation"]
+            assert rec is not None
+            assert rec["turn_type"] == "pick"
+            assert rec["auto_pushed"] is True
+            assert len(rec["recommendations"]) >= 3
+            assert any(
+                evt["from_provider"] == "antigravity_cli"
+                and evt["reason"] == "simulated_quota_exhausted"
+                for evt in rec["failover_events"]
+            )
+
+            # Drain WS events to verify live push arrived
+            seen_types = set()
+            for _ in range(6):
+                msg = ws.receive_json()
+                seen_types.add(msg["type"])
+                if "recommendation_pushed" in seen_types and "provider_failover" in seen_types:
+                    break
+            assert "draft_state" in seen_types
+            assert "provider_failover" in seen_types
+            assert "recommendation_pushed" in seen_types

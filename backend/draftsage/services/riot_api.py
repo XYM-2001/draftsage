@@ -1,0 +1,436 @@
+"""Official Riot Games REST API client for personal Match History & Champion Mastery.
+
+Riot Compliance Highlights:
+- Uses ACCOUNT-V1 (`by-riot-id`) + PUUID-based endpoints exclusively (zero deprecated `by-name`).
+- Strictly fetches the authenticated/configured user's own history (never scouts hidden lobby teammates).
+- Excludes Custom games (requires RSO), Arena (no augment win rates), and Brawl queues.
+- Respects HTTP 429 `Retry-After` and caches results in local SQLite to minimize API load.
+- API key is read only from SecretStore / environment variables (never hardcoded).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import defaultdict
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from pydantic import BaseModel, Field
+
+from draftsage.compliance.policy import (
+    EXCLUDED_QUEUE_IDS,
+    assert_riot_api_path_compliant,
+)
+from draftsage.config import PLATFORM_TO_REGION, SecretStore
+from draftsage.services.cache import SqliteCache
+from draftsage.services.ddragon import DataDragonService
+
+logger = logging.getLogger(__name__)
+
+
+class ChampionMasterySummary(BaseModel):
+    champion_id: int
+    champion_name: str
+    champion_key: str
+    icon_url: str
+    mastery_level: int
+    mastery_points: int
+    last_play_time: int = 0
+
+
+class RecentChampionPerf(BaseModel):
+    champion_id: int
+    champion_name: str
+    champion_key: str
+    icon_url: str
+    games: int
+    wins: int
+    losses: int
+    win_rate: float
+    avg_kills: float
+    avg_deaths: float
+    avg_assists: float
+    kda: float
+    avg_cs_per_min: float
+    primary_role: str
+    recent_streak: str = ""  # e.g. "W3" or "L2"
+
+
+class PlayerProfile(BaseModel):
+    riot_id: str
+    game_name: str
+    tag_line: str
+    platform: str
+    region: str
+    puuid: str
+    primary_role: str = "MIDDLE"
+    total_recent_games: int = 0
+    recent_win_rate: float = 0.0
+    masteries: list[ChampionMasterySummary] = Field(default_factory=list)
+    recent_champions: list[RecentChampionPerf] = Field(default_factory=list)
+    comfort_pool: list[str] = Field(default_factory=list)
+    data_source: str = "riot_api"  # "riot_api" | "riot_api_cached" | "demo_profile"
+    synced_at: float = 0.0
+
+
+class RiotApiError(RuntimeError):
+    """Raised when a Riot API request fails."""
+
+
+class RiotApiClient:
+    """Async Riot Games API client with compliance guards, rate-limit backoff, and caching."""
+
+    def __init__(
+        self,
+        secrets: SecretStore,
+        ddragon: DataDragonService,
+        cache: SqliteCache | None = None,
+    ) -> None:
+        self.secrets = secrets
+        self.ddragon = ddragon
+        self.cache = cache
+
+    async def _get(self, host: str, path: str, params: dict[str, Any] | None = None) -> Any:
+        assert_riot_api_path_compliant(path)
+        api_key = self.secrets.get("RIOT_API_KEY")
+        if not api_key:
+            raise RiotApiError("RIOT_API_KEY is not configured.")
+
+        url = f"https://{host}{path}"
+        headers = {"X-Riot-Token": api_key}
+
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            for attempt in range(3):
+                resp = await client.get(url, headers=headers, params=params)
+                if resp.status_code == 429:
+                    retry_after = float(resp.headers.get("Retry-After", "2"))
+                    wait = min(retry_after, 10.0) * (attempt + 1)
+                    logger.warning("Riot API rate-limited (429); backing off %.1fs.", wait)
+                    await asyncio.sleep(wait)
+                    continue
+                if resp.status_code == 401 or resp.status_code == 403:
+                    raise RiotApiError(
+                        f"Riot API authentication failed (HTTP {resp.status_code}). "
+                        "Verify your RIOT_API_KEY on https://developer.riotgames.com/."
+                    )
+                if resp.status_code == 404:
+                    raise RiotApiError(f"Riot API resource not found: {path}")
+                resp.raise_for_status()
+                return resp.json()
+        raise RiotApiError("Riot API rate limit persisted after retries.")
+
+    async def get_player_profile(
+        self,
+        game_name: str,
+        tag_line: str,
+        platform: str = "na1",
+        preferred_role: str = "MIDDLE",
+        match_count: int = 20,
+        force_refresh: bool = False,
+    ) -> PlayerProfile:
+        """Fetch the user's own Riot profile, champion mastery, and recent match performance."""
+        import time
+
+        plat = platform.lower()
+        region = PLATFORM_TO_REGION.get(plat, "americas")
+        riot_id = f"{game_name}#{tag_line}"
+        cache_key = f"riot:profile:{plat}:{riot_id.lower()}"
+
+        if not force_refresh and self.cache:
+            cached = self.cache.get(cache_key)
+            if cached:
+                profile = PlayerProfile.model_validate(cached)
+                profile.data_source = "riot_api_cached"
+                return profile
+
+        if not self.secrets.has_key("RIOT_API_KEY") or not game_name or not tag_line:
+            return build_demo_player_profile(
+                ddragon=self.ddragon,
+                game_name=game_name or "DraftTester",
+                tag_line=tag_line or "NA1",
+                platform=plat,
+                preferred_role=preferred_role,
+            )
+
+        account_host = f"{region}.api.riotgames.com"
+        platform_host = f"{plat}.api.riotgames.com"
+
+        # 1. ACCOUNT-V1: Resolve Riot ID -> PUUID
+        account = await self._get(
+            account_host,
+            f"/riot/account/v1/accounts/by-riot-id/{quote(game_name)}/{quote(tag_line)}",
+        )
+        puuid = account["puuid"]
+
+        # 2. CHAMPION-MASTERY-V4: Top 20 masteries by PUUID
+        raw_masteries = await self._get(
+            platform_host,
+            f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
+            params={"count": 20},
+        )
+        masteries: list[ChampionMasterySummary] = []
+        for entry in raw_masteries:
+            cid = int(entry["championId"])
+            info = self.ddragon.get_by_id(cid)
+            masteries.append(
+                ChampionMasterySummary(
+                    champion_id=cid,
+                    champion_name=info.name if info else f"Champion {cid}",
+                    champion_key=info.key if info else str(cid),
+                    icon_url=info.icon_url if info else "",
+                    mastery_level=int(entry.get("championLevel", 0)),
+                    mastery_points=int(entry.get("championPoints", 0)),
+                    last_play_time=int(entry.get("lastPlayTime", 0)),
+                )
+            )
+
+        # 3. MATCH-V5: Recent match IDs (Ranked Solo/Duo + Draft; exclude Custom/Arena/Brawl)
+        match_ids = await self._get(
+            account_host,
+            f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
+            params={"start": 0, "count": min(match_count, 25)},
+        )
+
+        champ_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        role_counts: dict[str, int] = defaultdict(int)
+        total_games = 0
+        total_wins = 0
+
+        for match_id in match_ids[:15]:
+            match_cache_key = f"riot:match:{match_id}"
+            match_data = self.cache.get(match_cache_key) if self.cache else None
+            if not match_data:
+                try:
+                    match_data = await self._get(
+                        account_host, f"/lol/match/v5/matches/{match_id}"
+                    )
+                    if self.cache:
+                        self.cache.set(match_cache_key, match_data, ttl_seconds=86400 * 7)
+                except Exception as exc:
+                    logger.debug("Skipping match %s due to fetch error: %s", match_id, exc)
+                    continue
+
+            info_block = match_data.get("info", {})
+            queue_id = int(info_block.get("queueId", 0))
+            if queue_id in EXCLUDED_QUEUE_IDS:
+                continue
+
+            duration_min = max(info_block.get("gameDuration", 1800) / 60.0, 1.0)
+            participants = info_block.get("participants", [])
+            me = next((p for p in participants if p.get("puuid") == puuid), None)
+            if not me:
+                continue
+
+            cid = int(me.get("championId", 0))
+            won = bool(me.get("win", False))
+            role = (me.get("teamPosition") or me.get("individualPosition") or preferred_role).upper()
+            if role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                role = preferred_role
+            role_counts[role] += 1
+            total_games += 1
+            if won:
+                total_wins += 1
+
+            cs = int(me.get("totalMinionsKilled", 0)) + int(me.get("neutralMinionsKilled", 0))
+            champ_buckets[cid].append(
+                {
+                    "win": won,
+                    "kills": int(me.get("kills", 0)),
+                    "deaths": int(me.get("deaths", 0)),
+                    "assists": int(me.get("assists", 0)),
+                    "cs_per_min": cs / duration_min,
+                    "role": role,
+                }
+            )
+
+        recent_champions: list[RecentChampionPerf] = []
+        for cid, games in champ_buckets.items():
+            info = self.ddragon.get_by_id(cid)
+            n = len(games)
+            wins = sum(1 for g in games if g["win"])
+            avg_k = sum(g["kills"] for g in games) / n
+            avg_d = sum(g["deaths"] for g in games) / n
+            avg_a = sum(g["assists"] for g in games) / n
+            kda = (avg_k + avg_a) / max(avg_d, 1.0)
+            avg_cs = sum(g["cs_per_min"] for g in games) / n
+            # Streak from newest match onward
+            first_res = games[0]["win"]
+            streak_len = 0
+            for g in games:
+                if g["win"] == first_res:
+                    streak_len += 1
+                else:
+                    break
+            streak_label = f"{'W' if first_res else 'L'}{streak_len}"
+
+            top_role = max(
+                {g["role"] for g in games},
+                key=lambda r: sum(1 for g in games if g["role"] == r),
+            )
+            recent_champions.append(
+                RecentChampionPerf(
+                    champion_id=cid,
+                    champion_name=info.name if info else f"Champion {cid}",
+                    champion_key=info.key if info else str(cid),
+                    icon_url=info.icon_url if info else "",
+                    games=n,
+                    wins=wins,
+                    losses=n - wins,
+                    win_rate=round((wins / n) * 100.0, 1),
+                    avg_kills=round(avg_k, 1),
+                    avg_deaths=round(avg_d, 1),
+                    avg_assists=round(avg_a, 1),
+                    kda=round(kda, 2),
+                    avg_cs_per_min=round(avg_cs, 1),
+                    primary_role=top_role,
+                    recent_streak=streak_label,
+                )
+            )
+
+        recent_champions.sort(key=lambda c: (c.games, c.win_rate), reverse=True)
+        inferred_role = (
+            max(role_counts.items(), key=lambda kv: kv[1])[0]
+            if role_counts
+            else preferred_role
+        )
+
+        # Build comfort pool from intersection/union of top mastery + recent played
+        comfort_pool: list[str] = []
+        for rc in recent_champions[:6]:
+            if rc.champion_name not in comfort_pool:
+                comfort_pool.append(rc.champion_name)
+        for m in masteries[:6]:
+            if m.champion_name not in comfort_pool:
+                comfort_pool.append(m.champion_name)
+
+        profile = PlayerProfile(
+            riot_id=riot_id,
+            game_name=account.get("gameName", game_name),
+            tag_line=account.get("tagLine", tag_line),
+            platform=plat,
+            region=region,
+            puuid=puuid,
+            primary_role=inferred_role,
+            total_recent_games=total_games,
+            recent_win_rate=round((total_wins / total_games) * 100.0, 1) if total_games else 0.0,
+            masteries=masteries,
+            recent_champions=recent_champions,
+            comfort_pool=comfort_pool[:8],
+            data_source="riot_api",
+            synced_at=time.time(),
+        )
+
+        if self.cache:
+            self.cache.set(cache_key, profile.model_dump(mode="json"), ttl_seconds=900)
+        return profile
+
+
+def build_demo_player_profile(
+    ddragon: DataDragonService,
+    game_name: str = "TacticalMid",
+    tag_line: str = "NA1",
+    platform: str = "na1",
+    preferred_role: str = "MIDDLE",
+) -> PlayerProfile:
+    """Build a realistic sample PlayerProfile for simulator/demo testing without a Riot key."""
+    import time
+
+    role_pools: dict[str, list[tuple[str, int, int, int, int, float, float, float, float, str]]] = {
+        "MIDDLE": [
+            ("Ahri", 18, 284500, 14, 9, 7.8, 3.6, 8.2, 7.4, "W3"),
+            ("Orianna", 14, 196200, 11, 7, 5.4, 3.2, 9.1, 8.2, "W2"),
+            ("Syndra", 12, 162400, 9, 5, 8.1, 4.4, 6.0, 7.9, "W1"),
+            ("Galio", 9, 98700, 6, 4, 4.2, 3.8, 11.4, 6.8, "W2"),
+            ("Vex", 8, 84100, 5, 3, 6.9, 4.1, 7.3, 7.1, "L1"),
+            ("Viktor", 10, 118500, 4, 2, 6.2, 3.9, 6.8, 8.5, "W1"),
+        ],
+        "TOP": [
+            ("Aatrox", 16, 241000, 12, 8, 6.8, 4.2, 5.4, 7.6, "W2"),
+            ("Ornn", 13, 175000, 10, 6, 3.1, 3.4, 10.2, 6.7, "W3"),
+            ("Camille", 11, 149200, 8, 5, 7.2, 4.8, 5.9, 7.8, "L1"),
+            ("Gnar", 9, 105400, 6, 4, 5.0, 3.9, 7.1, 7.5, "W1"),
+            ("Malphite", 8, 88200, 5, 3, 3.4, 4.1, 9.8, 6.2, "W2"),
+        ],
+        "JUNGLE": [
+            ("Lee Sin", 19, 312000, 13, 8, 7.4, 4.1, 8.8, 6.5, "W2"),
+            ("Vi", 13, 168400, 10, 6, 5.9, 4.3, 9.6, 6.2, "W1"),
+            ("Jarvan IV", 11, 142000, 9, 6, 4.8, 4.0, 11.2, 6.0, "W3"),
+            ("Lillia", 10, 124500, 7, 4, 6.4, 3.7, 8.1, 7.4, "L1"),
+            ("Sejuani", 8, 92300, 5, 3, 3.2, 3.5, 11.9, 5.8, "W1"),
+        ],
+        "BOTTOM": [
+            ("Kai'Sa", 17, 265000, 14, 9, 9.4, 4.1, 6.2, 8.3, "W3"),
+            ("Jinx", 15, 212000, 11, 7, 8.2, 3.9, 7.5, 8.6, "W2"),
+            ("Jhin", 12, 164000, 9, 5, 7.5, 3.3, 8.8, 7.8, "W1"),
+            ("Ezreal", 10, 132000, 6, 3, 6.9, 3.8, 6.7, 8.0, "L1"),
+            ("Xayah", 9, 112000, 5, 3, 7.8, 3.6, 6.9, 8.1, "W1"),
+        ],
+        "UTILITY": [
+            ("Thresh", 18, 294000, 13, 8, 2.1, 4.2, 14.8, 1.4, "W2"),
+            ("Nautilus", 14, 189000, 11, 7, 1.9, 5.1, 15.2, 1.3, "W3"),
+            ("Lulu", 12, 158000, 9, 6, 1.4, 3.3, 16.4, 1.1, "W1"),
+            ("Rakan", 10, 126000, 7, 4, 1.8, 3.8, 15.6, 1.2, "L1"),
+            ("Braum", 9, 102000, 6, 4, 1.2, 3.6, 14.9, 1.2, "W2"),
+        ],
+    }
+
+    entries = role_pools.get(preferred_role.upper(), role_pools["MIDDLE"])
+    masteries: list[ChampionMasterySummary] = []
+    recent: list[RecentChampionPerf] = []
+    total_games = 0
+    total_wins = 0
+
+    for name, lvl, pts, games, wins, k, d, a, cs, streak in entries:
+        info = ddragon.get_by_name(name)
+        if not info:
+            continue
+        total_games += games
+        total_wins += wins
+        masteries.append(
+            ChampionMasterySummary(
+                champion_id=info.champion_id,
+                champion_name=info.name,
+                champion_key=info.key,
+                icon_url=info.icon_url,
+                mastery_level=lvl,
+                mastery_points=pts,
+            )
+        )
+        recent.append(
+            RecentChampionPerf(
+                champion_id=info.champion_id,
+                champion_name=info.name,
+                champion_key=info.key,
+                icon_url=info.icon_url,
+                games=games,
+                wins=wins,
+                losses=games - wins,
+                win_rate=round((wins / games) * 100.0, 1),
+                avg_kills=k,
+                avg_deaths=d,
+                avg_assists=a,
+                kda=round((k + a) / max(d, 1.0), 2),
+                avg_cs_per_min=cs,
+                primary_role=preferred_role.upper(),
+                recent_streak=streak,
+            )
+        )
+
+    return PlayerProfile(
+        riot_id=f"{game_name}#{tag_line}",
+        game_name=game_name,
+        tag_line=tag_line,
+        platform=platform.lower(),
+        region=PLATFORM_TO_REGION.get(platform.lower(), "americas"),
+        puuid="demo-local-puuid",
+        primary_role=preferred_role.upper(),
+        total_recent_games=total_games,
+        recent_win_rate=round((total_wins / max(total_games, 1)) * 100.0, 1),
+        masteries=masteries,
+        recent_champions=recent,
+        comfort_pool=[c.champion_name for c in recent],
+        data_source="demo_profile",
+        synced_at=time.time(),
+    )

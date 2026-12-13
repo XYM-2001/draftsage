@@ -1,0 +1,251 @@
+export type RoleName = "TOP" | "JUNGLE" | "MIDDLE" | "BOTTOM" | "UTILITY";
+
+export interface DraftSlot {
+  cell_id: number;
+  display_label: string;
+  is_self: boolean;
+  assigned_role: string;
+  champion_id: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+  intent_champion_name: string;
+  is_acting_now: boolean;
+  action_type: string;
+  locked_in: boolean;
+}
+
+export interface BanEntry {
+  champion_id: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+}
+
+export interface TeamCompSummary {
+  ad_count: number;
+  ap_count: number;
+  tank_count: number;
+  engage_count: number;
+  peel_count: number;
+  needed_damage_type: string;
+  needs_engage: boolean;
+  gap_summary: string;
+}
+
+export interface DraftState {
+  source: "lcu" | "simulator" | "idle";
+  lcu_connected: boolean;
+  gameflow_phase: string;
+  phase: string;
+  my_side: "blue" | "red";
+  local_cell_id: number;
+  local_role: string;
+  is_my_turn: boolean;
+  turn_action_type: "ban" | "pick" | null;
+  turn_action_id: number | null;
+  time_left_ms: number;
+  my_team: DraftSlot[];
+  their_team: DraftSlot[];
+  my_bans: BanEntry[];
+  their_bans: BanEntry[];
+  team_comp: TeamCompSummary;
+  anonymized: boolean;
+  draft_fingerprint: string;
+  scenario_name: string;
+}
+
+export interface ChampionRecommendation {
+  rank: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+  tag: string;
+  confidence_score: number;
+  meta_win_rate: number;
+  matchup_delta: number;
+  personal_win_rate: number | null;
+  personal_games: number;
+  mastery_points: number;
+  rationale: string;
+  synergy_notes: string[];
+  counter_notes: string[];
+  tradeoff: string;
+}
+
+export interface FailoverEvent {
+  timestamp: number;
+  from_provider: string;
+  to_provider: string;
+  reason: string;
+  detail: string;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  thinking_tokens: number;
+  total_tokens: number;
+}
+
+export interface DraftRecommendationResponse {
+  turn_type: "ban" | "pick";
+  strategic_summary: string;
+  team_comp_gap: string;
+  recommendations: ChampionRecommendation[];
+  role: string;
+  provider_used: string;
+  model_used: string;
+  usage: TokenUsage;
+  failover_events: FailoverEvent[];
+  data_sources: Record<string, string>;
+  compliance_verified: boolean;
+  compliance_notes: string[];
+  latency_ms: number;
+  generated_at: number;
+  auto_pushed: boolean;
+}
+
+export interface ProviderHealth {
+  provider_id: string;
+  display_name: string;
+  enabled: boolean;
+  model: string;
+  status: "ready" | "active" | "exhausted" | "unavailable" | "disabled";
+  reason: string;
+  session_tokens_used: number;
+  soft_token_budget: number;
+  requests_served: number;
+  cooldown_remaining_seconds: number;
+  quota_note: string;
+}
+
+export interface ChampionMasterySummary {
+  champion_id: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+  mastery_level: number;
+  mastery_points: number;
+}
+
+export interface RecentChampionPerf {
+  champion_id: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+  games: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  avg_kills: number;
+  avg_deaths: number;
+  avg_assists: number;
+  kda: number;
+  avg_cs_per_min: number;
+  primary_role: string;
+  recent_streak: string;
+}
+
+export interface PlayerProfile {
+  riot_id: string;
+  game_name: string;
+  tag_line: string;
+  platform: string;
+  region: string;
+  puuid: string;
+  primary_role: string;
+  total_recent_games: number;
+  recent_win_rate: number;
+  masteries: ChampionMasterySummary[];
+  recent_champions: RecentChampionPerf[];
+  comfort_pool: string[];
+  data_source: string;
+  synced_at: number;
+}
+
+export interface SimulatorScenario {
+  scenario_id: string;
+  title: string;
+  role: string;
+  description: string;
+  step_count: number;
+}
+
+export interface ProviderConfig {
+  enabled: boolean;
+  model: string;
+  soft_token_budget: number;
+  timeout_seconds: number;
+  cli_binary?: string;
+  base_url?: string;
+  thinking_level?: "minimal" | "low" | "medium" | "high";
+  use_opgg_mcp_directly?: boolean;
+}
+
+export interface AppConfig {
+  riot: {
+    game_name: string;
+    tag_line: string;
+    platform: string;
+    region: string;
+    preferred_role: RoleName;
+    match_history_count: number;
+  };
+  opgg: {
+    mcp_url: string;
+    tier: string;
+    cache_ttl_seconds: number;
+  };
+  lcu: {
+    enabled: boolean;
+    lockfile_path: string;
+    poll_interval_seconds: number;
+  };
+  llm: {
+    provider_order: string[];
+    providers: Record<string, ProviderConfig>;
+    simulate_antigravity_exhausted: boolean;
+  };
+  notifications: {
+    auto_push_on_turn: boolean;
+    sound_alerts: boolean;
+    browser_notifications: boolean;
+  };
+}
+
+export interface ComplianceCheckResult {
+  check_id: string;
+  title: string;
+  category: string;
+  passed: boolean;
+  details: string;
+  reference: string;
+}
+
+export interface ComplianceAuditReport {
+  passed: boolean;
+  passed_count: number;
+  total_count: number;
+  allowed_lcu_endpoints: string[];
+  legal_disclaimer: string;
+  checks: ComplianceCheckResult[];
+}
+
+export interface BootstrapPayload {
+  app: string;
+  version: string;
+  config: AppConfig;
+  secrets_status: {
+    riot_api_key_configured: boolean;
+    gemini_api_key_configured: boolean;
+    openai_api_key_configured: boolean;
+  };
+  providers: ProviderHealth[];
+  failover_history: FailoverEvent[];
+  player_profile: PlayerProfile | null;
+  draft_state: DraftState;
+  latest_recommendation: DraftRecommendationResponse | null;
+  simulator_scenarios: SimulatorScenario[];
+  legal_disclaimer: string;
+}
