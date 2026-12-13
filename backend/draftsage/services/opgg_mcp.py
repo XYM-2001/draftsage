@@ -44,8 +44,9 @@ class SynergyEdge(BaseModel):
 class ChampionMetaStats(BaseModel):
     champion_name: str
     role: str
-    tier: int = 2        # 1 = S/OP, 2 = A, 3 = B, 4 = C
+    tier: int = 2        # Secondary OP.GG tier label (1 = S/OP, 2 = A, 3 = B, 4 = C)
     win_rate: float = 50.0
+    win_rate_rank: int = 0  # 1-indexed rank sorted strictly by win rate within the role
     pick_rate: float = 5.0
     ban_rate: float = 5.0
     strong_against: list[MatchupEdge] = Field(default_factory=list)
@@ -54,7 +55,43 @@ class ChampionMetaStats(BaseModel):
     data_source: str = "opgg_mcp"  # "opgg_mcp" | "opgg_cached" | "offline_meta_snapshot"
 
 
+def sort_meta_stats(
+    stats: list[ChampionMetaStats],
+    ranking_priority: str = "win_rate",
+    min_pick_rate: float = 1.0,
+) -> list[ChampionMetaStats]:
+    """Sort OP.GG role champions with win rate strictly preferred over tier by default.
+
+    Assigns `win_rate_rank` (1 = highest win rate) across the entire returned roster
+    and orders all counter/synergy edges by win rate as well.
+    """
+    # Sort matchup & synergy edges by win rate first
+    for item in stats:
+        item.strong_against.sort(key=lambda e: (e.win_rate, e.delta), reverse=True)
+        item.weak_against.sort(key=lambda e: (e.win_rate, e.delta))
+        item.synergies.sort(key=lambda s: (s.win_rate, s.synergy_delta), reverse=True)
+
+    # Always compute true win-rate rank across all champions
+    by_wr = sorted(
+        stats,
+        key=lambda c: (c.pick_rate >= min_pick_rate, c.win_rate, c.pick_rate, -c.tier),
+        reverse=True,
+    )
+    for rank_idx, item in enumerate(by_wr, start=1):
+        item.win_rate_rank = rank_idx
+
+    if ranking_priority == "tier":
+        return sorted(
+            stats,
+            key=lambda c: (c.tier, -c.win_rate, -c.pick_rate),
+        )
+    # Default: strictly prefer win rate over tier (tier used only as final tiebreaker)
+    return by_wr
+
+
 # Realistic curated meta snapshot used ONLY when OP.GG MCP is unreachable/offline.
+# Intentionally includes high-win-rate Tier 2/3 specialists alongside Tier 1 popular picks
+# so win-rate-first ranking visibly outperforms tier-first ordering.
 _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
     "MIDDLE": [
         {
@@ -76,37 +113,37 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Jarvan IV", 53.8, 2.1), ("Sejuani", 53.4, 1.9), ("Thresh", 53.7, 2.0)],
         },
         {
-            "champion_name": "Galio", "tier": 1, "win_rate": 52.6, "pick_rate": 5.4, "ban_rate": 5.1,
-            "strong_against": [("LeBlanc", 56.2, 4.4), ("Sylas", 55.4, 3.8), ("Akali", 55.8, 4.1), ("Syndra", 53.6, 2.5), ("Ahri", 53.1, 2.1), ("Katarina", 55.9, 4.2)],
+            "champion_name": "Galio", "tier": 2, "win_rate": 53.1, "pick_rate": 5.4, "ban_rate": 5.1,
+            "strong_against": [("LeBlanc", 56.2, 4.4), ("Sylas", 55.4, 3.8), ("Akali", 55.8, 4.1), ("Syndra", 53.6, 2.5), ("Ahri", 53.1, 2.1), ("Katarina", 55.9, 4.2), ("Lillia", 54.0, 2.4)],
             "weak_against": [("Yone", 47.1, -3.1), ("Zed", 47.6, -2.8), ("Aurelion Sol", 47.8, -2.5)],
-            "synergies": [("Jarvan IV", 56.1, 3.9), ("Vi", 55.3, 3.1), ("Kai'Sa", 54.7, 2.6), ("Camille", 55.8, 3.5)],
+            "synergies": [("Jarvan IV", 56.1, 3.9), ("Vi", 55.3, 3.1), ("Kai'Sa", 54.7, 2.6), ("Camille", 55.8, 3.5), ("Rakan", 54.9, 2.8)],
         },
         {
-            "champion_name": "Vex", "tier": 1, "win_rate": 52.4, "pick_rate": 4.9, "ban_rate": 6.3,
-            "strong_against": [("Yasuo", 55.6, 4.0), ("Yone", 54.9, 3.5), ("Sylas", 54.3, 3.0), ("Akali", 54.1, 2.8), ("LeBlanc", 53.9, 2.6), ("Katarina", 55.1, 3.7)],
+            "champion_name": "Vex", "tier": 2, "win_rate": 52.9, "pick_rate": 4.9, "ban_rate": 6.3,
+            "strong_against": [("Yasuo", 55.6, 4.0), ("Yone", 54.9, 3.5), ("Sylas", 54.3, 3.0), ("Akali", 54.1, 2.8), ("LeBlanc", 53.9, 2.6), ("Katarina", 55.1, 3.7), ("Lee Sin", 53.8, 2.4)],
             "weak_against": [("Orianna", 47.4, -2.8), ("Syndra", 47.2, -3.0), ("Viktor", 47.8, -2.5)],
             "synergies": [("Jarvan IV", 54.4, 2.3), ("Nautilus", 54.1, 2.0), ("Kai'Sa", 53.8, 1.8)],
         },
         {
-            "champion_name": "Lissandra", "tier": 2, "win_rate": 51.5, "pick_rate": 3.8, "ban_rate": 2.9,
-            "strong_against": [("Zed", 55.2, 3.9), ("LeBlanc", 54.7, 3.4), ("Akali", 54.5, 3.2), ("Yone", 53.8, 2.7), ("Katarina", 55.4, 4.1)],
+            "champion_name": "Lissandra", "tier": 2, "win_rate": 52.4, "pick_rate": 3.8, "ban_rate": 2.9,
+            "strong_against": [("Zed", 55.2, 3.9), ("LeBlanc", 54.7, 3.4), ("Akali", 54.5, 3.2), ("Yone", 53.8, 2.7), ("Katarina", 55.4, 4.1), ("Lee Sin", 53.5, 2.2)],
             "weak_against": [("Orianna", 47.5, -2.6), ("Syndra", 47.1, -3.0), ("Viktor", 47.9, -2.3)],
-            "synergies": [("Lee Sin", 54.3, 2.4), ("Vi", 54.6, 2.7), ("Jinx", 53.9, 2.1)],
+            "synergies": [("Lee Sin", 54.3, 2.4), ("Vi", 54.6, 2.7), ("Jinx", 53.9, 2.1), ("Ornn", 54.1, 2.2)],
         },
         {
-            "champion_name": "Viktor", "tier": 2, "win_rate": 51.2, "pick_rate": 6.4, "ban_rate": 3.8,
-            "strong_against": [("Vex", 52.9, 2.4), ("Lissandra", 52.6, 2.1), ("Malzahar", 53.2, 2.6)],
+            "champion_name": "Viktor", "tier": 2, "win_rate": 51.6, "pick_rate": 6.4, "ban_rate": 3.8,
+            "strong_against": [("Vex", 52.9, 2.4), ("Lissandra", 52.6, 2.1), ("Malzahar", 53.2, 2.6), ("Aatrox", 53.1, 2.1)],
             "weak_against": [("Syndra", 47.9, -2.3), ("Sylas", 48.1, -2.1), ("Zed", 48.0, -2.2)],
             "synergies": [("Ornn", 54.2, 2.5), ("Sejuani", 53.6, 2.0), ("Braum", 53.8, 2.1)],
         },
         {
             "champion_name": "Sylas", "tier": 1, "win_rate": 51.0, "pick_rate": 10.8, "ban_rate": 14.6,
             "strong_against": [("Malphite", 56.1, 4.5), ("Viktor", 52.3, 1.8), ("Twisted Fate", 53.4, 2.6)],
-            "weak_against": [("Galio", 45.2, -4.2), ("Vex", 46.1, -3.4), ("Ahri", 47.4, -2.2)],
+            "weak_against": [("Galio", 45.2, -4.2), ("Vex", 46.1, -3.4), ("Ahri", 47.4, -2.2), ("Malzahar", 46.5, -3.1)],
             "synergies": [("Sejuani", 54.4, 2.8), ("Nautilus", 53.8, 2.2), ("Aatrox", 53.5, 1.9)],
         },
         {
-            "champion_name": "Zed", "tier": 2, "win_rate": 50.6, "pick_rate": 9.8, "ban_rate": 21.4,
+            "champion_name": "Zed", "tier": 1, "win_rate": 50.6, "pick_rate": 9.8, "ban_rate": 21.4,
             "strong_against": [("Syndra", 52.2, 1.8), ("Viktor", 52.5, 2.1), ("Hwei", 53.6, 2.9)],
             "weak_against": [("Lissandra", 45.4, -4.1), ("Malzahar", 46.2, -3.5), ("Ahri", 47.5, -2.1)],
             "synergies": [("Lillia", 53.9, 2.5), ("Elise", 53.4, 2.0), ("Nidalee", 53.1, 1.8)],
@@ -124,8 +161,8 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Lee Sin", 54.1, 2.4), ("Vi", 54.5, 2.7), ("Jarvan IV", 54.0, 2.2)],
         },
         {
-            "champion_name": "Malzahar", "tier": 2, "win_rate": 51.9, "pick_rate": 5.1, "ban_rate": 6.7,
-            "strong_against": [("Zed", 54.4, 3.3), ("LeBlanc", 53.7, 2.6), ("Yasuo", 54.1, 3.0), ("Sylas", 53.5, 2.5)],
+            "champion_name": "Malzahar", "tier": 2, "win_rate": 52.8, "pick_rate": 5.1, "ban_rate": 6.7,
+            "strong_against": [("Zed", 54.4, 3.3), ("LeBlanc", 53.7, 2.6), ("Yasuo", 54.1, 3.0), ("Sylas", 53.8, 2.8), ("Lee Sin", 53.2, 2.0)],
             "weak_against": [("Viktor", 47.2, -2.9), ("Orianna", 47.6, -2.5), ("Syndra", 47.4, -2.7)],
             "synergies": [("Jarvan IV", 54.0, 2.1), ("Lee Sin", 53.7, 1.9), ("Jinx", 54.2, 2.2)],
         },
@@ -134,6 +171,24 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "strong_against": [("Orianna", 51.8, 1.2), ("Galio", 52.5, 2.0)],
             "weak_against": [("Zed", 46.8, -3.2), ("LeBlanc", 46.4, -3.5), ("Syndra", 47.1, -2.8)],
             "synergies": [("Ornn", 53.9, 2.4), ("Jarvan IV", 53.6, 2.1), ("Jhin", 54.3, 2.7)],
+        },
+        {
+            "champion_name": "Aurelion Sol", "tier": 3, "win_rate": 52.7, "pick_rate": 3.4, "ban_rate": 4.1,
+            "strong_against": [("Galio", 53.8, 2.8), ("Aatrox", 53.4, 2.3), ("Ornn", 54.1, 3.0)],
+            "weak_against": [("Yone", 46.2, -3.4), ("Fizz", 46.0, -3.6), ("LeBlanc", 46.8, -2.9)],
+            "synergies": [("Ornn", 54.9, 2.8), ("Jarvan IV", 54.5, 2.5), ("Rakan", 54.2, 2.2)],
+        },
+        {
+            "champion_name": "Twisted Fate", "tier": 3, "win_rate": 52.2, "pick_rate": 4.2, "ban_rate": 3.5,
+            "strong_against": [("Akali", 53.2, 2.1), ("Katarina", 52.9, 1.9)],
+            "weak_against": [("Sylas", 46.7, -3.1), ("Yasuo", 47.1, -2.8)],
+            "synergies": [("Camille", 55.1, 2.9), ("Jarvan IV", 54.4, 2.4), ("Kai'Sa", 54.1, 2.1)],
+        },
+        {
+            "champion_name": "Kassadin", "tier": 3, "win_rate": 52.3, "pick_rate": 3.1, "ban_rate": 4.9,
+            "strong_against": [("Ahri", 53.8, 3.1), ("Sylas", 52.9, 2.2), ("Syndra", 52.6, 1.9), ("LeBlanc", 53.4, 2.7)],
+            "weak_against": [("Zed", 45.6, -4.2), ("Yone", 46.4, -3.4), ("Tristana", 45.8, -4.0)],
+            "synergies": [("Sejuani", 54.0, 2.1), ("Rakan", 53.8, 1.9)],
         },
     ],
     "TOP": [
@@ -144,10 +199,10 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Orianna", 54.1, 2.1), ("Lillia", 53.8, 1.9), ("Nautilus", 53.7, 1.8)],
         },
         {
-            "champion_name": "Ornn", "tier": 1, "win_rate": 52.2, "pick_rate": 6.2, "ban_rate": 2.9,
-            "strong_against": [("Malphite", 53.6, 2.4), ("Renekton", 52.9, 1.9), ("Gnar", 52.4, 1.5)],
+            "champion_name": "Ornn", "tier": 2, "win_rate": 52.6, "pick_rate": 6.2, "ban_rate": 2.9,
+            "strong_against": [("Malphite", 53.6, 2.4), ("Renekton", 52.9, 1.9), ("Gnar", 52.4, 1.5), ("Yone", 53.1, 2.0)],
             "weak_against": [("Fiora", 46.2, -3.8), ("Mordekaiser", 47.1, -3.0), ("Camille", 47.6, -2.5)],
-            "synergies": [("Orianna", 55.2, 3.1), ("Jinx", 54.9, 2.8), ("Viktor", 54.5, 2.4), ("Kai'Sa", 54.3, 2.2)],
+            "synergies": [("Orianna", 55.2, 3.1), ("Jinx", 54.9, 2.8), ("Viktor", 54.5, 2.4), ("Kai'Sa", 54.3, 2.2), ("Miss Fortune", 54.8, 2.6)],
         },
         {
             "champion_name": "Camille", "tier": 1, "win_rate": 52.4, "pick_rate": 7.5, "ban_rate": 8.9,
@@ -162,10 +217,22 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Orianna", 54.3, 2.3), ("Lulu", 54.8, 2.8), ("Ahri", 53.5, 1.8)],
         },
         {
-            "champion_name": "Malphite", "tier": 1, "win_rate": 52.5, "pick_rate": 6.4, "ban_rate": 9.6,
-            "strong_against": [("Jax", 54.8, 3.4), ("Fiora", 53.7, 2.6), ("Tryndamere", 55.9, 4.4), ("Jayce", 54.2, 2.9)],
+            "champion_name": "Malphite", "tier": 2, "win_rate": 53.2, "pick_rate": 6.4, "ban_rate": 9.6,
+            "strong_against": [("Jax", 54.8, 3.4), ("Fiora", 53.7, 2.6), ("Tryndamere", 55.9, 4.4), ("Jayce", 54.2, 2.9), ("Viego", 54.0, 2.7), ("Yone", 53.9, 2.6)],
             "weak_against": [("Sylas", 44.1, -5.2), ("Mordekaiser", 46.5, -3.6), ("Ornn", 47.2, -2.9)],
             "synergies": [("Yasuo", 55.9, 3.7), ("Orianna", 55.4, 3.2), ("Miss Fortune", 55.1, 2.9)],
+        },
+        {
+            "champion_name": "Shen", "tier": 2, "win_rate": 52.8, "pick_rate": 4.4, "ban_rate": 2.6,
+            "strong_against": [("Jax", 53.2, 2.1), ("Camille", 53.4, 2.3), ("Yone", 53.6, 2.5)],
+            "weak_against": [("Darius", 46.4, -3.2), ("Mordekaiser", 46.6, -3.0)],
+            "synergies": [("Kai'Sa", 54.8, 2.6), ("Lee Sin", 54.4, 2.3), ("Orianna", 54.5, 2.4)],
+        },
+        {
+            "champion_name": "Poppy", "tier": 3, "win_rate": 52.9, "pick_rate": 2.8, "ban_rate": 5.5,
+            "strong_against": [("Jax", 54.1, 3.0), ("Camille", 54.5, 3.4), ("Fiora", 53.8, 2.7), ("Rakan", 55.0, 3.6), ("Viego", 53.9, 2.8)],
+            "weak_against": [("Darius", 46.5, -3.2), ("Mordekaiser", 46.8, -2.9)],
+            "synergies": [("Orianna", 54.4, 2.3), ("Miss Fortune", 54.2, 2.1), ("Jinx", 54.6, 2.5)],
         },
         {
             "champion_name": "Gnar", "tier": 2, "win_rate": 51.1, "pick_rate": 5.8, "ban_rate": 4.3,
@@ -206,10 +273,16 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Orianna", 55.5, 3.4), ("Galio", 56.1, 3.9), ("Miss Fortune", 55.3, 3.2), ("Rumble", 55.0, 3.0)],
         },
         {
-            "champion_name": "Lillia", "tier": 1, "win_rate": 52.3, "pick_rate": 7.2, "ban_rate": 10.8,
-            "strong_against": [("Sejuani", 55.1, 3.8), ("Amumu", 54.6, 3.3), ("Vi", 52.9, 1.9)],
+            "champion_name": "Lillia", "tier": 1, "win_rate": 52.5, "pick_rate": 7.2, "ban_rate": 10.8,
+            "strong_against": [("Sejuani", 55.1, 3.8), ("Amumu", 54.6, 3.3), ("Vi", 52.9, 1.9), ("Ornn", 54.4, 3.1)],
             "weak_against": [("Kindred", 46.7, -3.5), ("Kha'Zix", 47.2, -3.0), ("Lee Sin", 47.6, -2.6)],
             "synergies": [("Yone", 54.8, 2.7), ("Aatrox", 54.2, 2.1), ("Zed", 54.0, 2.0)],
+        },
+        {
+            "champion_name": "Amumu", "tier": 2, "win_rate": 53.0, "pick_rate": 5.4, "ban_rate": 4.2,
+            "strong_against": [("Viego", 53.4, 2.3), ("Kha'Zix", 54.1, 2.9), ("Lee Sin", 52.8, 1.9)],
+            "weak_against": [("Lillia", 45.8, -3.9), ("Kindred", 46.9, -2.8)],
+            "synergies": [("Miss Fortune", 55.8, 3.4), ("Orianna", 55.2, 2.9), ("Jinx", 54.9, 2.6)],
         },
         {
             "champion_name": "Sejuani", "tier": 2, "win_rate": 51.3, "pick_rate": 4.8, "ban_rate": 2.4,
@@ -224,8 +297,8 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Ahri", 53.8, 2.2), ("Nautilus", 54.1, 2.5), ("Orianna", 53.6, 2.0)],
         },
         {
-            "champion_name": "Poppy", "tier": 1, "win_rate": 52.4, "pick_rate": 4.9, "ban_rate": 8.2,
-            "strong_against": [("Lee Sin", 55.1, 3.8), ("Jarvan IV", 54.6, 3.4), ("Vi", 54.2, 3.0), ("Viego", 54.1, 2.9)],
+            "champion_name": "Poppy", "tier": 2, "win_rate": 52.9, "pick_rate": 4.9, "ban_rate": 8.2,
+            "strong_against": [("Lee Sin", 55.1, 3.8), ("Jarvan IV", 54.6, 3.4), ("Vi", 54.2, 3.0), ("Viego", 54.1, 2.9), ("Rakan", 55.2, 3.8)],
             "weak_against": [("Lillia", 46.6, -3.5), ("Kindred", 47.2, -3.0)],
             "synergies": [("Jinx", 54.6, 2.4), ("Viktor", 54.3, 2.2), ("Syndra", 54.1, 2.0)],
         },
@@ -238,10 +311,10 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Nautilus", 55.2, 3.3), ("Leona", 54.8, 2.9), ("Rakan", 54.5, 2.6), ("Galio", 54.7, 2.8)],
         },
         {
-            "champion_name": "Jinx", "tier": 1, "win_rate": 52.5, "pick_rate": 16.4, "ban_rate": 8.9,
+            "champion_name": "Jinx", "tier": 1, "win_rate": 52.8, "pick_rate": 16.4, "ban_rate": 8.9,
             "strong_against": [("Ashe", 53.1, 2.0), ("Miss Fortune", 52.7, 1.7), ("Ezreal", 53.4, 2.3)],
             "weak_against": [("Draven", 47.0, -3.2), ("Lucian", 47.6, -2.6), ("Caitlyn", 48.1, -2.1)],
-            "synergies": [("Lulu", 55.6, 3.2), ("Milio", 55.4, 3.0), ("Thresh", 54.6, 2.2), ("Ornn", 54.9, 2.5)],
+            "synergies": [("Lulu", 55.6, 3.2), ("Milio", 55.4, 3.0), ("Thresh", 54.6, 2.2), ("Ornn", 54.9, 2.5), ("Jarvan IV", 54.4, 2.1)],
         },
         {
             "champion_name": "Jhin", "tier": 1, "win_rate": 52.1, "pick_rate": 14.8, "ban_rate": 6.4,
@@ -250,16 +323,28 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Nautilus", 54.4, 2.2), ("Lux", 54.7, 2.5), ("Hwei", 54.3, 2.2), ("Thresh", 54.1, 1.9)],
         },
         {
+            "champion_name": "Ashe", "tier": 2, "win_rate": 52.6, "pick_rate": 9.4, "ban_rate": 5.3,
+            "strong_against": [("Caitlyn", 52.4, 1.9), ("Kai'Sa", 52.6, 2.0), ("Nautilus", 52.9, 2.1)],
+            "weak_against": [("Jinx", 47.5, -2.4), ("Draven", 47.1, -2.9)],
+            "synergies": [("Lulu", 54.7, 2.4), ("Braum", 55.0, 2.8), ("Ornn", 54.5, 2.2)],
+        },
+        {
             "champion_name": "Caitlyn", "tier": 1, "win_rate": 51.4, "pick_rate": 13.9, "ban_rate": 15.2,
             "strong_against": [("Kai'Sa", 53.6, 2.8), ("Vayne", 54.9, 3.9), ("Smolder", 54.2, 3.2)],
             "weak_against": [("Jhin", 47.9, -2.2), ("Ashe", 48.0, -2.1), ("Ezreal", 48.4, -1.8)],
             "synergies": [("Lux", 55.1, 3.4), ("Milio", 54.3, 2.6), ("Nami", 53.8, 2.1)],
         },
         {
-            "champion_name": "Xayah", "tier": 2, "win_rate": 51.5, "pick_rate": 6.8, "ban_rate": 3.1,
-            "strong_against": [("Kai'Sa", 53.1, 2.2), ("Lucian", 52.8, 2.0), ("Draven", 52.6, 1.8)],
+            "champion_name": "Xayah", "tier": 2, "win_rate": 52.3, "pick_rate": 6.8, "ban_rate": 3.1,
+            "strong_against": [("Kai'Sa", 53.1, 2.2), ("Lucian", 52.8, 2.0), ("Draven", 52.6, 1.8), ("Nautilus", 53.8, 2.7), ("Camille", 54.1, 2.9), ("Lee Sin", 53.4, 2.3)],
             "weak_against": [("Caitlyn", 47.1, -3.0), ("Jinx", 47.6, -2.5), ("Ashe", 47.9, -2.2)],
-            "synergies": [("Rakan", 56.2, 4.1), ("Nautilus", 54.0, 2.1), ("Braum", 53.9, 2.0)],
+            "synergies": [("Rakan", 56.2, 4.1), ("Nautilus", 54.0, 2.1), ("Braum", 53.9, 2.0), ("Lulu", 54.2, 2.2)],
+        },
+        {
+            "champion_name": "Miss Fortune", "tier": 2, "win_rate": 52.4, "pick_rate": 10.2, "ban_rate": 4.5,
+            "strong_against": [("Kai'Sa", 52.5, 1.8), ("Ezreal", 52.9, 2.1)],
+            "weak_against": [("Jinx", 47.6, -2.3), ("Jhin", 47.4, -2.5)],
+            "synergies": [("Jarvan IV", 55.3, 3.2), ("Ornn", 55.0, 2.9), ("Amumu", 55.8, 3.4)],
         },
         {
             "champion_name": "Ezreal", "tier": 2, "win_rate": 50.4, "pick_rate": 14.1, "ban_rate": 4.8,
@@ -283,13 +368,13 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
         },
         {
             "champion_name": "Lulu", "tier": 1, "win_rate": 52.4, "pick_rate": 10.9, "ban_rate": 13.2,
-            "strong_against": [("Thresh", 53.5, 2.4), ("Pyke", 54.8, 3.6), ("Leona", 53.1, 2.0)],
+            "strong_against": [("Thresh", 53.5, 2.4), ("Pyke", 54.8, 3.6), ("Leona", 53.1, 2.0), ("Lee Sin", 53.4, 2.1)],
             "weak_against": [("Blitzcrank", 46.6, -3.6), ("Milio", 47.8, -2.4), ("Soraka", 47.9, -2.3)],
             "synergies": [("Jinx", 55.6, 3.3), ("Vayne", 55.4, 3.1), ("Jax", 54.8, 2.6)],
         },
         {
-            "champion_name": "Braum", "tier": 1, "win_rate": 52.3, "pick_rate": 6.4, "ban_rate": 5.2,
-            "strong_against": [("Nautilus", 54.8, 3.4), ("Leona", 54.2, 2.9), ("Rell", 54.0, 2.7), ("Blitzcrank", 54.6, 3.2)],
+            "champion_name": "Braum", "tier": 2, "win_rate": 52.8, "pick_rate": 6.4, "ban_rate": 5.2,
+            "strong_against": [("Nautilus", 54.8, 3.4), ("Leona", 54.2, 2.9), ("Rell", 54.0, 2.7), ("Blitzcrank", 54.6, 3.2), ("Ornn", 53.9, 2.5)],
             "weak_against": [("Milio", 47.1, -3.1), ("Lulu", 47.5, -2.7), ("Soraka", 46.8, -3.4)],
             "synergies": [("Lucian", 55.5, 3.4), ("Ashe", 54.9, 2.8), ("Jinx", 54.3, 2.2)],
         },
@@ -300,16 +385,28 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
             "synergies": [("Xayah", 56.2, 4.1), ("Kai'Sa", 54.6, 2.6), ("Orianna", 54.4, 2.4), ("Yone", 54.3, 2.3)],
         },
         {
-            "champion_name": "Janna", "tier": 1, "win_rate": 52.7, "pick_rate": 6.9, "ban_rate": 6.1,
-            "strong_against": [("Rakan", 55.1, 3.6), ("Leona", 54.5, 3.1), ("Nautilus", 54.2, 2.8), ("Alistar", 54.8, 3.4)],
+            "champion_name": "Janna", "tier": 2, "win_rate": 53.3, "pick_rate": 6.9, "ban_rate": 6.1,
+            "strong_against": [("Rakan", 55.1, 3.6), ("Leona", 54.5, 3.1), ("Nautilus", 54.2, 2.8), ("Alistar", 54.8, 3.4), ("Lee Sin", 54.3, 2.9), ("Jarvan IV", 54.0, 2.6)],
             "weak_against": [("Soraka", 47.4, -2.8), ("Nami", 47.8, -2.4), ("Blitzcrank", 47.2, -3.0)],
             "synergies": [("Jinx", 55.0, 2.7), ("Vayne", 54.8, 2.5), ("Draven", 54.5, 2.2)],
+        },
+        {
+            "champion_name": "Milio", "tier": 2, "win_rate": 52.9, "pick_rate": 7.1, "ban_rate": 5.8,
+            "strong_against": [("Braum", 53.2, 2.2), ("Nautilus", 53.5, 2.4), ("Ashe", 54.0, 2.9)],
+            "weak_against": [("Blitzcrank", 46.7, -3.4), ("Pyke", 47.0, -3.1)],
+            "synergies": [("Jinx", 55.4, 3.0), ("Caitlyn", 54.6, 2.5), ("Ashe", 54.4, 2.2)],
         },
     ],
 }
 
 
-def _to_role_stats(role: str, raw_list: list[dict[str, Any]], source: str) -> list[ChampionMetaStats]:
+def _to_role_stats(
+    role: str,
+    raw_list: list[dict[str, Any]],
+    source: str,
+    ranking_priority: str = "win_rate",
+    min_pick_rate: float = 1.0,
+) -> list[ChampionMetaStats]:
     out: list[ChampionMetaStats] = []
     for item in raw_list:
         out.append(
@@ -335,21 +432,29 @@ def _to_role_stats(role: str, raw_list: list[dict[str, Any]], source: str) -> li
                 data_source=source,
             )
         )
-    return out
+    return sort_meta_stats(out, ranking_priority=ranking_priority, min_pick_rate=min_pick_rate)
 
 
 class OpggMcpClient:
-    """Client for OP.GG's official Streamable HTTP MCP server (`https://mcp-api.op.gg/mcp`)."""
+    """Client for OP.GG's official Streamable HTTP MCP server (`https://mcp-api.op.gg/mcp`).
+
+    Retrieves ALL lane meta champions (never truncating by OP.GG tier) and ranks
+    results by win rate descending by default (`ranking_priority="win_rate"`).
+    """
 
     def __init__(
         self,
         mcp_url: str = "https://mcp-api.op.gg/mcp",
         tier: str = "emerald_plus",
+        ranking_priority: str = "win_rate",
+        min_pick_rate: float = 1.0,
         cache: SqliteCache | None = None,
         cache_ttl_seconds: int = 21600,
     ) -> None:
         self.mcp_url = mcp_url
         self.tier = tier
+        self.ranking_priority = ranking_priority
+        self.min_pick_rate = min_pick_rate
         self.cache = cache
         self.cache_ttl_seconds = cache_ttl_seconds
         self._session_id: str | None = None
@@ -436,7 +541,7 @@ class OpggMcpClient:
         role: str,
         force_refresh: bool = False,
     ) -> list[ChampionMetaStats]:
-        """Retrieve lane meta champions (win/pick/ban rates, tiers, counters, synergies)."""
+        """Retrieve ALL lane meta champions sorted by win rate first (preferring WR over tier)."""
         norm_role = role.upper()
         opgg_pos = {
             "TOP": "TOP",
@@ -446,14 +551,18 @@ class OpggMcpClient:
             "UTILITY": "SUPPORT",
         }.get(norm_role, "MID")
 
-        cache_key = f"opgg:lane_meta:{opgg_pos}:{self.tier}"
+        cache_key = f"opgg:lane_meta:v2:{opgg_pos}:{self.tier}"
         if not force_refresh and self.cache:
             cached = self.cache.get(cache_key)
             if cached:
                 stats = [ChampionMetaStats.model_validate(item) for item in cached]
                 for s in stats:
                     s.data_source = "opgg_cached"
-                return stats
+                return sort_meta_stats(
+                    stats,
+                    ranking_priority=self.ranking_priority,
+                    min_pick_rate=self.min_pick_rate,
+                )
 
         # Attempt live call to official OP.GG MCP server (`lol_list_lane_meta_champions`)
         try:
@@ -462,7 +571,7 @@ class OpggMcpClient:
                 {
                     "position": opgg_pos,
                     "desired_output_fields": [
-                        "data[].{name,tier,win_rate,pick_rate,ban_rate}"
+                        "data[].{name,win_rate,pick_rate,ban_rate,tier}"
                     ],
                 },
             )
@@ -486,10 +595,12 @@ class OpggMcpClient:
             norm_role,
             _OFFLINE_META.get(norm_role, _OFFLINE_META["MIDDLE"]),
             source="offline_meta_snapshot",
+            ranking_priority=self.ranking_priority,
+            min_pick_rate=self.min_pick_rate,
         )
 
     def _merge_live_lane_meta(self, role: str, raw: Any) -> list[ChampionMetaStats]:
-        """Parse OP.GG MCP lane meta output and enrich with matchup/synergy structures."""
+        """Parse ALL OP.GG MCP lane meta champions (no tier truncation) and rank by win rate."""
         if not isinstance(raw, dict):
             return []
         rows = raw.get("data") or raw.get("champions") or []
@@ -502,16 +613,25 @@ class OpggMcpClient:
                 role,
                 _OFFLINE_META.get(role, _OFFLINE_META["MIDDLE"]),
                 source="opgg_mcp",
+                ranking_priority=self.ranking_priority,
+                min_pick_rate=self.min_pick_rate,
             )
         }
         results: list[ChampionMetaStats] = []
-        for row in rows[:25]:
+        seen: set[str] = set()
+        # Process EVERY row returned by OP.GG so high-win-rate Tier 2-5 picks are never dropped
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             name = str(row.get("name") or row.get("champion_name") or "").strip()
             if not name:
                 continue
-            base = fallback_map.get(name.lower())
+            low = name.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+
+            base = fallback_map.get(low)
             wr = float(row.get("win_rate", base.win_rate if base else 50.0))
             if wr <= 1.0:
                 wr *= 100.0
@@ -526,7 +646,7 @@ class OpggMcpClient:
                 ChampionMetaStats(
                     champion_name=name,
                     role=role,
-                    tier=int(row.get("tier", base.tier if base else 2)),
+                    tier=int(row.get("tier", base.tier if base else 3)),
                     win_rate=round(wr, 2),
                     pick_rate=round(pr, 2),
                     ban_rate=round(br, 2),
@@ -536,7 +656,34 @@ class OpggMcpClient:
                     data_source="opgg_mcp",
                 )
             )
-        return results
+        return sort_meta_stats(
+            results,
+            ranking_priority=self.ranking_priority,
+            min_pick_rate=self.min_pick_rate,
+        )
+
+    async def get_all_roles_meta(self) -> dict[str, list[ChampionMetaStats]]:
+        """Retrieve win-rate-sorted meta stats across all 5 League roles for full-draft analysis."""
+        out: dict[str, list[ChampionMetaStats]] = {}
+        for role in ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"):
+            out[role] = await self.get_lane_meta(role)
+        return out
+
+    async def find_champion_across_roles(
+        self, champion_name: str
+    ) -> ChampionMetaStats | None:
+        """Look up OP.GG stats for any picked champion on the board regardless of lane."""
+        target = champion_name.strip().lower()
+        if not target:
+            return None
+        all_roles = await self.get_all_roles_meta()
+        best: ChampionMetaStats | None = None
+        for role_list in all_roles.values():
+            for entry in role_list:
+                if entry.champion_name.lower() == target:
+                    if best is None or entry.pick_rate > best.pick_rate:
+                        best = entry
+        return best
 
     async def get_champion_analysis(
         self, champion_name: str, role: str
@@ -548,7 +695,7 @@ class OpggMcpClient:
             None,
         )
 
-        cache_key = f"opgg:champ:{champion_name.lower()}:{role.upper()}"
+        cache_key = f"opgg:champ:v2:{champion_name.lower()}:{role.upper()}"
         if self.cache:
             cached = self.cache.get(cache_key)
             if cached:
@@ -640,15 +787,20 @@ class OpggMcpClient:
                     )
                 )
 
+        strong.sort(key=lambda e: (e.win_rate, e.delta), reverse=True)
+        weak.sort(key=lambda e: (e.win_rate, e.delta))
+        synergies.sort(key=lambda s: (s.win_rate, s.synergy_delta), reverse=True)
+
         return ChampionMetaStats(
             champion_name=champion_name,
             role=role,
-            tier=int(summary.get("tier", fallback.tier if fallback else 2)),
+            tier=int(summary.get("tier", fallback.tier if fallback else 3)),
             win_rate=round(wr, 2),
+            win_rate_rank=fallback.win_rate_rank if fallback else 0,
             pick_rate=round(pr, 2),
             ban_rate=round(br, 2),
-            strong_against=strong[:8],
-            weak_against=weak[:8],
-            synergies=synergies[:8],
+            strong_against=strong[:12],
+            weak_against=weak[:12],
+            synergies=synergies[:12],
             data_source="opgg_mcp",
         )

@@ -36,7 +36,12 @@ from draftsage.llm.schemas import DraftRecommendationResponse, FailoverEvent
 from draftsage.services.cache import SqliteCache
 from draftsage.services.ddragon import DataDragonService
 from draftsage.services.draft_simulator import DraftSimulator
-from draftsage.services.lcu_watcher import DraftState, LcuWatcher
+from draftsage.services.lcu_watcher import (
+    BanEntry,
+    DraftState,
+    LcuWatcher,
+    compute_team_comp,
+)
 from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
 
@@ -87,6 +92,8 @@ class AppStateContainer:
         self.opgg = OpggMcpClient(
             mcp_url=self.config.opgg.mcp_url,
             tier=self.config.opgg.tier,
+            ranking_priority=self.config.opgg.ranking_priority,
+            min_pick_rate=self.config.opgg.min_pick_rate,
             cache=self.cache,
             cache_ttl_seconds=self.config.opgg.cache_ttl_seconds,
         )
@@ -216,6 +223,26 @@ class ProviderOrderRequest(BaseModel):
     provider_order: list[str] = Field(min_length=1)
 
 
+class BoardSlotEditRequest(BaseModel):
+    team: str = Field(pattern="^(my|their)$")
+    cell_id: int
+    champion_name: str = ""
+    as_hover: bool = False
+    auto_recommend: bool = True
+
+
+class BoardBanEditRequest(BaseModel):
+    team: str = Field(pattern="^(my|their)$")
+    champion_name: str
+    action: str = Field(default="add", pattern="^(add|remove)$")
+    auto_recommend: bool = True
+
+
+class RoleSwitchRequest(BaseModel):
+    role: str
+    auto_recommend: bool = True
+
+
 def create_app(
     config: AppConfig | None = None,
     secrets: SecretStore | None = None,
@@ -314,6 +341,8 @@ def create_app(
 
         state.opgg.mcp_url = state.config.opgg.mcp_url
         state.opgg.tier = state.config.opgg.tier
+        state.opgg.ranking_priority = state.config.opgg.ranking_priority
+        state.opgg.min_pick_rate = state.config.opgg.min_pick_rate
         state.router.config = state.config
         state.router.rebuild_providers()
 
@@ -417,6 +446,166 @@ def create_app(
             auto_pushed=False,
         )
         return rec.model_dump(mode="json")
+
+    @app.post("/api/draft/role")
+    async def switch_role(req: RoleSwitchRequest) -> dict[str, Any]:
+        norm = req.role.strip().upper()
+        if norm not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+            raise HTTPException(status_code=400, detail=f"Invalid role: {req.role}")
+        draft = state.current_draft.model_copy(deep=True)
+        draft.local_role = norm
+        for slot in draft.my_team:
+            if slot.is_self:
+                slot.assigned_role = norm
+        if state.current_profile and state.current_profile.data_source == "demo_profile":
+            state.current_profile = await state.riot.get_player_profile(
+                game_name=state.current_profile.game_name,
+                tag_line=state.current_profile.tag_line,
+                platform=state.current_profile.platform,
+                preferred_role=norm,
+            )
+            await state.ws_manager.broadcast(
+                "player_profile", state.current_profile.model_dump(mode="json")
+            )
+        await state._handle_draft_update(draft, auto_push=req.auto_recommend)
+        return {
+            "draft_state": state.current_draft.model_dump(mode="json"),
+            "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
+            if state.latest_recommendation
+            else None,
+        }
+
+    @app.post("/api/draft/board/slot")
+    async def edit_board_slot(req: BoardSlotEditRequest) -> dict[str, Any]:
+        """Interactive simulator/sandbox board editor: modify any of the 10 team picks and re-evaluate."""
+        if state.current_draft.source == "lcu":
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot manually edit board slots while connected to a live read-only LCU session.",
+            )
+        draft = state.current_draft.model_copy(deep=True)
+        slots = draft.my_team if req.team == "my" else draft.their_team
+        target = next((s for s in slots if s.cell_id == req.cell_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"Slot cell_id={req.cell_id} not found.")
+
+        cname = req.champion_name.strip()
+        if not cname:
+            target.champion_id = 0
+            target.champion_name = ""
+            target.champion_key = ""
+            target.icon_url = ""
+            target.intent_champion_name = ""
+            target.locked_in = False
+        else:
+            info = state.ddragon.get_by_name(cname)
+            if not info:
+                raise HTTPException(status_code=404, detail=f"Unknown champion: {cname}")
+            if req.as_hover:
+                target.champion_id = 0
+                target.champion_name = ""
+                target.champion_key = info.key
+                target.icon_url = info.icon_url
+                target.intent_champion_name = info.name
+                target.locked_in = False
+            else:
+                target.champion_id = info.champion_id
+                target.champion_name = info.name
+                target.champion_key = info.key
+                target.icon_url = info.icon_url
+                target.intent_champion_name = ""
+                target.locked_in = True
+
+        draft.team_comp = compute_team_comp(draft.my_team, state.ddragon, is_enemy=False)
+        draft.enemy_comp = compute_team_comp(draft.their_team, state.ddragon, is_enemy=True)
+        await state._handle_draft_update(draft, auto_push=req.auto_recommend)
+        return {
+            "draft_state": state.current_draft.model_dump(mode="json"),
+            "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
+            if state.latest_recommendation
+            else None,
+        }
+
+    @app.post("/api/draft/board/ban")
+    async def edit_board_ban(req: BoardBanEditRequest) -> dict[str, Any]:
+        """Interactive simulator/sandbox ban editor: add or remove any champion ban and re-evaluate."""
+        if state.current_draft.source == "lcu":
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot manually edit bans while connected to a live read-only LCU session.",
+            )
+        draft = state.current_draft.model_copy(deep=True)
+        ban_list = draft.my_bans if req.team == "my" else draft.their_bans
+        info = state.ddragon.get_by_name(req.champion_name)
+        if not info:
+            raise HTTPException(status_code=404, detail=f"Unknown champion: {req.champion_name}")
+
+        if req.action == "remove":
+            ban_list[:] = [b for b in ban_list if b.champion_name.lower() != info.name.lower()]
+        else:
+            already = any(b.champion_name.lower() == info.name.lower() for b in (*draft.my_bans, *draft.their_bans))
+            if not already:
+                if len(ban_list) >= 5:
+                    ban_list.pop(0)
+                ban_list.append(
+                    BanEntry(
+                        champion_id=info.champion_id,
+                        champion_name=info.name,
+                        champion_key=info.key,
+                        icon_url=info.icon_url,
+                    )
+                )
+
+        await state._handle_draft_update(draft, auto_push=req.auto_recommend)
+        return {
+            "draft_state": state.current_draft.model_dump(mode="json"),
+            "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
+            if state.latest_recommendation
+            else None,
+        }
+
+    @app.get("/api/opgg/meta")
+    async def get_opgg_meta(role: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        """Return OP.GG role champion statistics sorted by win rate first (preferring WR over tier)."""
+        target_role = (role or state.current_draft.local_role or state.config.riot.preferred_role).upper()
+        stats = await state.opgg.get_lane_meta(target_role, force_refresh=force_refresh)
+
+        recent_map = (
+            {c.champion_name.lower(): c for c in state.current_profile.recent_champions}
+            if state.current_profile
+            else {}
+        )
+        mastery_map = (
+            {m.champion_name.lower(): m for m in state.current_profile.masteries}
+            if state.current_profile
+            else {}
+        )
+
+        rows = []
+        for s in stats:
+            info = state.ddragon.get_by_name(s.champion_name)
+            low = s.champion_name.lower()
+            rc = recent_map.get(low)
+            ms = mastery_map.get(low)
+            rows.append(
+                {
+                    **s.model_dump(mode="json"),
+                    "champion_key": info.key if info else "",
+                    "icon_url": info.icon_url if info else "",
+                    "damage_type": info.damage_type if info else "",
+                    "personal_win_rate": rc.win_rate if rc else None,
+                    "personal_games": rc.games if rc else 0,
+                    "mastery_points": ms.mastery_points if ms else 0,
+                }
+            )
+        return {
+            "role": target_role,
+            "ranking_priority": state.opgg.ranking_priority,
+            "min_pick_rate": state.opgg.min_pick_rate,
+            "tier_filter": state.opgg.tier,
+            "count": len(rows),
+            "champions": rows,
+        }
 
     @app.get("/api/simulator/scenarios")
     async def list_scenarios() -> dict[str, Any]:

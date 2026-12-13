@@ -28,8 +28,13 @@ export interface TeamCompSummary {
   tank_count: number;
   engage_count: number;
   peel_count: number;
+  dive_count: number;
+  assassin_count: number;
+  poke_count: number;
+  picked_count: number;
   needed_damage_type: string;
   needs_engage: boolean;
+  threat_tags: string[];
   gap_summary: string;
 }
 
@@ -50,6 +55,7 @@ export interface DraftState {
   my_bans: BanEntry[];
   their_bans: BanEntry[];
   team_comp: TeamCompSummary;
+  enemy_comp: TeamCompSummary;
   anonymized: boolean;
   draft_fingerprint: string;
   scenario_name: string;
@@ -63,6 +69,8 @@ export interface ChampionRecommendation {
   tag: string;
   confidence_score: number;
   meta_win_rate: number;
+  win_rate_rank: number;
+  opgg_tier: number;
   matchup_delta: number;
   personal_win_rate: number | null;
   personal_games: number;
@@ -99,11 +107,58 @@ export interface DraftRecommendationResponse {
   usage: TokenUsage;
   failover_events: FailoverEvent[];
   data_sources: Record<string, string>;
+  opgg_ranking_priority: "win_rate" | "tier" | string;
+  evaluated_candidates_count: number;
+  board_picks_considered: {
+    allies_locked?: string[];
+    allies_hovered?: string[];
+    enemies_revealed?: string[];
+    bans?: string[];
+  };
   compliance_verified: boolean;
   compliance_notes: string[];
   latency_ms: number;
   generated_at: number;
   auto_pushed: boolean;
+}
+
+export interface OpggMetaEntry {
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+  damage_type: string;
+  role: string;
+  tier: number;
+  win_rate: number;
+  win_rate_rank: number;
+  pick_rate: number;
+  ban_rate: number;
+  strong_against: { opponent: string; win_rate: number; delta: number; games: number }[];
+  weak_against: { opponent: string; win_rate: number; delta: number; games: number }[];
+  synergies: { ally: string; win_rate: number; synergy_delta: number }[];
+  personal_win_rate: number | null;
+  personal_games: number;
+  mastery_points: number;
+  data_source: string;
+}
+
+export interface OpggMetaResponse {
+  role: string;
+  ranking_priority: "win_rate" | "tier" | string;
+  min_pick_rate: number;
+  tier_filter: string;
+  count: number;
+  champions: OpggMetaEntry[];
+}
+
+export interface ChampionCatalogItem {
+  champion_id: number;
+  key: string;
+  name: string;
+  roles: string[];
+  damage_type: string;
+  traits: string[];
+  icon_url: string;
 }
 
 export interface ProviderHealth {
@@ -195,6 +250,8 @@ export interface AppConfig {
   opgg: {
     mcp_url: string;
     tier: string;
+    ranking_priority: "win_rate" | "tier";
+    min_pick_rate: number;
     cache_ttl_seconds: number;
   };
   lcu: {

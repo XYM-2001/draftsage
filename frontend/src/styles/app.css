@@ -1184,3 +1184,474 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* --- UX Enhancements: Interactive Slots, Win-Rate Bars, OP.GG Table, Picker Modal & Toasts --- */
+
+.btn--icon-active {
+  color: var(--gold-bright);
+  border-color: var(--gold-border);
+  background: var(--gold-muted);
+}
+
+.btn--active-mode {
+  border-color: var(--gold-border);
+  color: var(--gold-bright);
+  background: var(--gold-muted);
+}
+
+.ban-slot--editable {
+  padding: 0;
+  cursor: pointer;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.ban-slot--editable:hover {
+  border-color: var(--gold-accent);
+  transform: translateY(-1px);
+}
+
+.draft-slot--editable {
+  cursor: pointer;
+}
+
+.draft-slot--editable:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.slot-edit-icon {
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.draft-slot--editable:hover .slot-edit-icon {
+  opacity: 1;
+}
+
+.clock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(201, 162, 75, 0.16);
+  color: var(--gold-bright);
+  font-weight: 700;
+}
+
+.clock-pill--urgent {
+  background: rgba(224, 90, 90, 0.22);
+  color: #fca5a5;
+}
+
+.role-switcher-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: all 130ms ease;
+}
+
+.pill-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.pill-btn--active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: var(--blue-border);
+  color: var(--blue-side);
+}
+
+.pill-btn--gold {
+  background: var(--gold-muted);
+  border-color: var(--gold-border);
+  color: var(--gold-bright);
+}
+
+.pill-btn--danger {
+  background: var(--red-soft);
+  border-color: var(--red-border);
+  color: #fca5a5;
+}
+
+/* Center Panel Tabs */
+.center-tabs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.center-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.center-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 13px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  transition: color 140ms ease, border-color 140ms ease;
+}
+
+.center-tab:hover {
+  color: var(--text-primary);
+}
+
+.center-tab--active {
+  color: var(--gold-bright);
+  border-bottom-color: var(--gold-accent);
+}
+
+.meta-pill--emerald {
+  color: var(--emerald);
+  border-color: rgba(52, 211, 153, 0.32);
+  background: var(--emerald-soft);
+}
+
+/* Full-Draft Coverage & Filter Strip */
+.coverage-strip {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: rgba(8, 12, 18, 0.38);
+}
+
+.coverage-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.coverage-badges {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.coverage-chip strong {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+}
+
+/* Win-Rate Priority Badges & Progress Bars */
+.archetype-tag--wr {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-color: rgba(52, 211, 153, 0.32);
+}
+
+.wr-rank-pill {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(154, 168, 188, 0.14);
+  color: var(--text-secondary);
+}
+
+.wr-rank-pill--top {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+
+.tier-muted-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+}
+
+.wr-bar-track {
+  height: 4px;
+  width: 68px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.wr-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--gold-accent), var(--emerald));
+  border-radius: 999px;
+}
+
+/* OP.GG Win-Rate Meta Table */
+.meta-view {
+  display: flex;
+  flex-direction: column;
+}
+
+.meta-view-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.meta-table-wrap {
+  overflow-x: auto;
+}
+
+.meta-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.meta-table th {
+  text-align: left;
+  padding: 9px 12px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(8, 11, 16, 0.45);
+}
+
+.meta-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.meta-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.meta-row--taken {
+  opacity: 0.52;
+}
+
+.taken-tag {
+  margin-left: 6px;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--red-soft);
+  color: #fca5a5;
+}
+
+.wr-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Keyboard Shortcut Bar */
+.shortcut-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 9px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(8, 11, 16, 0.42);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.shortcut-bar kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-surface-3);
+  border: 1px solid var(--border-default);
+  color: var(--text-secondary);
+  margin-right: 3px;
+}
+
+/* Interactive Pool Chip */
+.pool-chip--interactive {
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.pool-chip--interactive:hover {
+  border-color: var(--gold-border);
+  background: var(--bg-surface-hover);
+}
+
+/* Champion Picker Modal */
+.picker-modal {
+  max-width: 740px;
+}
+
+.picker-controls {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.picker-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-default);
+}
+
+.picker-search:focus-within {
+  border-color: var(--gold-accent);
+}
+
+.picker-search input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 13.5px;
+}
+
+.picker-grid {
+  padding: 14px 20px 20px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.picker-tile {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+  transition: border-color 130ms ease, background-color 130ms ease;
+}
+
+.picker-tile:hover:not(:disabled) {
+  border-color: var(--gold-border);
+  background: var(--bg-surface-hover);
+}
+
+.picker-tile--taken {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.picker-tile-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.picker-tile-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.picker-tile-sub {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+/* Live Toast Notification Stack */
+.toast-stack {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: #182230;
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  animation: toastSlideIn 180ms ease-out;
+}
+
+.toast--success {
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+}
+
+.toast--warn {
+  border-color: rgba(234, 179, 8, 0.45);
+  color: #fef08a;
+}
+
+@keyframes toastSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

@@ -85,3 +85,38 @@ def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
             assert "draft_state" in seen_types
             assert "provider_failover" in seen_types
             assert "recommendation_pushed" in seen_types
+
+
+def test_opgg_meta_leaderboard_and_interactive_board_editing(tmp_path):
+    with _make_test_client(tmp_path) as client:
+        # 1. OP.GG meta endpoint must return win-rate-sorted champions (WR > Tier)
+        meta_resp = client.get("/api/opgg/meta?role=MIDDLE")
+        assert meta_resp.status_code == 200
+        meta = meta_resp.json()
+        assert meta["ranking_priority"] == "win_rate"
+        wrs = [c["win_rate"] for c in meta["champions"]]
+        assert wrs == sorted(wrs, reverse=True)
+        assert meta["champions"][0]["win_rate_rank"] == 1
+
+        # 2. Switch role to TOP and edit Enemy Top + Jungle picks -> updates enemy_comp & recommendations
+        role_resp = client.post("/api/draft/role", json={"role": "TOP", "auto_recommend": True})
+        assert role_resp.status_code == 200
+        assert role_resp.json()["draft_state"]["local_role"] == "TOP"
+
+        slot_resp = client.post(
+            "/api/draft/board/slot",
+            json={"team": "their", "cell_id": 5, "champion_name": "Jax", "auto_recommend": True},
+        )
+        assert slot_resp.status_code == 200
+        body = slot_resp.json()
+        assert any(s["champion_name"] == "Jax" for s in body["draft_state"]["their_team"])
+        assert "Jax" in body["latest_recommendation"]["board_picks_considered"]["enemies_revealed"]
+
+        # 3. Add and remove a ban -> excluded from recommendations while banned
+        ban_add = client.post(
+            "/api/draft/board/ban",
+            json={"team": "their", "champion_name": "Malphite", "action": "add", "auto_recommend": True},
+        )
+        assert ban_add.status_code == 200
+        rec_names = [r["champion_name"] for r in ban_add.json()["latest_recommendation"]["recommendations"]]
+        assert "Malphite" not in rec_names

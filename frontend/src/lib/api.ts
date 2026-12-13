@@ -1,11 +1,14 @@
 import type {
   AppConfig,
   BootstrapPayload,
+  ChampionCatalogItem,
   ComplianceAuditReport,
   DraftRecommendationResponse,
   DraftState,
+  OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
+  RoleName,
 } from "../types/draft";
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -34,6 +37,54 @@ export const api = {
       method: "POST",
       body: JSON.stringify(turn_type ? { turn_type } : {}),
     }),
+
+  switchRole: (role: RoleName, auto_recommend = true) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/role",
+      {
+        method: "POST",
+        body: JSON.stringify({ role, auto_recommend }),
+      }
+    ),
+
+  editBoardSlot: (payload: {
+    team: "my" | "their";
+    cell_id: number;
+    champion_name: string;
+    as_hover?: boolean;
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/slot",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  editBoardBan: (payload: {
+    team: "my" | "their";
+    champion_name: string;
+    action?: "add" | "remove";
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/ban",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getOpggMeta: (role?: string, force_refresh = false) => {
+    const params = new URLSearchParams();
+    if (role) params.set("role", role);
+    if (force_refresh) params.set("force_refresh", "true");
+    const qs = params.toString();
+    return request<OpggMetaResponse>(`/api/opgg/meta${qs ? `?${qs}` : ""}`);
+  },
+
+  getChampions: () => request<{ patch: string; champions: ChampionCatalogItem[] }>("/api/champions"),
 
   selectScenario: (scenario_id: string, step_index = 0, auto_recommend = true) =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
@@ -97,7 +148,9 @@ export const api = {
 
 export function playTurnChime(kind: "ban" | "pick") {
   try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
@@ -117,7 +170,27 @@ export function playTurnChime(kind: "ban" | "pick") {
       osc.stop(now + idx * 0.09 + 0.25);
     });
   } catch {
-    // Audio playback blocked before user gesture; fail silently
+    // Audio playback blocked before user gesture
+  }
+}
+
+export function sendDesktopTurnNotification(rec: DraftRecommendationResponse) {
+  try {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const topNames = rec.recommendations
+      .slice(0, 3)
+      .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
+      .join(" · ");
+    const title =
+      rec.turn_type === "ban"
+        ? `DraftSage — Your Turn to Ban (${rec.role})`
+        : `DraftSage — Your Turn to Pick (${rec.role})`;
+    new Notification(title, {
+      body: topNames || rec.strategic_summary,
+      silent: false,
+    });
+  } catch {
+    // Desktop notifications unsupported in this context
   }
 }
 

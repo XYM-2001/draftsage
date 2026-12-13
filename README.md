@@ -6,9 +6,11 @@
 
 ## Key Features
 
-- **Automatic Turn-Triggered Recommendations**: A strict read-only League Client (LCU) watcher detects when it becomes your turn to **Ban** or **Pick** and pushes 3–5 diverse tactical recommendations instantly to the war-room UI (with optional subtle chime).
+- **Automatic Turn-Triggered Recommendations**: A strict read-only League Client (LCU) watcher detects when it becomes your turn to **Ban** or **Pick** and pushes 3–5 diverse tactical recommendations instantly over WebSocket with a live countdown clock, optional audio chime, OS desktop turn notifications, and 1-click champion copy (`1`–`4` hotkeys).
 - **Personal Mastery + Recent Form**: Syncs your own Riot ID (`GameName#TagLine`) through the official Riot Games API (`ACCOUNT-V1`, `CHAMPION-MASTERY-V4`, `MATCH-V5`) with local SQLite caching and automatic `429 Retry-After` backoff.
-- **Official OP.GG MCP Meta & Matchups**: Connects directly to OP.GG's official Streamable HTTP MCP Server (`https://mcp-api.op.gg/mcp`) for live patch win/pick/ban rates, counter matchups, lane meta tiers, and duo/team synergies (zero brittle HTML scraping).
+- **OP.GG Official MCP (Win Rate > Tier)**: Connects directly to OP.GG's official Streamable HTTP MCP Server (`https://mcp-api.op.gg/mcp`) without truncating lower-tier rows, strictly prioritizing **OP.GG win rate** over tier labels, and includes a built-in **OP.GG Win-Rate Meta** explorer tab.
+- **Full 10-Pick Board & Candidate Coverage**: Evaluates all available role/comfort/mastery candidates against **every champion pick on both teams** (allies locked & hovered, all 5 enemy picks across all roles, and all 10 bans), including allied team-comp gaps and enemy threat profiles (Heavy AD/AP, Multi-Tank, Heavy Dive/Mobility, Assassins).
+- **Interactive Ranked Draft Simulator & Click-to-Edit Board**: Test Ban/Pick turns, switch roles in 1 click, click any of the 10 team slots or bans to test custom matchups from the full Data Dragon roster, and verify live **Antigravity → Gemini API Failover** without entering a live queue.
 - **Configurable LLM Chain + Automatic Quota Failover**:
   1. **Antigravity CLI (`agy`)** — Uses your personal local `agy` CLI account quota (`agy -p --output-format json --json-schema ...`) with `agy usage --json` pre-checks and configurable soft token budget caps.
   2. **Antigravity Python SDK (`google-antigravity`)** — Optional programmatic `LocalAgentConfig` + `BudgetConfig` + direct OP.GG MCP tool mounting.

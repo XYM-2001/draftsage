@@ -53,8 +53,13 @@ export function SettingsDrawer({
 
   const [opggUrl, setOpggUrl] = useState(config.opgg.mcp_url);
   const [opggTier, setOpggTier] = useState(config.opgg.tier);
+  const [opggRankingPriority, setOpggRankingPriority] = useState<"win_rate" | "tier">(
+    config.opgg.ranking_priority || "win_rate"
+  );
+  const [opggMinPickRate, setOpggMinPickRate] = useState<number>(config.opgg.min_pick_rate ?? 1.0);
   const [autoPush, setAutoPush] = useState(config.notifications.auto_push_on_turn);
   const [soundAlerts, setSoundAlerts] = useState(config.notifications.sound_alerts);
+  const [desktopNotifs, setDesktopNotifs] = useState(config.notifications.browser_notifications);
 
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -78,6 +83,17 @@ export function SettingsDrawer({
     }));
   };
 
+  const handleToggleDesktopNotifs = async (checked: boolean) => {
+    if (checked && typeof Notification !== "undefined" && Notification.permission === "default") {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // ignore permission failure
+      }
+    }
+    setDesktopNotifs(checked);
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setFeedback("");
@@ -89,7 +105,12 @@ export function SettingsDrawer({
 
       await onSaveConfig({
         riot: { game_name: gameName, tag_line: tagLine, platform, preferred_role: role },
-        opgg: { mcp_url: opggUrl, tier: opggTier },
+        opgg: {
+          mcp_url: opggUrl,
+          tier: opggTier,
+          ranking_priority: opggRankingPriority,
+          min_pick_rate: opggMinPickRate,
+        },
         llm: {
           provider_order: order,
           providers: providerConfigs,
@@ -98,6 +119,7 @@ export function SettingsDrawer({
         notifications: {
           auto_push_on_turn: autoPush,
           sound_alerts: soundAlerts,
+          browser_notifications: desktopNotifs,
         },
         secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
       });
@@ -394,11 +416,34 @@ export function SettingsDrawer({
             <h3>OP.GG Official MCP &amp; Turn Notifications</h3>
             <div className="form-grid">
               <div className="field">
+                <label htmlFor="opgg-priority">OP.GG Ranking Priority</label>
+                <select
+                  id="opgg-priority"
+                  value={opggRankingPriority}
+                  onChange={(e) => setOpggRankingPriority(e.target.value as "win_rate" | "tier")}
+                >
+                  <option value="win_rate">Win Rate First (Recommended — WR &gt; Tier)</option>
+                  <option value="tier">Tier Label First</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="opgg-min-pr">Min Pick Rate % Floor</label>
+                <input
+                  id="opgg-min-pr"
+                  type="number"
+                  min={0}
+                  max={10}
+                  step={0.5}
+                  value={opggMinPickRate}
+                  onChange={(e) => setOpggMinPickRate(Number(e.target.value) || 0)}
+                />
+              </div>
+              <div className="field">
                 <label htmlFor="opgg-url">OP.GG MCP Endpoint</label>
                 <input id="opgg-url" value={opggUrl} onChange={(e) => setOpggUrl(e.target.value)} />
               </div>
               <div className="field">
-                <label htmlFor="opgg-tier">Meta Tier Filter</label>
+                <label htmlFor="opgg-tier">Rank Bracket Filter</label>
                 <select id="opgg-tier" value={opggTier} onChange={(e) => setOpggTier(e.target.value)}>
                   <option value="emerald_plus">Emerald+</option>
                   <option value="diamond_plus">Diamond+</option>
@@ -416,6 +461,14 @@ export function SettingsDrawer({
             <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
               <input type="checkbox" checked={soundAlerts} onChange={(e) => setSoundAlerts(e.target.checked)} />
               Play subtle audio chime on turn push
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                type="checkbox"
+                checked={desktopNotifs}
+                onChange={(e) => handleToggleDesktopNotifs(e.target.checked)}
+              />
+              Show OS desktop push notification when my turn begins
             </label>
           </div>
         </div>

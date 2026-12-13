@@ -12,6 +12,8 @@ riot:
 opgg:
   mcp_url: "https://mcp-api.op.gg/mcp"
   tier: "emerald_plus"
+  ranking_priority: "win_rate"   # "win_rate" (default: prefers win rate over tier) | "tier"
+  min_pick_rate: 1.0             # Minimum pick rate % to rank ahead of ultra-low-sample picks
   cache_ttl_seconds: 21600
 
 lcu:

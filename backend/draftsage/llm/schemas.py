@@ -18,6 +18,12 @@ class ChampionRecommendation(BaseModel):
     )
     confidence_score: int = Field(ge=0, le=100, description="Composite tactical fit score (0-100).")
     meta_win_rate: float = Field(default=50.0, description="Recent OP.GG role win rate (%).")
+    win_rate_rank: int = Field(
+        default=0, description="OP.GG win-rate rank in this role (#1 = highest win rate)."
+    )
+    opgg_tier: int = Field(
+        default=0, description="OP.GG tier label (secondary reference; win rate is prioritized)."
+    )
     matchup_delta: float = Field(
         default=0.0, description="Win rate delta vs known lane/enemy picks (%)."
     )
@@ -27,13 +33,13 @@ class ChampionRecommendation(BaseModel):
     personal_games: int = Field(default=0, description="User's recent match count on this champion.")
     mastery_points: int = Field(default=0, description="User's Riot Champion Mastery points.")
     rationale: str = Field(
-        description="Concise 1-2 sentence tactical explanation grounded in mastery, match history, and OP.GG stats."
+        description="Concise 1-2 sentence tactical explanation grounded in mastery, match history, and OP.GG win-rate stats across all picks."
     )
     synergy_notes: list[str] = Field(
-        default_factory=list, description="Key ally synergies or team-comp fits."
+        default_factory=list, description="Key ally synergies or team-comp fits across all allies."
     )
     counter_notes: list[str] = Field(
-        default_factory=list, description="Key enemy counters or lane matchup threats."
+        default_factory=list, description="Key enemy counters or threat answers across all enemies."
     )
     tradeoff: str = Field(
         default="",
@@ -46,10 +52,10 @@ class DraftRecommendationPayload(BaseModel):
 
     turn_type: Literal["ban", "pick"] = Field(description="Whether this advice is for BAN or PICK.")
     strategic_summary: str = Field(
-        description="High-level 2-sentence read of the current draft state."
+        description="High-level 2-sentence read of the current draft state across all 10 picks."
     )
     team_comp_gap: str = Field(
-        description="What the allied composition currently lacks (e.g., AP damage, frontline engage, peel, or scaling)."
+        description="What the allied composition currently lacks and what enemy threats need answering."
     )
     recommendations: list[ChampionRecommendation] = Field(
         min_length=3,
@@ -88,7 +94,7 @@ class ProviderHealth(BaseModel):
 
 
 class DraftRecommendationResponse(DraftRecommendationPayload):
-    """Full API/WebSocket payload enriched with provider telemetry and compliance status."""
+    """Full API/WebSocket payload enriched with provider telemetry, full-board coverage, and compliance status."""
 
     role: str = "MIDDLE"
     provider_used: str = ""
@@ -96,6 +102,9 @@ class DraftRecommendationResponse(DraftRecommendationPayload):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     failover_events: list[FailoverEvent] = Field(default_factory=list)
     data_sources: dict[str, str] = Field(default_factory=dict)
+    opgg_ranking_priority: str = "win_rate"
+    evaluated_candidates_count: int = 0
+    board_picks_considered: dict[str, list[str]] = Field(default_factory=dict)
     compliance_verified: bool = True
     compliance_notes: list[str] = Field(default_factory=list)
     latency_ms: int = 0

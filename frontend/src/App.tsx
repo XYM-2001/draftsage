@@ -1,28 +1,42 @@
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
+  Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
+  Clock,
+  Copy,
   Cpu,
+  Keyboard,
   RefreshCw,
   Settings,
   ShieldCheck,
   Sparkles,
+  TrendingUp,
   Volume2,
   VolumeX,
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChampionPickerModal } from "./components/ChampionPickerModal";
 import { ChampionPortrait } from "./components/ChampionPortrait";
 import { ComplianceModal } from "./components/ComplianceModal";
+import { OpggMetaView } from "./components/OpggMetaView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { TeamRail } from "./components/TeamRail";
-import { api, buildWsUrl, playTurnChime } from "./lib/api";
+import { api, buildWsUrl, playTurnChime, sendDesktopTurnNotification } from "./lib/api";
 import type {
   AppConfig,
   BootstrapPayload,
+  ChampionCatalogItem,
   ComplianceAuditReport,
   DraftRecommendationResponse,
+  DraftSlot,
   DraftState,
   FailoverEvent,
+  OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
   RoleName,
@@ -31,6 +45,22 @@ import type {
 
 const RIOT_FALLBACK_DISCLAIMER =
   "DraftSage isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.";
+
+const QUICK_ROLES: { id: RoleName; short: string }[] = [
+  { id: "TOP", short: "TOP" },
+  { id: "JUNGLE", short: "JGL" },
+  { id: "MIDDLE", short: "MID" },
+  { id: "BOTTOM", short: "BOT" },
+  { id: "UTILITY", short: "SUP" },
+];
+
+type RecFilter = "all" | "winrate" | "comfort" | "counter" | "synergy";
+
+interface ToastItem {
+  id: number;
+  message: string;
+  tone: "info" | "success" | "warn";
+}
 
 function formatMastery(points: number): string {
   if (points >= 1_000_000) return `${(points / 1_000_000).toFixed(1)}M`;
@@ -59,10 +89,29 @@ export default function App() {
   const [activeScenario, setActiveScenario] = useState("mid_ranked_draft");
   const [legalDisclaimer, setLegalDisclaimer] = useState(RIOT_FALLBACK_DISCLAIMER);
 
+  // Enhanced UX state
+  const [centerTab, setCenterTab] = useState<"advice" | "opgg_meta">("advice");
+  const [recFilter, setRecFilter] = useState<RecFilter>("all");
+  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const [copiedChamp, setCopiedChamp] = useState<string>("");
+  const [secondsLeft, setSecondsLeft] = useState<number>(0);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // OP.GG Win-Rate Meta Leaderboard & Full Champion Picker Catalog
+  const [opggMeta, setOpggMeta] = useState<OpggMetaResponse | null>(null);
+  const [loadingOpggMeta, setLoadingOpggMeta] = useState(false);
+  const [championCatalog, setChampionCatalog] = useState<ChampionCatalogItem[]>([]);
+  const [pickerTarget, setPickerTarget] = useState<
+    | { mode: "slot"; team: "my" | "their"; slot: DraftSlot }
+    | { mode: "ban"; team: "my" | "their" }
+    | null
+  >(null);
+
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [desktopNotifsEnabled, setDesktopNotifsEnabled] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -72,13 +121,50 @@ export default function App() {
 
   const soundRef = useRef(soundEnabled);
   soundRef.current = soundEnabled;
+  const desktopNotifsRef = useRef(desktopNotifsEnabled);
+  desktopNotifsRef.current = desktopNotifsEnabled;
 
-  // Bootstrap initial state & trigger first recommendation automatically if it's our turn
+  const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 2800);
+  }, []);
+
+  const copyChampionName = useCallback(
+    async (name: string) => {
+      try {
+        await navigator.clipboard.writeText(name);
+      } catch {
+        // Fallback when clipboard permission is unavailable
+      }
+      setCopiedChamp(name);
+      pushToast(`Copied "${name}" — paste in League Client search`, "success");
+      window.setTimeout(() => setCopiedChamp((prev) => (prev === name ? "" : prev)), 1500);
+    },
+    [pushToast]
+  );
+
+  // Sync ticking countdown timer whenever draft turn changes
+  useEffect(() => {
+    if (!draft?.time_left_ms || !draft.is_my_turn) {
+      setSecondsLeft(0);
+      return;
+    }
+    setSecondsLeft(Math.ceil(draft.time_left_ms / 1000));
+    const timer = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [draft?.draft_fingerprint, draft?.time_left_ms, draft?.is_my_turn]);
+
+  // Bootstrap initial state, full champion catalog & first recommendation
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const data = await api.bootstrap();
+        const [data, champsRes] = await Promise.all([api.bootstrap(), api.getChampions()]);
         if (!mounted) return;
         setConfig(data.config);
         setSecretsStatus(data.secrets_status);
@@ -86,7 +172,9 @@ export default function App() {
         setProfile(data.player_profile);
         setDraft(data.draft_state);
         setScenarios(data.simulator_scenarios);
+        setChampionCatalog(champsRes.champions);
         setSoundEnabled(data.config.notifications.sound_alerts);
+        setDesktopNotifsEnabled(data.config.notifications.browser_notifications);
         if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
 
         if (data.latest_recommendation) {
@@ -101,13 +189,34 @@ export default function App() {
           }
         }
       } catch (err) {
-        if (mounted) setErrorMsg(err instanceof Error ? err.message : "Unable to connect to DraftSage backend.");
+        if (mounted) {
+          setErrorMsg(err instanceof Error ? err.message : "Unable to connect to DraftSage backend.");
+        }
       }
     })();
     return () => {
       mounted = false;
     };
   }, []);
+
+  // Load OP.GG Win-Rate Meta Leaderboard whenever user opens that tab or changes role
+  const loadOpggMeta = useCallback(async (role?: string, forceRefresh = false) => {
+    setLoadingOpggMeta(true);
+    try {
+      const res = await api.getOpggMeta(role, forceRefresh);
+      setOpggMeta(res);
+    } catch {
+      // ignore fetch error
+    } finally {
+      setLoadingOpggMeta(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (centerTab === "opgg_meta") {
+      loadOpggMeta(draft?.local_role);
+    }
+  }, [centerTab, draft?.local_role, config?.opgg.ranking_priority, loadOpggMeta]);
 
   // Live WebSocket subscription for instant auto-push recommendations & failover banners
   useEffect(() => {
@@ -139,8 +248,10 @@ export default function App() {
               const rec = msg.payload as DraftRecommendationResponse;
               setRecommendation(rec);
               setLoadingRec(false);
-              if (rec.auto_pushed && soundRef.current) {
-                playTurnChime(rec.turn_type);
+              setExpandedCards({});
+              if (rec.auto_pushed) {
+                if (soundRef.current) playTurnChime(rec.turn_type);
+                if (desktopNotifsRef.current) sendDesktopTurnNotification(rec);
               }
               break;
             }
@@ -152,6 +263,7 @@ export default function App() {
                 evt.reason === "simulated_quota_exhausted"
               ) {
                 setFailoverAlert(evt);
+                pushToast(`LLM Failover: ${evt.from_provider} → ${evt.to_provider}`, "warn");
               }
               break;
             }
@@ -174,22 +286,25 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, []);
+  }, [pushToast]);
 
-  const handleRefreshAdvice = useCallback(async (turnOverride?: "ban" | "pick") => {
-    setLoadingRec(true);
-    setErrorMsg("");
-    try {
-      const rec = await api.recommend(turnOverride);
-      setRecommendation(rec);
-      const boot = await api.bootstrap();
-      setProviders(boot.providers);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to generate recommendations.");
-    } finally {
-      setLoadingRec(false);
-    }
-  }, []);
+  const handleRefreshAdvice = useCallback(
+    async (turnOverride?: "ban" | "pick") => {
+      setLoadingRec(true);
+      setErrorMsg("");
+      try {
+        const rec = await api.recommend(turnOverride);
+        setRecommendation(rec);
+        const boot = await api.bootstrap();
+        setProviders(boot.providers);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to generate recommendations.");
+      } finally {
+        setLoadingRec(false);
+      }
+    },
+    []
+  );
 
   const handleScenarioChange = async (scenarioId: string) => {
     setActiveScenario(scenarioId);
@@ -203,12 +318,79 @@ export default function App() {
     }
   };
 
-  const handleNextTurn = async () => {
+  const handleNextTurn = useCallback(async () => {
     setLoadingRec(true);
     try {
       const res = await api.stepSimulator("next");
       setDraft(res.draft_state);
       if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+    } finally {
+      setLoadingRec(false);
+    }
+  }, []);
+
+  const handleQuickRoleSwitch = async (role: RoleName) => {
+    setLoadingRec(true);
+    try {
+      const res = await api.switchRole(role, true);
+      setDraft(res.draft_state);
+      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      pushToast(`Switched lane to ${role} — re-ranked by OP.GG win rate`, "info");
+    } finally {
+      setLoadingRec(false);
+    }
+  };
+
+  const handlePickerSelect = async (championName: string) => {
+    if (!pickerTarget) return;
+    const target = pickerTarget;
+    setPickerTarget(null);
+    setLoadingRec(true);
+    try {
+      if (target.mode === "slot") {
+        const res = await api.editBoardSlot({
+          team: target.team,
+          cell_id: target.slot.cell_id,
+          champion_name: championName,
+          as_hover: false,
+          auto_recommend: true,
+        });
+        setDraft(res.draft_state);
+        if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+        pushToast(
+          championName
+            ? `Locked ${championName} on ${target.slot.display_label} — recalculated all picks`
+            : `Cleared ${target.slot.display_label}`,
+          "info"
+        );
+      } else if (championName) {
+        const res = await api.editBoardBan({
+          team: target.team,
+          champion_name: championName,
+          action: "add",
+          auto_recommend: true,
+        });
+        setDraft(res.draft_state);
+        if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+        pushToast(`Added ban: ${championName}`, "info");
+      }
+    } finally {
+      setLoadingRec(false);
+    }
+  };
+
+  const handleRemoveBan = async (team: "my" | "their", championName: string) => {
+    setLoadingRec(true);
+    try {
+      const res = await api.editBoardBan({
+        team,
+        champion_name: championName,
+        action: "remove",
+        auto_recommend: true,
+      });
+      setDraft(res.draft_state);
+      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      pushToast(`Removed ban: ${championName}`, "info");
     } finally {
       setLoadingRec(false);
     }
@@ -226,7 +408,25 @@ export default function App() {
       await handleRefreshAdvice();
     } else {
       setFailoverAlert(null);
+      pushToast("Antigravity provider quota restored", "success");
     }
+  };
+
+  const handleToggleDesktopAlerts = async () => {
+    const nextVal = !desktopNotifsEnabled;
+    if (nextVal && typeof Notification !== "undefined" && Notification.permission === "default") {
+      try {
+        const perm = await Notification.requestPermission();
+        if (perm !== "granted") {
+          pushToast("Browser desktop notification permission not granted", "warn");
+          return;
+        }
+      } catch {
+        // ignore
+      }
+    }
+    setDesktopNotifsEnabled(nextVal);
+    pushToast(nextVal ? "Desktop turn alerts enabled" : "Desktop turn alerts muted", "info");
   };
 
   const openCompliance = async () => {
@@ -246,6 +446,12 @@ export default function App() {
     setSecretsStatus(res.secrets_status);
     setProviders(res.providers);
     setSoundEnabled(res.config.notifications.sound_alerts);
+    setDesktopNotifsEnabled(res.config.notifications.browser_notifications);
+    pushToast("Settings updated", "success");
+    // Refresh recommendations immediately if OP.GG ranking priority changed
+    if (patch.opgg) {
+      await handleRefreshAdvice();
+    }
   };
 
   const handleSyncRiot = async (gameName: string, tagLine: string, platform: string, role: RoleName) => {
@@ -257,6 +463,7 @@ export default function App() {
       force_refresh: true,
     });
     setProfile(synced);
+    pushToast(`Synced Riot profile: ${synced.riot_id}`, "success");
   };
 
   const handleResetProviders = async () => {
@@ -266,7 +473,54 @@ export default function App() {
     setConfig((prev) =>
       prev ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: false } } : prev
     );
+    pushToast("Reset LLM cooldowns and token counters", "info");
   };
+
+  // Global keyboard shortcuts for zero-friction 30-second draft execution
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (e.key === "Escape") {
+          setPickerTarget(null);
+          setSettingsOpen(false);
+          setComplianceOpen(false);
+        }
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "Escape") {
+        setPickerTarget(null);
+        setSettingsOpen(false);
+        setComplianceOpen(false);
+      } else if (e.key === "r" || e.key === "R") {
+        e.preventDefault();
+        handleRefreshAdvice();
+      } else if (e.key === "b" || e.key === "B") {
+        e.preventDefault();
+        handleRefreshAdvice("ban");
+      } else if (e.key === "p" || e.key === "P") {
+        e.preventDefault();
+        handleRefreshAdvice("pick");
+      } else if ((e.key === "n" || e.key === "N") && !draft?.lcu_connected) {
+        e.preventDefault();
+        handleNextTurn();
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen(true);
+      } else if (["1", "2", "3", "4"].includes(e.key) && recommendation) {
+        const idx = Number(e.key) - 1;
+        const targetRec = recommendation.recommendations[idx];
+        if (targetRec) {
+          e.preventDefault();
+          copyChampionName(targetRec.champion_name);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [draft?.lcu_connected, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>
@@ -276,13 +530,51 @@ export default function App() {
     [providers, recommendation]
   );
 
+  const unavailableNames = useMemo(() => {
+    const set = new Set<string>();
+    if (!draft) return set;
+    draft.my_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
+    draft.their_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
+    draft.my_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
+    draft.their_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
+    return set;
+  }, [draft]);
+
+  const filteredRecommendations = useMemo(() => {
+    const recs = recommendation?.recommendations ?? [];
+    if (recFilter === "all") return recs;
+    if (recFilter === "winrate") {
+      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate);
+    }
+    if (recFilter === "comfort") {
+      const m = recs.filter((r) => r.personal_games > 0 || r.tag.toLowerCase().includes("comfort"));
+      return m.length ? m : recs;
+    }
+    if (recFilter === "counter") {
+      const m = recs.filter((r) => r.matchup_delta > 0 || r.tag.toLowerCase().includes("counter"));
+      return m.length ? m : recs;
+    }
+    if (recFilter === "synergy") {
+      const m = recs.filter((r) => r.tag.toLowerCase().includes("synergy") || r.synergy_notes.length > 0);
+      return m.length ? m : recs;
+    }
+    return recs;
+  }, [recommendation, recFilter]);
+
   const turnBannerClass = draft?.is_my_turn
     ? draft.turn_action_type === "ban"
       ? "panel turn-banner turn-banner--ban"
       : "panel turn-banner turn-banner--pick"
     : "panel turn-banner";
 
-  const timerPct = draft?.time_left_ms ? Math.min(100, Math.max(8, (draft.time_left_ms / 30000) * 100)) : 0;
+  const timerPct = draft?.is_my_turn ? Math.min(100, Math.max(4, (secondsLeft / 30) * 100)) : 0;
+  const isUrgent = draft?.is_my_turn && secondsLeft > 0 && secondsLeft <= 10;
+
+  const alliesConsidered =
+    (recommendation?.board_picks_considered.allies_locked?.length ?? 0) +
+    (recommendation?.board_picks_considered.allies_hovered?.length ?? 0);
+  const enemiesConsidered = recommendation?.board_picks_considered.enemies_revealed?.length ?? 0;
+  const bansConsidered = recommendation?.board_picks_considered.bans?.length ?? 0;
 
   return (
     <div className="app-shell">
@@ -291,11 +583,7 @@ export default function App() {
         <div className="brand-group">
           <div className="brand-emblem" aria-hidden="true">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M12 2L20 6.5V17.5L12 22L4 17.5V6.5L12 2Z"
-                stroke="currentColor"
-                strokeWidth="1.8"
-              />
+              <path d="M12 2L20 6.5V17.5L12 22L4 17.5V6.5L12 2Z" stroke="currentColor" strokeWidth="1.8" />
               <path d="M12 7L16 12L12 17L8 12L12 7Z" fill="currentColor" opacity="0.9" />
             </svg>
           </div>
@@ -306,13 +594,12 @@ export default function App() {
         </div>
 
         <div className="header-controls">
-          {/* LCU / Simulator Status */}
           <div
             className={`status-chip ${draft?.lcu_connected ? "status-chip--live" : "status-chip--sim"}`}
             title={
               draft?.lcu_connected
                 ? "Read-only League Client watcher connected"
-                : "League Client not detected locally — interactive Draft Simulator active"
+                : "Interactive Draft Simulator & Manual Board Editor active"
             }
           >
             <span className="status-dot" />
@@ -320,17 +607,14 @@ export default function App() {
             {wsConnected ? " · WS" : ""}
           </div>
 
-          {/* Active LLM Provider Pill */}
           <button
             id="provider-status-pill"
-            className={`status-chip ${
-              config?.llm.simulate_antigravity_exhausted ? "status-chip--failover" : ""
-            }`}
+            className={`status-chip ${config?.llm.simulate_antigravity_exhausted ? "status-chip--failover" : ""}`}
             onClick={() => setSettingsOpen(true)}
             title="Configure LLM provider priority and Antigravity -> Gemini API failover"
           >
             <Cpu size={13} />
-            <span>{activeProvider?.display_name ?? "LLM Router"}</span>
+            <span>{activeProvider?.display_name.split(" (")[0] ?? "LLM Router"}</span>
             {recommendation?.model_used && (
               <span className="mono" style={{ opacity: 0.78 }}>
                 · {recommendation.model_used}
@@ -338,15 +622,23 @@ export default function App() {
             )}
           </button>
 
-          {/* Riot Compliance Shield */}
           <button id="open-compliance-btn" className="btn btn--emerald" onClick={openCompliance}>
             <ShieldCheck size={14} /> Riot Compliant
           </button>
 
-          {/* Audio Alert Toggle */}
+          <button
+            id="toggle-desktop-notifs-btn"
+            className={`btn btn--ghost btn--icon ${desktopNotifsEnabled ? "btn--icon-active" : ""}`}
+            onClick={handleToggleDesktopAlerts}
+            title={desktopNotifsEnabled ? "Mute desktop turn push alerts" : "Enable OS desktop turn push alerts"}
+            aria-label="Toggle desktop turn notifications"
+          >
+            {desktopNotifsEnabled ? <Bell size={15} /> : <BellOff size={15} />}
+          </button>
+
           <button
             id="toggle-sound-btn"
-            className="btn btn--ghost btn--icon"
+            className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
             onClick={() => setSoundEnabled((s) => !s)}
             title={soundEnabled ? "Mute turn alert chime" : "Enable turn alert chime"}
             aria-label="Toggle audio alerts"
@@ -354,7 +646,6 @@ export default function App() {
             {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
           </button>
 
-          {/* Settings Drawer */}
           <button id="open-settings-btn" className="btn" onClick={() => setSettingsOpen(true)}>
             <Settings size={14} /> Settings
           </button>
@@ -368,19 +659,27 @@ export default function App() {
           {draft && (
             <TeamRail
               side={draft.my_side}
+              teamKey="my"
               title={draft.my_side === "blue" ? "Blue Team · Your Side" : "Red Team · Your Side"}
               slots={draft.my_team}
               bans={draft.my_bans}
               comp={draft.team_comp}
               anonymized={draft.anonymized}
+              editable={!draft.lcu_connected}
+              onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
+              onAddBan={(team) => setPickerTarget({ mode: "ban", team })}
+              onRemoveBan={handleRemoveBan}
             />
           )}
         </div>
 
-        {/* Center Stage: Live Turn Banner + Auto-Pushed Recommendations + Comfort Pool */}
+        {/* Center Stage: Live Turn Banner + Recommendations / OP.GG Win-Rate Meta + Pool */}
         <div className="center-stage">
           {errorMsg && (
-            <div className="failover-banner" style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}>
+            <div
+              className="failover-banner"
+              style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}
+            >
               <div className="failover-banner-content">
                 <AlertTriangle size={16} />
                 <div>
@@ -420,32 +719,41 @@ export default function App() {
                 <div className="turn-eyebrow">
                   <span>{draft?.local_role || "MIDDLE"} LANE</span>
                   <span>·</span>
-                  <span>{draft?.is_my_turn ? "AUTO-PUSH ARMED" : "SCOUTING OPPONENTS"}</span>
-                  {recommendation?.auto_pushed && <span>· PUSHED ON TURN</span>}
+                  <span>{draft?.is_my_turn ? "AUTO-PUSH ARMED" : "SCOUTING ALL 10 PICKS"}</span>
+                  {draft?.is_my_turn && secondsLeft > 0 && (
+                    <>
+                      <span>·</span>
+                      <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
+                        <Clock size={11} /> {secondsLeft}s
+                      </span>
+                    </>
+                  )}
                 </div>
                 <h2 className="turn-headline">
                   {draft?.is_my_turn
                     ? draft.turn_action_type === "ban"
-                      ? "Your Turn to Ban — Top Threats & Pool Protectors"
-                      : "Your Turn to Pick — Ranked Tactical Options"
-                    : "Waiting for Draft Turn — Pre-Analyzing Matchups"}
+                      ? "Your Turn to Ban — Highest-WR Threats & Pool Protectors"
+                      : "Your Turn to Pick — Win-Rate-First Full-Draft Options"
+                    : "Waiting for Draft Turn — Pre-Analyzing All Picks"}
                 </h2>
               </div>
 
               <div className="turn-actions">
                 <button
                   id="analyze-ban-btn"
-                  className="btn btn--ghost"
+                  className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
                   onClick={() => handleRefreshAdvice("ban")}
                   disabled={loadingRec}
+                  title="Preview Ban recommendations (Shortcut: B)"
                 >
                   Ban Options
                 </button>
                 <button
                   id="analyze-pick-btn"
-                  className="btn btn--ghost"
+                  className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
                   onClick={() => handleRefreshAdvice("pick")}
                   disabled={loadingRec}
+                  title="Preview Pick recommendations (Shortcut: P)"
                 >
                   Pick Options
                 </button>
@@ -454,16 +762,42 @@ export default function App() {
                   className="btn btn--primary"
                   onClick={() => handleRefreshAdvice()}
                   disabled={loadingRec}
+                  title="Re-analyze current draft (Shortcut: R)"
                 >
-                  <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze Now"}
+                  <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze"}
                 </button>
               </div>
             </div>
 
+            {/* Quick Role Switcher Strip (in Simulator / Manual Mode) */}
+            {!draft?.lcu_connected && (
+              <div className="role-switcher-row">
+                <span className="kpi-label">Your Role:</span>
+                <div className="filter-pills">
+                  {QUICK_ROLES.map((r) => (
+                    <button
+                      key={r.id}
+                      id={`role-btn-${r.id.toLowerCase()}`}
+                      className={`pill-btn ${draft?.local_role === r.id ? "pill-btn--gold" : ""}`}
+                      onClick={() => handleQuickRoleSwitch(r.id)}
+                      disabled={loadingRec}
+                    >
+                      {r.short}
+                    </button>
+                  ))}
+                </div>
+                <span className="field-hint" style={{ marginLeft: "auto" }}>
+                  Tip: Click any Blue/Red champion or ban slot to test custom matchups
+                </span>
+              </div>
+            )}
+
             {draft?.is_my_turn && (
-              <div className="timer-track" title="Phase timer">
+              <div className="timer-track" title={`Phase timer: ${secondsLeft}s remaining`}>
                 <div
-                  className={`timer-fill ${draft.turn_action_type === "ban" ? "timer-fill--ban" : ""}`}
+                  className={`timer-fill ${
+                    draft.turn_action_type === "ban" || isUrgent ? "timer-fill--ban" : ""
+                  }`}
                   style={{ width: `${timerPct}%` }}
                 />
               </div>
@@ -500,142 +834,306 @@ export default function App() {
                   <Zap size={13} />
                   {config?.llm.simulate_antigravity_exhausted ? "Restore Antigravity" : "Test Quota Failover"}
                 </button>
-                <button id="sim-next-turn-btn" className="btn btn--primary" onClick={handleNextTurn} disabled={loadingRec}>
+                <button
+                  id="sim-next-turn-btn"
+                  className="btn btn--primary"
+                  onClick={handleNextTurn}
+                  disabled={loadingRec}
+                  title="Advance to next draft turn (Shortcut: N)"
+                >
                   Next Turn <ChevronRight size={14} />
                 </button>
               </div>
             </section>
           )}
 
-          {/* Multi-Choice Recommendation Deck */}
-          <section className="panel" aria-label="AI Draft Recommendations">
-            <div className="rec-header-strip">
-              <div>
-                <h2 className="panel-title" style={{ color: "var(--gold-bright)" }}>
-                  <Sparkles size={14} />
-                  {recommendation?.turn_type === "ban" ? "Recommended Bans (Choose 1 of 4)" : "Recommended Picks (Choose 1 of 4)"}
-                </h2>
-                <p className="rec-summary">
-                  {recommendation?.strategic_summary ||
-                    "Combining your Riot match history, champion mastery, and latest OP.GG matchup data."}
-                </p>
+          {/* Main Center Panel: Tabs for AI Recommendations vs OP.GG Win-Rate Meta */}
+          <section className="panel" aria-label="AI Draft Recommendations and OP.GG Win Rate Meta">
+            <div className="center-tabs-header">
+              <div className="center-tabs" role="tablist">
+                <button
+                  id="tab-ai-advice"
+                  role="tab"
+                  aria-selected={centerTab === "advice"}
+                  className={`center-tab ${centerTab === "advice" ? "center-tab--active" : ""}`}
+                  onClick={() => setCenterTab("advice")}
+                >
+                  <Sparkles size={13} />
+                  {recommendation?.turn_type === "ban"
+                    ? "Recommended Bans (4 Options)"
+                    : "Recommended Picks (4 Options)"}
+                </button>
+                <button
+                  id="tab-opgg-meta"
+                  role="tab"
+                  aria-selected={centerTab === "opgg_meta"}
+                  className={`center-tab ${centerTab === "opgg_meta" ? "center-tab--active" : ""}`}
+                  onClick={() => setCenterTab("opgg_meta")}
+                >
+                  <TrendingUp size={13} />
+                  OP.GG Win-Rate Meta ({draft?.local_role || "MIDDLE"})
+                </button>
               </div>
 
-              {recommendation && (
+              {recommendation && centerTab === "advice" && (
                 <div className="rec-meta-pills">
+                  <span className="meta-pill meta-pill--emerald">
+                    OP.GG: {recommendation.opgg_ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}
+                  </span>
                   <span className="meta-pill meta-pill--gold">{recommendation.provider_used}</span>
                   <span className="meta-pill">{recommendation.latency_ms}ms</span>
-                  {recommendation.usage.total_tokens > 0 && (
-                    <span className="meta-pill">{recommendation.usage.total_tokens.toLocaleString()} tok</span>
-                  )}
                 </div>
               )}
             </div>
 
-            {loadingRec ? (
-              <div className="loading-state">
-                <div className="spinner" />
-                <span>Evaluating personal mastery, OP.GG counters &amp; team comp synergy...</span>
-              </div>
-            ) : recommendation ? (
-              <div className="rec-list">
-                {recommendation.recommendations.map((rec) => {
-                  const isBan = recommendation.turn_type === "ban";
-                  const isComfort = rec.tag.toLowerCase().includes("comfort");
-                  const tagCls = isBan
-                    ? "archetype-tag archetype-tag--ban"
-                    : isComfort
-                    ? "archetype-tag archetype-tag--comfort"
-                    : "archetype-tag";
+            {centerTab === "opgg_meta" ? (
+              <OpggMetaView
+                meta={opggMeta}
+                loading={loadingOpggMeta}
+                unavailableNames={unavailableNames}
+                onRefresh={() => loadOpggMeta(draft?.local_role, true)}
+                onCopyChampion={copyChampionName}
+              />
+            ) : (
+              <>
+                {/* Full-Draft Coverage & Filter Bar */}
+                {recommendation && (
+                  <div className="coverage-strip">
+                    <div className="coverage-left">
+                      <p className="rec-summary" style={{ margin: 0 }}>
+                        {recommendation.strategic_summary}
+                      </p>
+                      <div className="coverage-badges">
+                        <span className="coverage-chip">
+                          Evaluated <strong>{recommendation.evaluated_candidates_count}</strong> role/pool candidates
+                        </span>
+                        <span className="coverage-chip">
+                          Board Picks Considered: <strong>{alliesConsidered}</strong> Allies ·{" "}
+                          <strong>{enemiesConsidered}</strong> Enemies · <strong>{bansConsidered}</strong> Bans
+                        </span>
+                      </div>
+                    </div>
 
-                  return (
-                    <article
-                      key={`${rec.rank}-${rec.champion_name}`}
-                      className={`rec-card ${rec.rank === 1 ? "rec-card--top" : ""}`}
-                    >
-                      <div className="rec-card-top">
-                        <div className="rec-identity">
-                          <span className={`rec-rank ${rec.rank === 1 ? "rec-rank--1" : ""}`}>#{rec.rank}</span>
-                          <ChampionPortrait name={rec.champion_name} iconUrl={rec.icon_url} size="lg" />
-                          <div className="rec-name-block">
-                            <h3>
-                              {rec.champion_name}
-                              <span className={tagCls}>{rec.tag}</span>
-                            </h3>
-                            <div className="slot-meta">
-                              {rec.personal_games > 0 ? (
-                                <span>
-                                  Your Form:{" "}
-                                  <strong className="mono" style={{ color: "var(--text-primary)" }}>
-                                    {rec.personal_win_rate}% WR
-                                  </strong>{" "}
-                                  ({rec.personal_games}g)
+                    <div className="filter-pills">
+                      {(
+                        [
+                          ["all", "All"],
+                          ["winrate", "Sort: WR%"],
+                          ["comfort", "Comfort"],
+                          ["counter", "Counters"],
+                          ["synergy", "Synergy"],
+                        ] as [RecFilter, string][]
+                      ).map(([fid, label]) => (
+                        <button
+                          key={fid}
+                          className={`pill-btn ${recFilter === fid ? "pill-btn--active" : ""}`}
+                          onClick={() => setRecFilter(fid)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {loadingRec ? (
+                  <div className="loading-state">
+                    <div className="spinner" />
+                    <span>Evaluating all candidates by OP.GG win rate against all 10 draft slots...</span>
+                  </div>
+                ) : recommendation ? (
+                  <div className="rec-list">
+                    {filteredRecommendations.map((rec) => {
+                      const isBan = recommendation.turn_type === "ban";
+                      const isComfort = rec.tag.toLowerCase().includes("comfort");
+                      const isTopWr = rec.tag.toLowerCase().includes("win");
+                      const tagCls = isBan
+                        ? "archetype-tag archetype-tag--ban"
+                        : isComfort
+                        ? "archetype-tag archetype-tag--comfort"
+                        : isTopWr
+                        ? "archetype-tag archetype-tag--wr"
+                        : "archetype-tag";
+
+                      const cardKey = `${rec.rank}-${rec.champion_name}`;
+                      const isExpanded = expandedCards[cardKey] ?? rec.rank <= 2;
+                      const wrBarPct = Math.max(8, Math.min(100, ((rec.meta_win_rate - 46) / 9) * 100));
+
+                      return (
+                        <article
+                          key={cardKey}
+                          className={`rec-card ${rec.rank === 1 ? "rec-card--top" : ""}`}
+                        >
+                          <div className="rec-card-top">
+                            <div className="rec-identity">
+                              <span className={`rec-rank ${rec.rank === 1 ? "rec-rank--1" : ""}`}>
+                                #{rec.rank}
+                              </span>
+                              <ChampionPortrait name={rec.champion_name} iconUrl={rec.icon_url} size="lg" />
+                              <div className="rec-name-block">
+                                <h3>
+                                  {rec.champion_name}
+                                  <span className={tagCls}>{rec.tag}</span>
+                                  {rec.win_rate_rank > 0 && (
+                                    <span
+                                      className={`wr-rank-pill ${
+                                        rec.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""
+                                      }`}
+                                      title={`#${rec.win_rate_rank} highest OP.GG win rate in ${recommendation.role} (Tier ${rec.opgg_tier || "?"})`}
+                                    >
+                                      #{rec.win_rate_rank} WR
+                                    </span>
+                                  )}
+                                  {rec.opgg_tier > 0 && (
+                                    <span
+                                      className="tier-muted-pill"
+                                      title="OP.GG Tier (secondary reference — win rate takes priority)"
+                                    >
+                                      T{rec.opgg_tier}
+                                    </span>
+                                  )}
+                                </h3>
+                                <div className="slot-meta">
+                                  {rec.personal_games > 0 ? (
+                                    <span>
+                                      Your Form:{" "}
+                                      <strong className="mono" style={{ color: "var(--text-primary)" }}>
+                                        {rec.personal_win_rate}% WR
+                                      </strong>{" "}
+                                      ({rec.personal_games}g)
+                                    </span>
+                                  ) : (
+                                    <span>OP.GG Win-Rate Contender</span>
+                                  )}
+                                  {rec.mastery_points > 0 && (
+                                    <>
+                                      <span>·</span>
+                                      <span className="mono">{formatMastery(rec.mastery_points)} Mastery</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="rec-kpis">
+                              <div className="kpi-cell">
+                                <span className="kpi-label">OP.GG WR</span>
+                                <span
+                                  className={`kpi-value ${
+                                    rec.meta_win_rate >= 52.0 ? "kpi-value--pos" : ""
+                                  }`}
+                                >
+                                  {rec.meta_win_rate.toFixed(1)}%
                                 </span>
-                              ) : (
-                                <span>OP.GG Patch Meta Option</span>
-                              )}
-                              {rec.mastery_points > 0 && (
-                                <>
-                                  <span>·</span>
-                                  <span className="mono">{formatMastery(rec.mastery_points)} Mastery</span>
-                                </>
-                              )}
+                                <div className="wr-bar-track" style={{ width: 58, marginTop: 3 }}>
+                                  <div className="wr-bar-fill" style={{ width: `${wrBarPct}%` }} />
+                                </div>
+                              </div>
+                              <div className="kpi-cell">
+                                <span className="kpi-label">{isBan ? "Threat Δ" : "Matchup Δ"}</span>
+                                <span
+                                  className={`kpi-value ${
+                                    rec.matchup_delta > 0
+                                      ? "kpi-value--pos"
+                                      : rec.matchup_delta < 0
+                                      ? "kpi-value--neg"
+                                      : ""
+                                  }`}
+                                >
+                                  {rec.matchup_delta > 0
+                                    ? `+${rec.matchup_delta.toFixed(1)}%`
+                                    : `${rec.matchup_delta.toFixed(1)}%`}
+                                </span>
+                              </div>
+                              <div className="kpi-cell">
+                                <span className="kpi-label">Fit</span>
+                                <span className="kpi-value kpi-value--gold">{rec.confidence_score}</span>
+                              </div>
+
+                              <button
+                                className="btn btn--ghost"
+                                style={{ padding: "5px 9px", fontSize: 11.5 }}
+                                onClick={() => copyChampionName(rec.champion_name)}
+                                title={`Copy "${rec.champion_name}" to paste in League Client (Shortcut: ${rec.rank})`}
+                              >
+                                {copiedChamp === rec.champion_name ? (
+                                  <>
+                                    <Check size={12} color="var(--emerald)" /> Copied
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy size={12} /> Copy
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                className="btn btn--ghost btn--icon"
+                                onClick={() =>
+                                  setExpandedCards((prev) => ({ ...prev, [cardKey]: !isExpanded }))
+                                }
+                                title={isExpanded ? "Collapse details" : "Expand matchup & synergy breakdown"}
+                                aria-label={isExpanded ? "Collapse card" : "Expand card"}
+                              >
+                                {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                              </button>
                             </div>
                           </div>
-                        </div>
 
-                        <div className="rec-kpis">
-                          <div className="kpi-cell">
-                            <span className="kpi-label">OP.GG WR</span>
-                            <span className="kpi-value">{rec.meta_win_rate.toFixed(1)}%</span>
-                          </div>
-                          <div className="kpi-cell">
-                            <span className="kpi-label">{isBan ? "Threat Δ" : "Matchup Δ"}</span>
-                            <span
-                              className={`kpi-value ${
-                                rec.matchup_delta > 0
-                                  ? "kpi-value--pos"
-                                  : rec.matchup_delta < 0
-                                  ? "kpi-value--neg"
-                                  : ""
-                              }`}
-                            >
-                              {rec.matchup_delta > 0 ? `+${rec.matchup_delta.toFixed(1)}%` : `${rec.matchup_delta.toFixed(1)}%`}
-                            </span>
-                          </div>
-                          <div className="kpi-cell">
-                            <span className="kpi-label">Fit Score</span>
-                            <span className="kpi-value kpi-value--gold">{rec.confidence_score}</span>
-                          </div>
-                        </div>
-                      </div>
+                          <p className="rec-rationale">{rec.rationale}</p>
 
-                      <p className="rec-rationale">{rec.rationale}</p>
+                          {isExpanded && (
+                            <>
+                              <div className="rec-details-grid">
+                                <div className="rec-detail-col">
+                                  <strong>{isBan ? "Threat & Counter Impact" : "All-Enemy Matchup Read"}</strong>
+                                  <div>{rec.counter_notes.join(" · ") || "Neutral lane priority"}</div>
+                                </div>
+                                <div className="rec-detail-col">
+                                  <strong>{isBan ? "Pool & Team Protection" : "All-Ally Team Synergy"}</strong>
+                                  <div>{rec.synergy_notes.join(" · ") || "Balanced squad fit"}</div>
+                                </div>
+                              </div>
 
-                      <div className="rec-details-grid">
-                        <div className="rec-detail-col">
-                          <strong>{isBan ? "Threat & Counter Impact" : "Enemy Matchup Read"}</strong>
-                          <div>{rec.counter_notes.join(" · ") || "Neutral lane priority"}</div>
-                        </div>
-                        <div className="rec-detail-col">
-                          <strong>{isBan ? "Pool Protection" : "Team Comp Synergy"}</strong>
-                          <div>{rec.synergy_notes.join(" · ") || "Balanced squad fit"}</div>
-                        </div>
-                      </div>
+                              {rec.tradeoff && (
+                                <div className="rec-tradeoff">
+                                  <strong>Tradeoff:</strong> {rec.tradeoff}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="loading-state">
+                    <span>Click &ldquo;Analyze&rdquo; or advance to your turn in the Draft Simulator.</span>
+                  </div>
+                )}
 
-                      {rec.tradeoff && (
-                        <div className="rec-tradeoff">
-                          <strong>Tradeoff:</strong> {rec.tradeoff}
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="loading-state">
-                <span>Click &ldquo;Analyze Now&rdquo; or advance to your turn in the Draft Simulator.</span>
-              </div>
+                {/* Subtle Keyboard Shortcut Bar */}
+                <div className="shortcut-bar">
+                  <Keyboard size={12} />
+                  <span>
+                    <kbd>1</kbd>–<kbd>4</kbd> Copy champion
+                  </span>
+                  <span>
+                    <kbd>R</kbd> Analyze
+                  </span>
+                  <span>
+                    <kbd>B</kbd>/<kbd>P</kbd> Ban/Pick
+                  </span>
+                  {!draft?.lcu_connected && (
+                    <span>
+                      <kbd>N</kbd> Next Turn
+                    </span>
+                  )}
+                  <span>
+                    <kbd>,</kbd> Settings
+                  </span>
+                </div>
+              </>
             )}
           </section>
 
@@ -644,7 +1142,10 @@ export default function App() {
             <section className="panel" aria-label="Your Champion Pool & Mastery">
               <div className="panel-header">
                 <h2 className="panel-title">
-                  Your Riot Pool · <span className="mono" style={{ textTransform: "none" }}>{profile.riot_id}</span>
+                  Your Riot Pool ·{" "}
+                  <span className="mono" style={{ textTransform: "none" }}>
+                    {profile.riot_id}
+                  </span>
                 </h2>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span className="meta-pill">
@@ -658,15 +1159,22 @@ export default function App() {
                   {profile.recent_champions.slice(0, 6).map((c) => {
                     const m = profile.masteries.find((x) => x.champion_id === c.champion_id);
                     return (
-                      <div key={c.champion_id} className="pool-chip">
+                      <button
+                        key={c.champion_id}
+                        type="button"
+                        className="pool-chip pool-chip--interactive"
+                        onClick={() => copyChampionName(c.champion_name)}
+                        title={`Click to copy ${c.champion_name}`}
+                      >
                         <ChampionPortrait name={c.champion_name} iconUrl={c.icon_url} size="sm" />
                         <div className="pool-chip-text">
                           <div className="pool-chip-name">{c.champion_name}</div>
                           <div className="pool-chip-stats">
-                            {c.win_rate}% ({c.games}g) · {m ? formatMastery(m.mastery_points) : `${c.kda} KDA`}
+                            {c.win_rate}% ({c.games}g) ·{" "}
+                            {m ? formatMastery(m.mastery_points) : `${c.kda} KDA`}
                           </div>
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -675,15 +1183,22 @@ export default function App() {
           )}
         </div>
 
-        {/* Right Column: Enemy Team + Live LLM Failover Chain + Data Provenance */}
+        {/* Right Column: Enemy Team + Enemy Threat Profile + Live LLM Failover Chain + Provenance */}
         <div className="rail-column">
           {draft && (
             <TeamRail
               side={draft.my_side === "blue" ? "red" : "blue"}
+              teamKey="their"
               title={draft.my_side === "blue" ? "Red Team · Opponents" : "Blue Team · Opponents"}
               slots={draft.their_team}
               bans={draft.their_bans}
+              comp={draft.enemy_comp}
+              isEnemyComp={true}
               anonymized={draft.anonymized}
+              editable={!draft.lcu_connected}
+              onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
+              onAddBan={(team) => setPickerTarget({ mode: "ban", team })}
+              onRemoveBan={handleRemoveBan}
             />
           )}
 
@@ -733,12 +1248,22 @@ export default function App() {
             </div>
             <div className="kv-list">
               <div className="kv-row">
+                <span className="kv-key">OP.GG Ranking</span>
+                <span className="kv-val" style={{ color: "var(--emerald)" }}>
+                  {config?.opgg.ranking_priority === "tier" ? "Tier First" : "Win Rate > Tier"}
+                </span>
+              </div>
+              <div className="kv-row">
                 <span className="kv-key">Riot Stats</span>
-                <span className="kv-val">{recommendation?.data_sources.riot_profile || profile?.data_source || "ready"}</span>
+                <span className="kv-val">
+                  {recommendation?.data_sources.riot_profile || profile?.data_source || "ready"}
+                </span>
               </div>
               <div className="kv-row">
                 <span className="kv-key">OP.GG MCP</span>
-                <span className="kv-val">{recommendation?.data_sources.opgg_stats || "mcp-api.op.gg"}</span>
+                <span className="kv-val">
+                  {recommendation?.data_sources.opgg_stats || "mcp-api.op.gg"}
+                </span>
               </div>
               <div className="kv-row">
                 <span className="kv-key">Data Dragon</span>
@@ -755,10 +1280,41 @@ export default function App() {
         </div>
       </main>
 
+      {/* Bottom-Right Live Toast Stack */}
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-live="polite">
+          {toasts.map((t) => (
+            <div key={t.id} className={`toast toast--${t.tone}`}>
+              {t.message}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Mandatory Riot Games Legal Disclaimer Footer */}
       <footer className="legal-footer">
         <p>{legalDisclaimer}</p>
       </footer>
+
+      {/* Interactive Champion Picker Modal (for testing any pick/ban on the 10-slot board) */}
+      {pickerTarget && (
+        <ChampionPickerModal
+          title={
+            pickerTarget.mode === "slot"
+              ? `Assign Champion — ${pickerTarget.slot.display_label} (${pickerTarget.slot.assigned_role || "FLEX"})`
+              : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
+          }
+          subtitle="DraftSage automatically recalculates win-rate-first advice against every pick on the board."
+          champions={championCatalog}
+          unavailableNames={unavailableNames}
+          currentChampion={
+            pickerTarget.mode === "slot" ? pickerTarget.slot.champion_name : undefined
+          }
+          allowClear={pickerTarget.mode === "slot"}
+          onSelect={handlePickerSelect}
+          onClose={() => setPickerTarget(null)}
+        />
+      )}
 
       {/* Settings Slide-Over Drawer */}
       {settingsOpen && config && (

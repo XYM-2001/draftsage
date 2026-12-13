@@ -51,6 +51,8 @@ class RiotConfig(BaseModel):
 class OpggConfig(BaseModel):
     mcp_url: str = "https://mcp-api.op.gg/mcp"
     tier: str = "emerald_plus"
+    ranking_priority: Literal["win_rate", "tier"] = "win_rate"
+    min_pick_rate: float = Field(default=1.0, ge=0.0, le=10.0)
     cache_ttl_seconds: int = Field(default=21600, ge=300, le=86400)
 
 
@@ -202,6 +204,11 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         cfg.opgg.mcp_url = mcp_url
     if tier := os.getenv("DRAFTSAGE_OPGG_TIER"):
         cfg.opgg.tier = tier
+    if priority := os.getenv("DRAFTSAGE_OPGG_RANKING_PRIORITY"):
+        if priority.lower() in {"win_rate", "tier"}:
+            cfg.opgg.ranking_priority = priority.lower()  # type: ignore[assignment]
+    if min_pr := os.getenv("DRAFTSAGE_OPGG_MIN_PICK_RATE"):
+        cfg.opgg.min_pick_rate = float(min_pr)
     if lockfile := os.getenv("DRAFTSAGE_LCU_LOCKFILE_PATH"):
         cfg.lcu.lockfile_path = lockfile
     if host := os.getenv("DRAFTSAGE_HOST"):

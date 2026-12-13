@@ -59,8 +59,13 @@ class TeamCompSummary(BaseModel):
     tank_count: int = 0
     engage_count: int = 0
     peel_count: int = 0
+    dive_count: int = 0
+    assassin_count: int = 0
+    poke_count: int = 0
+    picked_count: int = 0
     needed_damage_type: str = ""
     needs_engage: bool = False
+    threat_tags: list[str] = Field(default_factory=list)
     gap_summary: str = "Early draft — balanced composition options open."
 
 
@@ -81,6 +86,7 @@ class DraftState(BaseModel):
     my_bans: list[BanEntry] = Field(default_factory=list)
     their_bans: list[BanEntry] = Field(default_factory=list)
     team_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
+    enemy_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
     anonymized: bool = True
     draft_fingerprint: str = ""
     scenario_name: str = ""
@@ -164,9 +170,9 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
 
 
 def compute_team_comp(
-    slots: list[DraftSlot], ddragon: DataDragonService
+    slots: list[DraftSlot], ddragon: DataDragonService, is_enemy: bool = False
 ) -> TeamCompSummary:
-    ad = ap = tanks = engage = peel = 0
+    ad = ap = pure_ad = pure_ap = mixed = tanks = engage = peel = dive = assassins = poke = 0
     picked_count = 0
     for slot in slots:
         name = slot.champion_name or slot.intent_champion_name
@@ -178,11 +184,14 @@ def compute_team_comp(
         picked_count += 1
         if info.damage_type == "AD":
             ad += 1
+            pure_ad += 1
         elif info.damage_type == "AP":
             ap += 1
+            pure_ap += 1
         elif info.damage_type == "MIXED":
+            # Hybrid/mixed auto-attackers (Jax, Yone, Kai'Sa) are primarily physical threats with light magic damage
             ad += 1
-            ap += 1
+            mixed += 1
         traits = set(info.traits)
         if "tank" in traits or "frontline" in traits:
             tanks += 1
@@ -190,31 +199,70 @@ def compute_team_comp(
             engage += 1
         if "peel" in traits or "enchanter" in traits or "anti_dive" in traits:
             peel += 1
+        if traits.intersection({"diver", "mobility", "skirmisher", "playmaker", "engage"}):
+            dive += 1
+        if "assassin" in traits:
+            assassins += 1
+        if "poke" in traits or "siege" in traits or "artillery" in traits:
+            poke += 1
+
+    # Display AP count includes pure AP champions (plus 1 if 2+ mixed champions provide meaningful magic damage)
+    effective_ap = pure_ap + (1 if mixed >= 2 and pure_ap == 0 else 0)
+
+    threat_tags: list[str] = []
+    if picked_count >= 2:
+        if ad >= 3 and pure_ap == 0:
+            threat_tags.append("Heavy AD")
+        elif pure_ap >= 3 and pure_ad == 0:
+            threat_tags.append("Heavy AP")
+        if tanks >= 2:
+            threat_tags.append("Multi-Tank")
+        if dive >= 2:
+            threat_tags.append("Heavy Dive/Mobility")
+        if assassins >= 1 and dive >= 2:
+            threat_tags.append("Assassin Threat")
+        elif assassins >= 2:
+            threat_tags.append("Double Assassin")
+        if poke >= 2:
+            threat_tags.append("Poke/Siege")
 
     needed_dmg = ""
     gaps: list[str] = []
-    if picked_count >= 2:
-        if ap == 0 and ad >= 2:
-            needed_dmg = "AP"
-            gaps.append("Heavy AD draft — prioritize AP magic damage to prevent armor stacking")
-        elif ad == 0 and ap >= 2:
-            needed_dmg = "AD"
-            gaps.append("Heavy AP draft — AD threat prevents enemy MR stacking")
-    needs_engage = picked_count >= 2 and engage == 0
-    if needs_engage:
-        gaps.append("No primary engage tool yet")
-    if picked_count >= 3 and tanks == 0:
-        gaps.append("Squishy frontline — consider tank/bruiser or strong disengage")
+    if is_enemy:
+        if picked_count == 0:
+            summary_text = "No enemy picks locked yet — prioritize comfort and high-WR blind picks."
+        elif threat_tags:
+            summary_text = f"Enemy threats across {picked_count} picks: {', '.join(threat_tags)}."
+        else:
+            summary_text = f"Enemy showing balanced damage across {picked_count} revealed picks."
+    else:
+        if picked_count >= 2:
+            if pure_ap == 0 and ad >= 2:
+                needed_dmg = "AP"
+                gaps.append("Heavy AD draft — prioritize AP magic damage to prevent armor stacking")
+            elif ad == 0 and pure_ap >= 2:
+                needed_dmg = "AD"
+                gaps.append("Heavy AP draft — AD threat prevents enemy MR stacking")
+        needs_engage = picked_count >= 2 and engage == 0
+        if needs_engage:
+            gaps.append("No primary engage tool yet")
+        if picked_count >= 3 and tanks == 0:
+            gaps.append("Squishy frontline — consider tank/bruiser or strong disengage")
+        summary_text = "; ".join(gaps) + "." if gaps else "Balanced damage profile and draft flexibility."
 
-    summary_text = "; ".join(gaps) + "." if gaps else "Balanced damage profile and draft flexibility."
     return TeamCompSummary(
         ad_count=ad,
-        ap_count=ap,
+        ap_count=effective_ap,
         tank_count=tanks,
         engage_count=engage,
         peel_count=peel,
+        dive_count=dive,
+        assassin_count=assassins,
+        poke_count=poke,
+        picked_count=picked_count,
         needed_damage_type=needed_dmg,
-        needs_engage=needs_engage,
+        needs_engage=(picked_count >= 2 and engage == 0) if not is_enemy else False,
+        threat_tags=threat_tags,
         gap_summary=summary_text,
     )
 
@@ -324,7 +372,8 @@ def parse_champ_select_session(
     time_left = int(timer.get("adjustedTimeLeftInPhase", timer.get("timeLeftInPhase", 0)) or 0)
     my_side: Literal["blue", "red"] = "blue" if local_cell_id < 5 else "red"
 
-    comp = compute_team_comp(my_slots, ddragon)
+    comp = compute_team_comp(my_slots, ddragon, is_enemy=False)
+    enemy_comp = compute_team_comp(their_slots, ddragon, is_enemy=True)
     fingerprint_raw = json.dumps(
         {
             "phase": phase,
@@ -357,6 +406,7 @@ def parse_champ_select_session(
         my_bans=[_to_ban(cid) for cid in my_ban_ids],
         their_bans=[_to_ban(cid) for cid in their_ban_ids],
         team_comp=comp,
+        enemy_comp=enemy_comp,
         anonymized=True,
         draft_fingerprint=fp,
         scenario_name=scenario_name,

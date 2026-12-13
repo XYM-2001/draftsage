@@ -60,3 +60,66 @@ async def test_simulator_and_agent_ban_and_pick_turns(tmp_path):
     # Galio or Vex or Ahri should surface strongly vs Sylas
     top_names = {r.champion_name for r in pick_rec.recommendations}
     assert top_names.intersection({"Galio", "Ahri", "Vex", "Orianna"})
+
+
+@pytest.mark.asyncio
+async def test_opgg_prefers_win_rate_over_tier_and_keeps_all_champions():
+    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate")
+    mid_meta = await opgg.get_lane_meta("MIDDLE")
+
+    # Verify list is strictly ordered by win_rate descending (for champions >= min_pick_rate)
+    win_rates = [c.win_rate for c in mid_meta]
+    assert win_rates == sorted(win_rates, reverse=True)
+    # Tier-2/3 higher-WR champions must appear ahead of Tier-1 lower-WR champions
+    galio_idx = next(i for i, c in enumerate(mid_meta) if c.champion_name == "Galio")
+    syndra_idx = next(i for i, c in enumerate(mid_meta) if c.champion_name == "Syndra")
+    zed_idx = next(i for i, c in enumerate(mid_meta) if c.champion_name == "Zed")
+    assert galio_idx < syndra_idx < zed_idx
+    assert mid_meta[0].win_rate_rank == 1
+
+    # Verify live OP.GG parser does NOT truncate at 25 rows — row #35 with 54.8% WR Tier-4 becomes #1 WR
+    synthetic_rows = [
+        {"name": f"Tier1Champ{i}", "tier": 1, "win_rate": 49.5 + (i * 0.02), "pick_rate": 8.0, "ban_rate": 5.0}
+        for i in range(34)
+    ]
+    synthetic_rows.append(
+        {"name": "PocketHighWR", "tier": 4, "win_rate": 54.8, "pick_rate": 2.4, "ban_rate": 1.2}
+    )
+    merged = opgg._merge_live_lane_meta("MIDDLE", {"data": synthetic_rows})
+    assert len(merged) == 35
+    assert merged[0].champion_name == "PocketHighWR"
+    assert merged[0].win_rate_rank == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_considers_all_10_board_picks_and_enemy_comp_threats():
+    ddragon = DataDragonService()
+    sim = DraftSimulator(ddragon)
+    profile = build_demo_player_profile(ddragon, preferred_role="TOP")
+
+    cfg = AppConfig()
+    cfg.llm.provider_order = ["statistical_fallback"]
+    router = LLMRouter(cfg, SecretStore())
+    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate")
+    agent = DraftAdvisorAgent(ddragon, opgg, router)
+
+    # Top Lane scenario vs Jax + Viego + Yone + Kai'Sa + Rakan (Heavy AD + Heavy Dive)
+    state = sim.select_scenario("top_heavy_ad", 1)
+    assert "Heavy AD" in state.enemy_comp.threat_tags
+    assert "Heavy Dive/Mobility" in state.enemy_comp.threat_tags
+
+    rec = await agent.recommend(state, profile, auto_pushed=True)
+    assert rec.opgg_ranking_priority == "win_rate"
+    assert rec.evaluated_candidates_count >= 10
+    assert len(rec.board_picks_considered["allies_locked"]) == 4
+    assert len(rec.board_picks_considered["enemies_revealed"]) == 5
+    assert len(rec.board_picks_considered["bans"]) == 10
+
+    # Malphite (#1 WR + anti-AD + counters Jax/Viego/Yone + synergizes with Orianna/MF) should be #1
+    assert rec.recommendations[0].champion_name == "Malphite"
+    assert rec.recommendations[0].win_rate_rank == 1
+    # Quality-bounded diversity: 50.0% baseline picks must NOT displace high-WR anti-AD/anti-dive picks
+    assert all(r.meta_win_rate >= 51.5 for r in rec.recommendations)
+    rec_names = {r.champion_name for r in rec.recommendations}
+    assert len(rec_names.intersection({"Malphite", "Poppy", "Shen", "Ornn"})) >= 3
+

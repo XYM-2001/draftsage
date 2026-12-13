@@ -1,14 +1,20 @@
-import { ShieldCheck, Lock } from "lucide-react";
+import { AlertTriangle, Lock, Pencil, Plus, ShieldCheck } from "lucide-react";
 import type { BanEntry, DraftSlot, TeamCompSummary } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
 interface TeamRailProps {
   side: "blue" | "red";
+  teamKey: "my" | "their";
   title: string;
   slots: DraftSlot[];
   bans: BanEntry[];
   comp?: TeamCompSummary;
+  isEnemyComp?: boolean;
   anonymized: boolean;
+  editable?: boolean;
+  onEditSlot?: (team: "my" | "their", slot: DraftSlot) => void;
+  onAddBan?: (team: "my" | "their") => void;
+  onRemoveBan?: (team: "my" | "their", championName: string) => void;
 }
 
 const ROLE_SHORT: Record<string, string> = {
@@ -19,31 +25,66 @@ const ROLE_SHORT: Record<string, string> = {
   UTILITY: "SUP",
 };
 
-export function TeamRail({ side, title, slots, bans, comp, anonymized }: TeamRailProps) {
+export function TeamRail({
+  side,
+  teamKey,
+  title,
+  slots,
+  bans,
+  comp,
+  isEnemyComp = false,
+  anonymized,
+  editable = false,
+  onEditSlot,
+  onAddBan,
+  onRemoveBan,
+}: TeamRailProps) {
   const paddedBans: Array<BanEntry | null> = Array.from({ length: 5 }, (_, i) => bans[i] ?? null);
 
   return (
     <section className="panel" aria-label={title}>
       <div className="panel-header">
         <h2 className={`panel-title panel-title--${side}`}>{title}</h2>
-        {anonymized && (
-          <span
-            className="role-tag"
-            title="Riot Ranked Champ Select Anonymity active: non-party Riot IDs are never exposed"
-            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-          >
-            <Lock size={10} /> Anon
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {editable && (
+            <span className="role-tag" title="Click any champion or ban slot to edit draft picks">
+              Editable
+            </span>
+          )}
+          {anonymized && (
+            <span
+              className="role-tag"
+              title="Riot Ranked Champ Select Anonymity active: non-party Riot IDs are never exposed"
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <Lock size={10} /> Anon
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Ban Row */}
       <div className="ban-strip" aria-label={`${title} Bans`}>
         {paddedBans.map((ban, idx) => (
-          <div
+          <button
             key={idx}
-            className={`ban-slot ${ban ? "ban-slot--filled" : ""}`}
-            title={ban ? `Banned: ${ban.champion_name}` : "Empty ban slot"}
+            type="button"
+            className={`ban-slot ${ban ? "ban-slot--filled" : ""} ${editable ? "ban-slot--editable" : ""}`}
+            disabled={!editable}
+            onClick={() => {
+              if (!editable) return;
+              if (ban && onRemoveBan) onRemoveBan(teamKey, ban.champion_name);
+              else if (!ban && onAddBan) onAddBan(teamKey);
+            }}
+            title={
+              ban
+                ? editable
+                  ? `Banned: ${ban.champion_name} (click to remove)`
+                  : `Banned: ${ban.champion_name}`
+                : editable
+                ? "Click to add a ban"
+                : "Empty ban slot"
+            }
           >
             {ban ? (
               ban.icon_url ? (
@@ -51,27 +92,45 @@ export function TeamRail({ side, title, slots, bans, comp, anonymized }: TeamRai
               ) : (
                 <span>{ban.champion_name.slice(0, 3)}</span>
               )
+            ) : editable ? (
+              <Plus size={12} />
             ) : (
               <span>B{idx + 1}</span>
             )}
-          </div>
+          </button>
         ))}
       </div>
 
       {/* 5 Player Draft Slots */}
       <div className="team-list">
         {slots.map((slot) => {
-          const champDisplay = slot.champion_name || (slot.intent_champion_name ? `Hover: ${slot.intent_champion_name}` : "Selecting...");
+          const champDisplay =
+            slot.champion_name ||
+            (slot.intent_champion_name ? `Hover: ${slot.intent_champion_name}` : "Selecting...");
           const rowClasses = [
             "draft-slot",
             slot.is_self ? "draft-slot--self" : "",
             slot.is_acting_now ? "draft-slot--acting" : "",
+            editable ? "draft-slot--editable" : "",
           ]
             .filter(Boolean)
             .join(" ");
 
           return (
-            <div key={slot.cell_id} className={rowClasses}>
+            <div
+              key={slot.cell_id}
+              className={rowClasses}
+              role={editable ? "button" : undefined}
+              tabIndex={editable ? 0 : undefined}
+              onClick={() => editable && onEditSlot && onEditSlot(teamKey, slot)}
+              onKeyDown={(e) => {
+                if (editable && onEditSlot && (e.key === "Enter" || e.key === " ")) {
+                  e.preventDefault();
+                  onEditSlot(teamKey, slot);
+                }
+              }}
+              title={editable ? `Click to pick or swap ${slot.display_label}'s champion` : undefined}
+            >
               <ChampionPortrait
                 name={slot.champion_name || slot.intent_champion_name || slot.display_label}
                 iconUrl={slot.icon_url}
@@ -81,10 +140,12 @@ export function TeamRail({ side, title, slots, bans, comp, anonymized }: TeamRai
                   <span className={`slot-champ ${!slot.champion_name ? "slot-champ--empty" : ""}`}>
                     {champDisplay}
                   </span>
-                  {slot.is_acting_now && (
+                  {slot.is_acting_now ? (
                     <span className="acting-badge">
                       {slot.action_type === "ban" ? "Banning" : "Picking"}
                     </span>
+                  ) : (
+                    editable && <Pencil size={11} className="slot-edit-icon" />
                   )}
                 </div>
                 <div className="slot-meta">
@@ -99,17 +160,29 @@ export function TeamRail({ side, title, slots, bans, comp, anonymized }: TeamRai
         })}
       </div>
 
-      {/* Optional Allied Team Composition Balance */}
+      {/* Team Composition / Enemy Threat Profile */}
       {comp && (
         <div className="comp-body" style={{ borderTop: "1px solid var(--border-subtle)" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span className="kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-              <ShieldCheck size={12} /> Team Comp Profile
+              {isEnemyComp ? <AlertTriangle size={12} color="var(--red-side)" /> : <ShieldCheck size={12} />}
+              {isEnemyComp ? "Enemy Threat Profile" : "Allied Comp Profile"}
             </span>
-            {comp.needed_damage_type && (
+            {!isEnemyComp && comp.needed_damage_type && (
               <span className="meta-pill meta-pill--gold">Need {comp.needed_damage_type}</span>
             )}
           </div>
+
+          {isEnemyComp && comp.threat_tags.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+              {comp.threat_tags.map((t) => (
+                <span key={t} className="archetype-tag archetype-tag--ban" style={{ fontSize: 10.5 }}>
+                  {t}
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="comp-metrics">
             <div className="comp-stat">
               <span>AD / AP</span>
@@ -122,12 +195,12 @@ export function TeamRail({ side, title, slots, bans, comp, anonymized }: TeamRai
               <strong>{comp.tank_count}</strong>
             </div>
             <div className="comp-stat">
-              <span>Engage</span>
-              <strong>{comp.engage_count}</strong>
+              <span>{isEnemyComp ? "Dive" : "Engage"}</span>
+              <strong>{isEnemyComp ? comp.dive_count : comp.engage_count}</strong>
             </div>
             <div className="comp-stat">
-              <span>Peel</span>
-              <strong>{comp.peel_count}</strong>
+              <span>{isEnemyComp ? "Poke" : "Peel"}</span>
+              <strong>{isEnemyComp ? comp.poke_count : comp.peel_count}</strong>
             </div>
           </div>
           <p className="comp-note">{comp.gap_summary}</p>
