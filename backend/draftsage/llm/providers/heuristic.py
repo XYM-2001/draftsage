@@ -69,16 +69,18 @@ class StatisticalFallbackProvider(LLMProvider):
                 pr = float(stat.get("pick_rate", 5.0))
                 tier = int(stat.get("tier", 3))
                 # Strictly prefer OP.GG win rate over tier when ranking_priority == "win_rate"
-                wr_weight = 9.2 if ranking_priority == "win_rate" else 4.8
+                wr_weight = 10.5 if ranking_priority == "win_rate" else 5.0
                 tier_weight = 0.25 if ranking_priority == "win_rate" else 3.2
-                base = (wr - 48.0) * wr_weight + br * 0.95 + pr * 0.45 + (4 - tier) * tier_weight
+                base = (wr - 48.0) * wr_weight + br * 1.05 + pr * 0.5 + (4 - tier) * tier_weight
                 if not same_role:
                     base *= 0.72  # cross-role bans still considered when they hard-counter allies
                 threat_scores[name] = {
                     "stat": stat,
                     "score": base,
+                    "ally_threats": [],
                     "counters_pool": [],
                     "synergy_denial": [],
+                    "pool_bonus": 0.0,
                     "delta": 0.0,
                 }
             return threat_scores[name]
@@ -89,7 +91,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 continue
             _ensure_entry(stat, same_role=True)
 
-        # Also consider high-win-rate threats from other roles that counter allied hovers/picks
+        # Prioritize high-win-rate threats across all roles that counter revealed/hovered allies or complete enemy combos
         for r_name, r_stats in all_roles_meta.items():
             for stat in r_stats:
                 low = stat["champion_name"].lower()
@@ -100,8 +102,8 @@ class StatisticalFallbackProvider(LLMProvider):
                     if opp.lower() in ally_lower:
                         entry = _ensure_entry(stat, same_role=(r_name == role))
                         delta = abs(float(edge.get("delta", 2.0)))
-                        entry["score"] += delta * 4.2
-                        entry["counters_pool"].append(
+                        entry["score"] += delta * 5.0
+                        entry["ally_threats"].append(
                             f"Counters ally {opp} ({edge['win_rate']}% WR)"
                         )
                         entry["delta"] = max(entry["delta"], delta)
@@ -110,12 +112,12 @@ class StatisticalFallbackProvider(LLMProvider):
                     if any(e.lower() == syn["ally"].lower() for e in enemy_champs):
                         entry = _ensure_entry(stat, same_role=(r_name == role))
                         s_delta = abs(float(syn.get("synergy_delta", 2.0)))
-                        entry["score"] += s_delta * 3.5
+                        entry["score"] += s_delta * 4.5
                         entry["synergy_denial"].append(
                             f"Denies {syn['ally']}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
                         )
 
-        # Boost enemies that directly counter the user's comfort pool (full comfort pool, not just top 4)
+        # Secondary tie-breaker: moderate boost for enemies countering the player's comfort pool (capped <= 9.0 pts)
         comfort_lower = {c.lower() for c in comfort_pool}
         for stat in meta_stats:
             if stat["champion_name"].lower() not in comfort_lower:
@@ -137,7 +139,10 @@ class StatisticalFallbackProvider(LLMProvider):
                     },
                 )
                 entry = _ensure_entry(opp_stat, same_role=True)
-                entry["score"] += delta * 6.8
+                add_pts = min(9.0 - entry["pool_bonus"], delta * 2.6)
+                if add_pts > 0:
+                    entry["score"] += add_pts
+                    entry["pool_bonus"] += add_pts
                 entry["counters_pool"].append(
                     f"Counters your {stat['champion_name']} ({weak['win_rate']}% WR)"
                 )
@@ -151,25 +156,33 @@ class StatisticalFallbackProvider(LLMProvider):
             wr = float(stat.get("win_rate", 51.0))
             wr_rank = int(stat.get("win_rate_rank", 0) or 0)
             tier = int(stat.get("tier", 2) or 2)
+            ally_threats = list(dict.fromkeys(item["ally_threats"]))
             pool_threats = list(dict.fromkeys(item["counters_pool"]))
             synergy_denials = list(dict.fromkeys(item["synergy_denial"]))
+            all_threats = [*ally_threats, *pool_threats]
 
-            wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {role})" if wr_rank else "")
-            if pool_threats:
-                tag = "Pool Protector Ban"
+            stat_role = str(stat.get("role") or role).upper()
+            wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {stat_role})" if wr_rank else "")
+            if ally_threats:
+                tag = "Team Counter Ban"
                 rationale = (
-                    f"{name} holds {wr_label} and threatens your draft ({'; '.join(pool_threats[:2])})."
+                    f"{name} holds {wr_label} and directly punishes your team draft ({'; '.join(ally_threats[:2])})."
                 )
             elif synergy_denials:
                 tag = "Combo Denial Ban"
                 rationale = (
                     f"{name} holds {wr_label} and completes a dangerous enemy pairing ({synergy_denials[0]})."
                 )
-            elif wr >= 52.4:
+            elif wr >= 52.3:
                 tag = "Top Win-Rate Ban"
                 rationale = (
                     f"{name} leads {role} with {wr_label} ({stat.get('ban_rate', 8.0)}% BR), "
-                    f"outperforming higher-tier popularity picks in actual game outcomes."
+                    f"outperforming lower-WR popularity picks in actual match outcomes."
+                )
+            elif pool_threats:
+                tag = "Pool Protector Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and threatens your personal pool ({'; '.join(pool_threats[:2])})."
                 )
             else:
                 tag = "High-Threat Ban"
@@ -178,7 +191,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"and {stat.get('pick_rate', 8.0)}% pick rate."
                 )
 
-            conf = int(max(64, min(97, round(54 + item["score"] * 0.45))))
+            conf = int(max(64, min(97, round(54 + item["score"] * 0.42))))
             recs.append(
                 ChampionRecommendation(
                     rank=idx,
@@ -190,7 +203,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     opgg_tier=tier,
                     matchup_delta=round(float(item["delta"]), 1),
                     rationale=rationale,
-                    counter_notes=pool_threats[:3]
+                    counter_notes=all_threats[:3]
                     or [f"{wr_label} · {stat.get('pick_rate', 7.0)}% PR"],
                     synergy_notes=synergy_denials[:2]
                     or [f"Protects {', '.join((comfort_pool + ally_all)[:3]) or 'your squad'}"],
@@ -320,65 +333,66 @@ class StatisticalFallbackProvider(LLMProvider):
             comp_bonus = 0.0
 
             if needed_dmg and dmg == needed_dmg:
-                comp_bonus += 6.5
+                comp_bonus += 7.0
                 synergy_notes.append(f"Balances allied team with {needed_dmg} damage")
             if needs_engage and "engage" in traits:
-                comp_bonus += 5.5
+                comp_bonus += 6.0
                 synergy_notes.append("Provides primary engage your comp lacks")
             if needs_frontline and traits.intersection({"tank", "frontline"}):
-                comp_bonus += 4.5
+                comp_bonus += 5.0
                 synergy_notes.append("Anchors frontline for squishy allies")
 
             if "Heavy AD" in enemy_threats and traits.intersection({"anti_ad", "tank"}):
-                comp_bonus += 7.5
+                comp_bonus += 8.5
                 counter_notes.append("Punishes enemy Heavy AD comp with armor scaling")
             if "Heavy AP" in enemy_threats and "anti_ap" in traits:
-                comp_bonus += 7.5
+                comp_bonus += 8.5
                 counter_notes.append("Neutralizes enemy Heavy AP damage profile")
             if "Multi-Tank" in enemy_threats and traits.intersection({"anti_tank", "hypercarry", "scaling"}):
-                comp_bonus += 6.0
+                comp_bonus += 6.5
                 counter_notes.append("Shreds enemy Multi-Tank frontline in teamfights")
             if ("Heavy Dive/Mobility" in enemy_threats or "Assassin Threat" in enemy_threats) and traits.intersection(
                 {"anti_dash", "anti_dive", "anti_assassin", "peel"}
             ):
-                comp_bonus += 6.5
+                comp_bonus += 7.5
                 counter_notes.append("Shuts down enemy dive/mobility picks across all lanes")
 
-            # 4. Personal Riot Mastery & Recent Form
+            # 4. Personal Riot Mastery & Recent Form (strictly secondary tie-breaker, capped <= 8.5 pts)
+            # Never overrides stronger counter matchups, significantly higher OP.GG win rates, or key comp answers.
             comfort_score = 0.0
             if personal_games >= 3 and personal_wr is not None:
-                comfort_score += (personal_wr - 48.0) * 0.9 + min(personal_games, 15) * 0.65
+                form_bonus = (personal_wr - 50.0) * 0.25 + min(personal_games, 15) * 0.12
+                comfort_score += max(-2.5, min(5.0, form_bonus))
             if mastery_pts >= 50_000:
-                comfort_score += min(mastery_pts / 40_000.0, 8.0)
+                comfort_score += min(mastery_pts / 100_000.0, 3.5)
+            comfort_score = max(-2.5, min(8.5, comfort_score))
 
             # 5. OP.GG Win Rate STRICTLY prioritized over Tier
             if ranking_priority == "win_rate":
-                meta_score = (meta_wr - 49.0) * 7.8 + (4 - tier) * 0.3
+                meta_score = (meta_wr - 49.0) * 8.8 + (4 - tier) * 0.25
             else:
-                meta_score = (meta_wr - 49.0) * 4.2 + (4 - tier) * 2.8
+                meta_score = (meta_wr - 49.0) * 4.5 + (4 - tier) * 2.8
 
             total = (
-                48.0
+                46.0
                 + meta_score
-                + counter_delta * 4.6
-                + synergy_delta * 3.4
-                + comfort_score
+                + counter_delta * 5.8
+                + synergy_delta * 4.2
                 + comp_bonus
+                + comfort_score
             )
 
-            # Assign primary strategic archetype tag (highlighting Top Win Rate, Counter, Synergy, Comfort)
-            if counter_delta >= 2.2 and wr_rank in {1, 2, 3} and synergy_delta >= 2.0:
+            # Assign primary strategic archetype tag (Counter -> Top Win Rate -> Synergy -> Comfort tie-breaker)
+            if counter_delta >= 2.0 and meta_wr >= 51.0:
                 tag = "Hard Counter"
-            elif counter_delta >= 2.2 and meta_wr >= 52.0:
-                tag = "Hard Counter"
-            elif wr_rank in {1, 2, 3} and meta_wr >= 52.5:
+            elif wr_rank in {1, 2, 3} and meta_wr >= 52.3:
                 tag = "Top Win Rate"
-            elif comfort_score >= 11.0:
-                tag = "Comfort + Meta"
-            elif synergy_delta >= 2.0 or comp_bonus >= 5.5:
+            elif synergy_delta >= 2.0 or comp_bonus >= 6.0:
                 tag = "Team Synergy"
-            elif counter_delta >= 1.8:
+            elif counter_delta >= 1.5:
                 tag = "Hard Counter"
+            elif comfort_score >= 4.5 and meta_wr >= 50.8 and counter_delta >= -0.5:
+                tag = "Comfort + Meta"
             else:
                 tag = "Blind-Safe Flex"
 
@@ -445,15 +459,15 @@ class StatisticalFallbackProvider(LLMProvider):
                 f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
             )
             parts.append(wr_label)
-            if item["personal_games"] > 0 and item["personal_wr"] is not None:
-                parts.append(
-                    f"your {item['personal_wr']}% WR over {item['personal_games']} games "
-                    f"({item['mastery_pts']:,} mastery pts)"
-                )
             if item["counter_delta"] > 0:
                 parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
             if item["synergy_delta"] > 0:
                 parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
+            if item["personal_games"] > 0 and item["personal_wr"] is not None:
+                parts.append(
+                    f"bonus comfort ({item['personal_wr']}% WR over {item['personal_games']} games, "
+                    f"{item['mastery_pts']:,} mastery pts)"
+                )
 
             tradeoff = (
                 "Slower early lane tempo; track jungle pathing until first item spike."

@@ -24,11 +24,14 @@ logger = logging.getLogger(__name__)
 DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant League of Legends Draft & Ban/Pick tactical analyst.
 
 CORE RIOT COMPLIANCE & ANALYTICAL RULES:
-1. NEVER dictate a single mandatory champion. ALWAYS return 3 to 5 distinct, diverse champion recommendations spanning strategic angles (e.g., Top Win Rate, Hard Counter, Comfort + Meta, Team Synergy, Blind-Safe Flex for picks; Pool Protector Ban, Top Win-Rate Ban, Combo Denial Ban for bans) AND explicitly explain each option's tradeoff so the player makes the final decision.
+1. NEVER dictate a single mandatory champion. ALWAYS return 3 to 5 distinct, diverse champion recommendations spanning strategic angles (e.g., Hard Counter, Top Win Rate, Team Synergy, Blind-Safe Flex, Comfort + Meta for picks; Top Win-Rate Ban, Enemy Combo Denial, Team Counter Ban, Pool Protector Ban for bans) AND explicitly explain each option's tradeoff so the player makes the final decision.
 2. NEVER recommend a champion that is already banned or locked in this draft.
-3. PREFER OP.GG WIN RATE OVER TIER: When evaluating OP.GG data, prioritize concrete win rate (`wr`, `wr_rank`), counter matchup win rates, and synergy win rates ahead of OP.GG tier labels (e.g., a 53.1% WR Tier-2 champion beats a 50.8% WR Tier-1 popularity pick).
-4. CONSIDER ALL CHAMPION PICKS ON THE BOARD: Evaluate EVERY revealed and hovered champion across BOTH teams (all 4 allies and all 5 enemies, plus all bans), including cross-role counters, team-wide synergy, allied composition gaps (AD/AP balance, frontline, engage, peel), and enemy composition threats (Heavy AD/AP, Multi-Tank, Heavy Dive/Mobility, Assassins, Poke).
-5. Ground EVERY recommendation in concrete numbers: user's Riot Mastery & recent Match History win rate, OP.GG win rate & win-rate rank, counter deltas vs ALL revealed enemies, and synergy win rates with ALL revealed allies.
+3. STRICT PRIORITY HIERARCHY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY:
+   - PRIMARY (#1): Champion counter matchups against ALL revealed enemy picks + enemy composition threat answers (Heavy AD/AP, Multi-Tank, Heavy Dive/Mobility, Assassins, Poke).
+   - PRIMARY (#2): Concrete OP.GG patch win rate (`wr`, `wr_rank` — strictly preferred over OP.GG tier labels) and cross-role ally synergy / allied team-comp balance (AD/AP mix, frontline, engage, peel).
+   - SECONDARY (#3 — TIE-BREAKER ONLY): User's personal Riot Champion Mastery & recent Match History. NEVER let high mastery override a significantly stronger counter matchup, higher OP.GG win rate, or critical team-comp need. Recommend unplayed/0-mastery champions freely when they clearly win the draft on counters, win rate, and synergy; use mastery only to break close ties or as at most one secondary `Comfort + Meta` option when the champion is already competitively strong.
+4. CONSIDER ALL CHAMPION PICKS ON THE BOARD: Evaluate EVERY revealed and hovered champion across BOTH teams (all 4 allies and all 5 enemies, plus all bans), including cross-role counters, team-wide synergy, allied composition gaps, and enemy composition threats.
+5. Ground EVERY recommendation in concrete numbers: counter deltas vs ALL revealed enemies, OP.GG win rate & win-rate rank, synergy win rates with ALL revealed allies, and (where relevant) user's Riot Mastery & recent Match History.
 6. NEVER reference hidden teammates' identities, NEVER mention estimated MMR/ELO, NEVER reference Arena Augment win rates, and NEVER suggest dodging.
 7. Keep rationales sharp, scannable, and tactical (1-2 sentences each) — the user is actively on a 30-second draft clock.
 """
@@ -416,16 +419,16 @@ class DraftAdvisorAgent:
         prompt_obj = {
             "task": (
                 f"Recommend 4 diverse {context['turn_type'].upper()} options for {context['role']} "
-                f"({context['my_side'].upper()} side). Prioritize OP.GG win rate over tier, and "
-                "account for EVERY ally and enemy champion pick on the board."
+                f"({context['my_side'].upper()} side). Prioritize champion counters, OP.GG patch win rate "
+                "(over tier), and full 10-pick team synergy/comp balance FIRST; treat personal mastery "
+                "and recent history strictly as a secondary tie-breaker."
             ),
+            "priority_order": [
+                "1. Counter matchups vs ALL revealed enemies & enemy threat answers",
+                "2. OP.GG patch win rate (win rate > tier) & full-team synergy / comp balance",
+                "3. Personal Riot mastery & recent match history (secondary tie-breaker only)",
+            ],
             "opgg_ranking_priority": context["opgg_ranking_priority"],
-            "player_summary": {
-                "role": context["role"],
-                "recent_win_rate": profile.recent_win_rate,
-                "all_recent_champions": compact_personal,
-                "all_masteries": compact_mastery,
-            },
             "full_draft_board": {
                 "all_ally_picks_and_hovers": context["ally_board_slots"],
                 "all_enemy_picks": context["enemy_board_slots"],
@@ -437,5 +440,11 @@ class DraftAdvisorAgent:
                 "cross_role_ally_synergies": context["ally_board_synergies"],
             },
             "all_available_candidates_sorted_by_opgg_win_rate": compact_meta,
+            "player_mastery_tiebreaker": {
+                "role": context["role"],
+                "recent_win_rate": profile.recent_win_rate,
+                "all_recent_champions": compact_personal,
+                "all_masteries": compact_mastery,
+            },
         }
         return json.dumps(prompt_obj, indent=2)

@@ -50,9 +50,10 @@ DraftSage never evaluates your lane matchup in isolation. Every recommendation t
 | **Allied Composition Gaps (`team_comp`)** | Detects heavy AD / missing AP magic damage, heavy AP / missing AD, lack of primary engage, and squishy frontlines. |
 | **Enemy Threat Profile (`enemy_comp`)** | Separates pure AD, pure AP, and mixed auto-attackers (e.g., Jax, Yone, Kai'Sa) to accurately flag `Heavy AD`, `Heavy AP`, `Multi-Tank`, `Heavy Dive/Mobility`, `Assassin Threat` / `Double Assassin`, and `Poke/Siege`. |
 | **Full Candidate Pool** | Unions all OP.GG role champions + all your Riot Mastery & recent match champions + Data Dragon role champions — reporting `evaluated_candidates_count` and exact `board_picks_considered` live in the UI coverage strip. |
+| **Priority Hierarchy (Draft Strength > Mastery)** | Ranks **champion counters & enemy threat answers**, **OP.GG patch win rate (over tier)**, and **team synergy / comp balance** first. Personal Riot mastery & recent form act strictly as a **secondary tie-breaker** so a high-mastery comfort pick never overrides a stronger counter or higher-win-rate draft answer. |
 
 > [!TIP]
-> **Example — Top Lane Counter vs Heavy AD Dive (`top_heavy_ad`)**: Against enemy `Jax + Viego + Yone + Kai'Sa + Rakan` with allied `Lee Sin + Orianna + Miss Fortune + Thresh`, DraftSage automatically flags enemy **`Heavy AD`** and **`Heavy Dive/Mobility`** on the Red rail and surfaces **`#1 Malphite`** (53.2% WR, `#1` in role, anti-AD + Orianna/MF wombo), **`#2 Poppy`** (52.9% WR, `#2`, shuts down all 5 enemy dashes), **`#3 Ornn`**, and **`#4 Shen`** — spanning 4 distinct tactical archetypes without diluting quality.
+> **Example — Top Lane Counter vs Heavy AD Dive (`top_heavy_ad`)**: Against enemy `Jax + Viego + Yone + Kai'Sa + Rakan` with allied `Lee Sin + Orianna + Miss Fortune + Thresh`, DraftSage automatically flags enemy **`Heavy AD`** and **`Heavy Dive/Mobility`** on the Red rail and surfaces **`#1 Malphite`** (53.2% WR, `#1` in role, anti-AD + Orianna/MF wombo), **`#2 Poppy`** (52.9% WR, `#2`, shuts down all 5 enemy dashes), **`#3 Shen`** (52.8% WR, `#3`), and **`#4 Ornn`** (52.6% WR, `#4`, comfort + engage) — spanning 4 distinct tactical archetypes without letting mastery override stronger counters/win rates.
 
 ---
 

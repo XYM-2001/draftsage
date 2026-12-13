@@ -65,15 +65,17 @@ flowchart TD
 
 If all LLM providers are exhausted, unconfigured, or offline, `StatisticalFallbackProvider` (`backend/draftsage/llm/providers/heuristic.py`) produces instant, compliant recommendations using a transparent multi-factor formula:
 
-### Pick Turn Scoring Factors
+### Pick Turn Scoring Factors (Priority Order)
 
-| Component | Weight / Logic | Purpose |
-| :--- | :--- | :--- |
-| **OP.GG Win Rate (Primary)** | `(meta_wr - 49.0) * 7.8 + (4 - tier) * 0.3` *(in `win_rate` mode)* | Strongly rewards high OP.GG patch win rate even for Tier 2/3/4 champions. *(In `tier` mode: `* 4.2` WR + `* 2.8` Tier.)* |
-| **Cross-Role Counter Delta** | `counter_delta * 4.6` | Aggregates OP.GG matchup advantages against **every revealed enemy pick across all 5 roles**, plus cross-role weakness lookups (`enemy_board_weaknesses`). |
-| **Cross-Role Synergy Delta** | `synergy_delta * 3.4` | Aggregates OP.GG synergy edges with **all locked & hovered allies** (`ally_board_synergies`). |
-| **Personal Riot Mastery & Form** | `(personal_wr - 48.0) * 0.9 + min(games, 15) * 0.65 + min(mastery / 40k, 8.0)` | Rewards champions you actively win on and have high mastery points with. |
-| **Allied Comp Gap & Enemy Threat Answer** | `+comp_bonus` (AP/AD balance, engage/frontline need, anti-AD vs `Heavy AD`, anti-AP vs `Heavy AP`, tank-shred vs `Multi-Tank`, anti-dive/peel vs `Heavy Dive/Mobility` & `Assassin Threat`) | Ensures picks solve full-team structural problems rather than just 1v1 laning. |
+| Priority | Component | Weight / Logic | Purpose |
+| :---: | :--- | :--- | :--- |
+| **1** | **Cross-Role Counter Delta & Enemy Threats** | `counter_delta * 5.8` + enemy threat answers (`+8.5` anti-AD/AP, `+7.5` anti-dive/assassin, `+6.5` anti-tank) | Highest impact: directly punishes **every revealed enemy pick across all 5 roles** and neutralizes enemy team-comp win conditions. |
+| **2** | **OP.GG Win Rate (Strictly > Tier)** | `(meta_wr - 49.0) * 8.8 + (4 - tier) * 0.25` *(in `win_rate` mode)* | Core patch strength: strongly rewards high OP.GG win rate even for Tier 2/3/4 champions. *(In `tier` mode: `* 4.5` WR + `* 2.8` Tier.)* |
+| **3** | **Team Synergy & Allied Comp Gaps** | `synergy_delta * 4.2` + comp balance (`+7.0` damage gap, `+6.0` engage, `+5.0` frontline) | Aggregates OP.GG synergy edges with **all locked & hovered allies** (`ally_board_synergies`) and fixes allied draft holes. |
+| **4** | **Personal Riot Mastery & Form *(Secondary Tie-Breaker)*** | Bounded to **`[-2.5, +8.5]` pts total** (max `+5.0` recent form + max `+3.5` mastery points) | Breaks close ties among strong draft picks without ever letting high mastery override a stronger counter, higher OP.GG win rate, or critical comp need. |
+
+> [!TIP]
+> **Same Hierarchy for LLM Providers**: `DRAFT_SYSTEM_INSTRUCTION` and `_build_user_prompt` enforce the exact same ranking order across Antigravity, Gemini API, and OpenAI-compatible models — placing full-board matchups and OP.GG win-rate stats first and labeling personal mastery explicitly as a secondary tie-breaker.
 
 ### Quality-Bounded Tactical Diversity
 To honor Riot Games' **Decision Diversity** policy without sacrificing recommendation quality:

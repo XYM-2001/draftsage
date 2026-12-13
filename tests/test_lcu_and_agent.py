@@ -123,3 +123,79 @@ async def test_agent_considers_all_10_board_picks_and_enemy_comp_threats():
     rec_names = {r.champion_name for r in rec.recommendations}
     assert len(rec_names.intersection({"Malphite", "Poppy", "Shen", "Ornn"})) >= 3
 
+
+@pytest.mark.asyncio
+async def test_agent_prioritizes_counters_and_win_rate_over_mastery():
+    from draftsage.agent.draft_agent import DRAFT_SYSTEM_INSTRUCTION
+    from draftsage.services.riot_api import (
+        ChampionMasterySummary,
+        PlayerProfile,
+        RecentChampionPerf,
+    )
+
+    ddragon = DataDragonService()
+    sim = DraftSimulator(ddragon)
+    syndra_info = ddragon.get_by_name("Syndra")
+    assert syndra_info is not None
+
+    # Extreme OTP profile: 600k mastery + 65% recent WR on Syndra, 0 mastery on Galio & Vex
+    otp_profile = PlayerProfile(
+        riot_id="OneTrick#NA1",
+        game_name="OneTrick",
+        tag_line="NA1",
+        platform="na1",
+        region="americas",
+        puuid="test-otp-puuid",
+        primary_role="MIDDLE",
+        total_recent_games=20,
+        recent_win_rate=65.0,
+        masteries=[
+            ChampionMasterySummary(
+                champion_id=syndra_info.champion_id,
+                champion_name="Syndra",
+                champion_key=syndra_info.key,
+                icon_url=syndra_info.icon_url,
+                mastery_level=45,
+                mastery_points=600_000,
+            )
+        ],
+        recent_champions=[
+            RecentChampionPerf(
+                champion_id=syndra_info.champion_id,
+                champion_name="Syndra",
+                champion_key=syndra_info.key,
+                icon_url=syndra_info.icon_url,
+                games=20,
+                wins=13,
+                losses=7,
+                win_rate=65.0,
+                avg_kills=8.2,
+                avg_deaths=3.5,
+                avg_assists=7.0,
+                kda=4.34,
+                avg_cs_per_min=8.4,
+                primary_role="MIDDLE",
+                recent_streak="W4",
+            )
+        ],
+        comfort_pool=["Syndra"],
+        data_source="riot_api",
+    )
+
+    cfg = AppConfig()
+    cfg.llm.provider_order = ["statistical_fallback"]
+    router = LLMRouter(cfg, SecretStore())
+    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate")
+    agent = DraftAdvisorAgent(ddragon, opgg, router)
+
+    # Enemy locked Sylas, Lee Sin, Aatrox, Jinx, Thresh -> 0-mastery counters Galio & Vex must beat 600k-mastery Syndra
+    pick_state = sim.select_scenario("mid_ranked_draft", 2)
+    pick_rec = await agent.recommend(pick_state, otp_profile, auto_pushed=True)
+
+    top_two = [r.champion_name for r in pick_rec.recommendations[:2]]
+    assert set(top_two) == {"Galio", "Vex"}
+    assert all(r.mastery_points == 0 for r in pick_rec.recommendations[:2])
+    assert pick_rec.recommendations[0].champion_name != "Syndra"
+    assert "COUNTERS, WIN RATE & COMP FIT OVER MASTERY" in DRAFT_SYSTEM_INSTRUCTION
+
+
