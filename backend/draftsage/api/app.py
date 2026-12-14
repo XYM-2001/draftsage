@@ -126,7 +126,8 @@ class AppStateContainer:
         )
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
-        self._auto_rec_task: asyncio.Task[None] | None = None
+        self._bg_llm_task: asyncio.Task[None] | None = None
+        self._rec_generation: int = 0
 
     async def startup(self) -> None:
         await self.ddragon.refresh()
@@ -172,16 +173,17 @@ class AppStateContainer:
             logger.debug("Background OP.GG prewarm skipped: %s", exc)
 
     async def shutdown(self) -> None:
-        self._cancel_auto_recommendation()
+        self._cancel_background_llm()
         prewarm = getattr(self, "_prewarm_task", None)
         if prewarm and not prewarm.done():
             prewarm.cancel()
         await self.lcu_watcher.stop()
 
-    def _cancel_auto_recommendation(self) -> None:
-        if self._auto_rec_task and not self._auto_rec_task.done():
-            self._auto_rec_task.cancel()
-        self._auto_rec_task = None
+    def _cancel_background_llm(self) -> None:
+        self._rec_generation += 1
+        if self._bg_llm_task and not self._bg_llm_task.done():
+            self._bg_llm_task.cancel()
+        self._bg_llm_task = None
 
     async def _ensure_profile(self) -> PlayerProfile:
         if not self.current_profile:
@@ -205,39 +207,86 @@ class AppStateContainer:
                 )
         return self.current_profile
 
-    async def _run_background_recommendation(self) -> None:
+    async def _run_background_llm(
+        self,
+        gen: int,
+        draft: DraftState,
+        profile: PlayerProfile,
+        turn_override: str | None,
+        auto_pushed: bool,
+    ) -> None:
+        """Run the configured LLM completely decoupled in the background and push when ready."""
         try:
-            await self.trigger_recommendation(auto_pushed=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception("Background auto-pushed recommendation failed: %s", exc)
-
-    async def _run_instant_preview(self, draft: DraftState) -> None:
-        """Compute zero-token live OP.GG counter preview while waiting for your turn in Champ Select."""
-        try:
-            profile = await self._ensure_profile()
-            turn_preview = "ban" if draft.phase.upper() == "PLANNING" else "pick"
-            rec = await self.agent.recommend_instant(
+            ai_rec = await self.agent.recommend_with_llm(
                 draft=draft,
                 profile=profile,
-                turn_override=turn_preview,
-                auto_pushed=False,
+                turn_override=turn_override,
+                auto_pushed=auto_pushed,
             )
-            # Only apply if we are still in Champ Select and not currently refining an active turn
-            if self.current_draft.gameflow_phase == "ChampSelect" and not self.current_draft.is_my_turn:
-                self.latest_recommendation = rec
-                await self.ws_manager.broadcast("recommendation_pushed", rec.model_dump(mode="json"))
+            # Drop stale AI answers if a newer draft turn, swap, or manual Analyze superseded this run
+            if gen != self._rec_generation:
+                return
+            self.latest_recommendation = ai_rec
+            await self.ws_manager.broadcast("recommendation_pushed", ai_rec.model_dump(mode="json"))
+            statuses = await self.router.get_provider_statuses()
+            await self.ws_manager.broadcast(
+                "provider_status", [s.model_dump(mode="json") for s in statuses]
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("Pre-turn instant preview skipped: %s", exc)
+            logger.warning("Background LLM refinement failed (%s); keeping instant non-LLM recommendation.", exc)
+            if gen == self._rec_generation:
+                await self.ws_manager.broadcast("ai_refinement_stopped", {"reason": str(exc)})
+
+    async def push_instant_then_background_llm(
+        self,
+        turn_override: str | None = None,
+        auto_pushed: bool = False,
+        run_llm: bool = True,
+    ) -> DraftRecommendationResponse:
+        """Immediately push a full-data non-LLM recommendation (<50ms), then let the LLM run
+        in the background and push its AI answer as soon as it finishes.
+        """
+        self._cancel_background_llm()
+        gen = self._rec_generation
+        draft = self.current_draft.model_copy(deep=True)
+        profile = await self._ensure_profile()
+        will_run_llm = bool(run_llm and self.agent.has_remote_llm_enabled())
+
+        instant_rec = await self.agent.recommend_non_llm(
+            draft=draft,
+            profile=profile,
+            turn_override=turn_override,
+            auto_pushed=auto_pushed,
+            refining_with_ai=will_run_llm,
+        )
+        # Guard in case another update preempted us during an OP.GG fetch
+        if gen != self._rec_generation:
+            return instant_rec
+
+        self.latest_recommendation = instant_rec
+        await self.ws_manager.broadcast("recommendation_pushed", instant_rec.model_dump(mode="json"))
+
+        if will_run_llm:
+            self._bg_llm_task = asyncio.create_task(
+                self._run_background_llm(
+                    gen=gen,
+                    draft=draft,
+                    profile=profile,
+                    turn_override=turn_override,
+                    auto_pushed=auto_pushed,
+                ),
+                name=f"draftsage-bg-llm-{gen}",
+            )
+
+        return instant_rec
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast("provider_failover", event.model_dump(mode="json"))
 
     async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
-        """Handle live updates from the League Client watcher without blocking future LCU polls."""
+        """Handle live updates from the League Client watcher without ever blocking future polls."""
         entering_champ_select = draft.gameflow_phase == "ChampSelect"
         # Respect manual Simulator practice mode unless a real live Champ Select just started
         if self.current_draft.source == "simulator" and not entering_champ_select:
@@ -251,52 +300,45 @@ class AppStateContainer:
 
         # Clear stale recommendations when exiting Champ Select (e.g., dodge -> Lobby or start -> InProgress)
         if not entering_champ_select and self.latest_recommendation is not None:
-            self._cancel_auto_recommendation()
+            self._cancel_background_llm()
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": draft.gameflow_phase})
         elif entering_champ_select and self.current_draft.source == "simulator":
-            self._cancel_auto_recommendation()
+            self._cancel_background_llm()
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": "LiveChampSelect"})
 
-        # Never await slow LLM calls inline inside LcuWatcher._loop() — run in background so
-        # pick-order swaps, hovers, locks, and bans stream to the UI in <400ms!
-        await self._handle_draft_update(draft, auto_push=auto_push, background=True)
+        self.current_draft = draft
+        await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
-        # While waiting for your turn in live Champ Select, push a 0-token instant OP.GG preview
-        # so counter picks are ALREADY visible on screen before your 27s countdown even starts!
-        if entering_champ_select and not draft.is_my_turn and not auto_push:
-            self._cancel_auto_recommendation()
-            self._auto_rec_task = asyncio.create_task(
-                self._run_instant_preview(draft),
-                name="draftsage-instant-preview",
+        if not entering_champ_select:
+            return
+
+        if auto_push and self.config.notifications.auto_push_on_turn:
+            # Active turn or pick-order swap into turn: push instant non-LLM now, run LLM in background!
+            await self.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
+        elif not draft.is_my_turn:
+            # Waiting for turn in Champ Select: cancel any old turn LLM and push instant 0-token preview!
+            turn_preview = "ban" if draft.phase.upper() == "PLANNING" else "pick"
+            await self.push_instant_then_background_llm(
+                turn_override=turn_preview,
+                auto_pushed=False,
+                run_llm=False,
             )
 
     async def _handle_draft_update(
         self,
         draft: DraftState,
         auto_push: bool,
-        background: bool = False,
     ) -> None:
         self.current_draft = draft
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
-        if background and not draft.is_my_turn:
-            # Cancel any obsolete in-flight auto-push if the user swapped away their turn or locked in
-            self._cancel_auto_recommendation()
-
         if auto_push and self.config.notifications.auto_push_on_turn:
-            if background:
-                self._cancel_auto_recommendation()
-                self._auto_rec_task = asyncio.create_task(
-                    self._run_background_recommendation(),
-                    name="draftsage-auto-recommend",
-                )
-            else:
-                try:
-                    await self.trigger_recommendation(auto_pushed=True)
-                except Exception as exc:
-                    logger.exception("Auto-pushed recommendation failed: %s", exc)
+            try:
+                await self.trigger_recommendation(auto_pushed=True)
+            except Exception as exc:
+                logger.exception("Auto-pushed recommendation failed: %s", exc)
 
     async def trigger_recommendation(
         self,
@@ -316,7 +358,6 @@ class AppStateContainer:
             )
 
             async def _push_preliminary(prelim: DraftRecommendationResponse) -> None:
-                # Immediately deliver <50ms instant OP.GG picks so the player NEVER misses a 27s countdown
                 self.latest_recommendation = prelim
                 await self.ws_manager.broadcast(
                     "recommendation_pushed", prelim.model_dump(mode="json")
@@ -622,11 +663,15 @@ def create_app(
         state.lcu_watcher._last_fingerprint = live_state.draft_fingerprint
         state.current_draft = live_state
         if live_state.gameflow_phase != "ChampSelect":
+            state._cancel_background_llm()
             state.latest_recommendation = None
             await state.ws_manager.broadcast("recommendation_cleared", {"reason": live_state.gameflow_phase})
         await state.ws_manager.broadcast("draft_state", live_state.model_dump(mode="json"))
-        if live_state.gameflow_phase == "ChampSelect" and live_state.is_my_turn:
-            await state.trigger_recommendation(auto_pushed=True)
+        if live_state.gameflow_phase == "ChampSelect":
+            await state.push_instant_then_background_llm(
+                auto_pushed=live_state.is_my_turn,
+                run_llm=live_state.is_my_turn,
+            )
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
@@ -636,9 +681,11 @@ def create_app(
 
     @app.post("/api/draft/recommend")
     async def recommend_now(req: RecommendRequest | None = None) -> dict[str, Any]:
-        rec = await state.trigger_recommendation(
+        """Return instant non-LLM recommendation immediately (<50ms) and push AI answer in background."""
+        rec = await state.push_instant_then_background_llm(
             turn_override=req.turn_type if req else None,
             auto_pushed=False,
+            run_llm=True,
         )
         return rec.model_dump(mode="json")
 

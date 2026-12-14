@@ -367,10 +367,24 @@ export default function App() {
               pushToast(detail, "warn");
               break;
             }
+            case "ai_refinement_stopped":
+              setLoadingRec(false);
+              setRefiningAi(false);
+              break;
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
               const isPrelim = Boolean(rec.is_preliminary);
-              setRecommendation(rec);
+              setRecommendation((prev) => {
+                if (
+                  !isPrelim &&
+                  prev?.is_preliminary &&
+                  rec.provider_used !== "instant_opgg_engine" &&
+                  rec.provider_used !== "statistical_fallback"
+                ) {
+                  pushToast(`AI draft answer ready (${rec.provider_used})`, "success");
+                }
+                return rec;
+              });
               setLoadingRec(false);
               setRefiningAi(isPrelim);
               setErrorMsg("");
@@ -1169,14 +1183,18 @@ export default function App() {
                         gap: 6,
                       }}
                     >
-                      <Zap size={11} /> Instant OP.GG · Refining with AI...
+                      <Zap size={11} /> Instant (Non-LLM) · AI running in background...
                     </span>
                   ) : (
                     <>
                       <span className="meta-pill meta-pill--emerald">
                         OP.GG: {recommendation.opgg_ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}
                       </span>
-                      <span className="meta-pill meta-pill--gold">{recommendation.provider_used}</span>
+                      <span className="meta-pill meta-pill--gold">
+                        {recommendation.provider_used === "instant_opgg_engine"
+                          ? "Instant (Non-LLM)"
+                          : recommendation.provider_used}
+                      </span>
                       <span className="meta-pill">{recommendation.latency_ms}ms</span>
                     </>
                   )}

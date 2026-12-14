@@ -226,18 +226,11 @@ class DraftAdvisorAgent:
             len(all_cross_role_available) if turn_type == "ban" else len(available_candidates)
         )
 
-        # Draft-clock-aware deadline so LLM calls finish with time to spare before lock-in expires
-        deadline_seconds: float | None = None
-        if draft.source == "lcu" and draft.time_left_ms > 0:
-            remaining_sec = draft.time_left_ms / 1000.0
-            deadline_seconds = max(5.0, min(16.0, remaining_sec - 3.5))
-
         context: dict[str, Any] = {
             "turn_type": turn_type,
             "role": role,
             "my_side": draft.my_side,
             "opgg_ranking_priority": self.opgg.ranking_priority,
-            "deadline_seconds": deadline_seconds,
             "ally_champions": ally_champs,
             "allies_locked": allies_locked,
             "allies_hovered": allies_hovered,
@@ -407,21 +400,22 @@ class DraftAdvisorAgent:
             is_preliminary=is_preliminary,
         )
 
-    def _has_remote_llm_enabled(self) -> bool:
+    def has_remote_llm_enabled(self) -> bool:
         for pid in self.router.config.llm.provider_order:
             pcfg = self.router.config.llm.providers.get(pid)
             if pcfg and pcfg.enabled and pid != "statistical_fallback":
                 return True
         return False
 
-    async def recommend_instant(
+    async def recommend_non_llm(
         self,
         draft: DraftState,
         profile: PlayerProfile,
         turn_override: str | None = None,
         auto_pushed: bool = False,
+        refining_with_ai: bool = False,
     ) -> DraftRecommendationResponse:
-        """Zero-token instant OP.GG + counter recommendation (<50ms) for pre-turn live previews."""
+        """Compute an instant (<50ms, 0-token) non-LLM recommendation using ALL draft & OP.GG info."""
         t0 = time.perf_counter()
         prep = await self._prepare_context(draft, profile, turn_override=turn_override)
         instant_result = await self._fallback_engine.generate_recommendations(
@@ -436,8 +430,55 @@ class DraftAdvisorAgent:
             user_prompt="",
             t0=t0,
             auto_pushed=auto_pushed,
-            is_preliminary=False,
+            is_preliminary=refining_with_ai,
             provider_override="instant_opgg_engine",
+        )
+
+    async def recommend_instant(
+        self,
+        draft: DraftState,
+        profile: PlayerProfile,
+        turn_override: str | None = None,
+        auto_pushed: bool = False,
+    ) -> DraftRecommendationResponse:
+        """Alias for `recommend_non_llm(..., refining_with_ai=False)`."""
+        return await self.recommend_non_llm(
+            draft=draft,
+            profile=profile,
+            turn_override=turn_override,
+            auto_pushed=auto_pushed,
+            refining_with_ai=False,
+        )
+
+    async def recommend_with_llm(
+        self,
+        draft: DraftState,
+        profile: PlayerProfile,
+        turn_override: str | None = None,
+        auto_pushed: bool = False,
+    ) -> DraftRecommendationResponse:
+        """Run the configured LLM provider chain in the background with ALL draft information."""
+        t0 = time.perf_counter()
+        prep = await self._prepare_context(draft, profile, turn_override=turn_override)
+        context = prep["context"]
+        user_prompt = self._build_user_prompt(context, profile)
+
+        llm_result, failovers = await self.router.route_recommendation(
+            system_instruction=DRAFT_SYSTEM_INSTRUCTION,
+            user_prompt=user_prompt,
+            context=context,
+        )
+
+        return await self._finalize_response(
+            llm_result=llm_result,
+            failovers=failovers,
+            prep=prep,
+            draft=draft,
+            profile=profile,
+            user_prompt=user_prompt,
+            t0=t0,
+            auto_pushed=auto_pushed,
+            is_preliminary=False,
         )
 
     async def recommend(
@@ -448,23 +489,15 @@ class DraftAdvisorAgent:
         auto_pushed: bool = False,
         on_preliminary: PreliminaryCallback | None = None,
     ) -> DraftRecommendationResponse:
-        """Generate Riot-compliant Ban or Pick recommendations considering ALL board picks & candidates.
-
-        When `on_preliminary` is provided and an AI LLM provider is active, Stage 1 immediately
-        emits instant OP.GG + counter picks (<50ms) so the player never misses a 27-second draft
-        countdown, while Stage 2 runs the fast AI model to refine them seamlessly.
-        """
+        """Generate Riot-compliant Ban or Pick recommendations considering ALL board picks & candidates."""
         t0 = time.perf_counter()
         prep = await self._prepare_context(draft, profile, turn_override=turn_override)
         context = prep["context"]
 
-        # Stage 1 (<10ms): compute full-roster deterministic picks for instant push AND LLM shortlisting
-        instant_result = await self._fallback_engine.generate_recommendations(
-            DRAFT_SYSTEM_INSTRUCTION, "", context
-        )
-        shortlist_names = [r.champion_name for r in instant_result.payload.recommendations]
-
-        if on_preliminary is not None and self._has_remote_llm_enabled():
+        if on_preliminary is not None and self.has_remote_llm_enabled():
+            instant_result = await self._fallback_engine.generate_recommendations(
+                DRAFT_SYSTEM_INSTRUCTION, "", context
+            )
             prelim_resp = await self._finalize_response(
                 llm_result=instant_result,
                 failovers=[],
@@ -482,10 +515,7 @@ class DraftAdvisorAgent:
             except Exception as exc:
                 logger.debug("Preliminary recommendation callback failed: %s", exc)
 
-        # Build an ultra-compact shortlisted prompt (~80% fewer input tokens -> 2-3x faster LLM response)
-        user_prompt = self._build_user_prompt(context, profile, priority_names=shortlist_names)
-
-        # Stage 2: Route through configurable LLM provider chain (Antigravity -> Gemini API -> Fallback)
+        user_prompt = self._build_user_prompt(context, profile)
         llm_result, failovers = await self.router.route_recommendation(
             system_instruction=DRAFT_SYSTEM_INSTRUCTION,
             user_prompt=user_prompt,
@@ -508,43 +538,15 @@ class DraftAdvisorAgent:
     def _build_user_prompt(
         context: dict[str, Any],
         profile: PlayerProfile,
-        priority_names: list[str] | None = None,
     ) -> str:
-        """Build a lean, token-efficient JSON prompt for fast responses inside a 27s draft clock.
-
-        All candidates are already mathematically evaluated in Stage 1; here we pass the top 18
-        shortlisted candidates (Stage 1 top picks + top pure OP.GG win-rate champions + top role
-        comfort picks) in compact JSON to cut LLM latency by ~60%.
-        """
+        """Build a clean full-information JSON prompt with all available role candidates and board state."""
         unavailable_low = {u.lower() for u in context["unavailable_champions"]}
         available_meta = [
             m for m in context["lane_meta"] if m["champion_name"].lower() not in unavailable_low
         ]
 
-        # Shortlist union: Stage-1 top counters/picks + top 12 by OP.GG WR + top 3 user role mains
-        selected: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        meta_by_low = {m["champion_name"].lower(): m for m in available_meta}
-
-        def _add_candidate(entry: dict[str, Any]) -> None:
-            low = entry["champion_name"].lower()
-            if low not in seen:
-                seen.add(low)
-                selected.append(entry)
-
-        for cname in priority_names or []:
-            if cname.lower() in meta_by_low:
-                _add_candidate(meta_by_low[cname.lower()])
-
-        for m in available_meta[:10]:
-            _add_candidate(m)
-
-        for cname in context.get("comfort_pool", [])[:3]:
-            if cname.lower() in meta_by_low:
-                _add_candidate(meta_by_low[cname.lower()])
-
         compact_meta = []
-        for m in selected[:14]:
+        for m in available_meta:
             row: dict[str, Any] = {
                 "c": m["champion_name"],
                 "wr": m["win_rate"],
@@ -554,11 +556,11 @@ class DraftAdvisorAgent:
                 "t": m["tier"],
             }
             if m.get("strong_against"):
-                row["vs+"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["strong_against"][:4]]
+                row["vs+"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["strong_against"][:5]]
             if m.get("weak_against"):
-                row["vs-"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["weak_against"][:3]]
+                row["vs-"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["weak_against"][:4]]
             if m.get("synergies"):
-                row["syn"] = [f"{s['ally']}({s['win_rate']}%)" for s in m["synergies"][:3]]
+                row["syn"] = [f"{s['ally']}({s['win_rate']}%)" for s in m["synergies"][:4]]
             compact_meta.append(row)
 
         compact_personal = [
@@ -566,14 +568,15 @@ class DraftAdvisorAgent:
                 "c": c["champion_name"],
                 "g": c["games"],
                 "wr": c["win_rate"],
+                "kda": c["kda"],
                 "role": c.get("primary_role", ""),
             }
-            for c in context["recent_champions"][:8]
+            for c in context["recent_champions"]
         ]
 
         compact_mastery = [
-            {"c": m["champion_name"], "pts": m["mastery_points"]}
-            for m in context["masteries"][:8]
+            {"c": m["champion_name"], "lvl": m["mastery_level"], "pts": m["mastery_points"]}
+            for m in context["masteries"]
         ]
 
         compact_allies = [
@@ -585,12 +588,12 @@ class DraftAdvisorAgent:
             for s in context["enemy_board_slots"]
         ]
         compact_enemy_weak = {
-            enemy: [f"{w['opponent']}({w['win_rate']}%)" for w in edges[:4]]
+            enemy: [f"{w['opponent']}({w['win_rate']}%)" for w in edges[:5]]
             for enemy, edges in context["enemy_board_weaknesses"].items()
             if edges
         }
         compact_ally_syn = {
-            ally: [f"{s['ally']}({s['win_rate']}%)" for s in edges[:4]]
+            ally: [f"{s['ally']}({s['win_rate']}%)" for s in edges[:5]]
             for ally, edges in context["ally_board_synergies"].items()
             if edges
         }
@@ -611,7 +614,7 @@ class DraftAdvisorAgent:
                 "enemy_weak_to": compact_enemy_weak,
                 "ally_synergies": compact_ally_syn,
             },
-            "candidates_wr_sorted": compact_meta,
+            "all_available_candidates_wr_sorted": compact_meta,
             "player_tiebreaker": {
                 "role": context["role"],
                 "recent_wr": profile.recent_win_rate,

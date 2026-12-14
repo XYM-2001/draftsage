@@ -363,13 +363,15 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
 
     cfg = AppConfig()
     cfg.opgg.mcp_url = "http://127.0.0.1:1/offline"
-    cfg.llm.provider_order = ["statistical_fallback"]
+    cfg.llm.provider_order = ["gemini_api", "statistical_fallback"]
+    cfg.llm.providers["antigravity_cli"].enabled = False
+    cfg.llm.providers["gemini_api"].enabled = True
     container = AppStateContainer(config=cfg, secrets=SecretStore(), cache_path=tmp_path / "c.db", start_lcu=False)
 
     started = asyncio.Event()
     cancelled = {"flag": False}
 
-    async def slow_recommend(*_args, **_kwargs):
+    async def slow_llm(*_args, **_kwargs):
         started.set()
         try:
             await asyncio.sleep(5.0)
@@ -377,7 +379,7 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
             cancelled["flag"] = True
             raise
 
-    container.trigger_recommendation = slow_recommend  # type: ignore[method-assign]
+    container.agent.recommend_with_llm = slow_llm  # type: ignore[method-assign]
 
     sim = DraftSimulator(container.ddragon)
     turn_draft = sim.select_scenario("mid_ranked_draft", 2).model_copy(
@@ -388,11 +390,14 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
     await container._handle_lcu_update(turn_draft, auto_push=True)
     elapsed = time.perf_counter() - t0
 
-    # Must return immediately (< 0.2s) instead of blocking the watcher loop for 5s!
-    assert elapsed < 0.2
+    # Instant non-LLM recommendation must already be pushed in < 0.25s without waiting for slow LLM!
+    assert elapsed < 0.25
+    assert container.latest_recommendation is not None
+    assert container.latest_recommendation.provider_used == "instant_opgg_engine"
+    assert container.latest_recommendation.is_preliminary is True
     await asyncio.wait_for(started.wait(), timeout=1.0)
 
-    # Swapping turn away cancels the obsolete background recommendation cleanly
+    # Swapping turn away cancels the obsolete background LLM cleanly and pushes instant preview
     swapped_away = turn_draft.model_copy(update={"is_my_turn": False})
     await container._handle_lcu_update(swapped_away, auto_push=False)
     await asyncio.sleep(0.05)
@@ -401,18 +406,13 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_two_stage_instant_push_beats_draft_clock_and_compact_prompt():
+async def test_instant_non_llm_first_then_background_ai_answer_pushes_when_ready(tmp_path):
     import asyncio
     import time
+    from draftsage.api.app import AppStateContainer
     from draftsage.llm.providers.base import LLMCallResult, LLMProvider
     from draftsage.llm.providers.heuristic import StatisticalFallbackProvider
     from draftsage.llm.schemas import TokenUsage
-
-    ddragon = DataDragonService()
-    sim = DraftSimulator(ddragon)
-    profile = build_demo_player_profile(ddragon, preferred_role="MIDDLE")
-
-    captured: dict[str, object] = {}
 
     class SlowMockRemoteLlm(LLMProvider):
         provider_id = "gemini_api"
@@ -422,9 +422,7 @@ async def test_two_stage_instant_push_beats_draft_clock_and_compact_prompt():
             return (True, "ready")
 
         async def generate_recommendations(self, system_instruction, user_prompt, context):
-            captured["prompt_len"] = len(user_prompt)
-            captured["deadline_seconds"] = context.get("deadline_seconds")
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.2)
             fb = await StatisticalFallbackProvider().generate_recommendations(
                 system_instruction, user_prompt, context
             )
@@ -436,40 +434,50 @@ async def test_two_stage_instant_push_beats_draft_clock_and_compact_prompt():
             )
 
     cfg = AppConfig()
+    cfg.opgg.mcp_url = "http://127.0.0.1:1/unreachable"
     cfg.llm.provider_order = ["gemini_api", "statistical_fallback"]
     cfg.llm.providers["antigravity_cli"].enabled = False
     cfg.llm.providers["gemini_api"].enabled = True
-    router = LLMRouter(cfg, SecretStore())
-    router.register_provider(SlowMockRemoteLlm())
+    container = AppStateContainer(config=cfg, secrets=SecretStore(), cache_path=tmp_path / "c2.db", start_lcu=False)
+    container.router.register_provider(SlowMockRemoteLlm())
 
-    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate")
-    agent = DraftAdvisorAgent(ddragon, opgg, router)
+    broadcasts: list[tuple[str, dict]] = []
 
-    draft = sim.select_scenario("mid_ranked_draft", 2).model_copy(
-        update={"source": "lcu", "gameflow_phase": "ChampSelect", "time_left_ms": 12000}
+    async def capture_broadcast(event_type: str, payload):
+        broadcasts.append((event_type, payload))
+
+    container.ws_manager.broadcast = capture_broadcast  # type: ignore[method-assign]
+
+    sim = DraftSimulator(container.ddragon)
+    container.current_draft = sim.select_scenario("mid_ranked_draft", 2).model_copy(
+        update={"source": "lcu", "gameflow_phase": "ChampSelect", "is_my_turn": True}
     )
 
     t0 = time.perf_counter()
-    prelim_received: list[tuple[float, object]] = []
+    instant = await container.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
+    instant_elapsed = time.perf_counter() - t0
 
-    async def on_prelim(rec):
-        prelim_received.append((time.perf_counter() - t0, rec))
+    # 1. Non-LLM recommendation based on ALL data returns & pushes immediately (< 150ms!)
+    assert instant_elapsed < 0.15
+    assert instant.provider_used == "instant_opgg_engine"
+    assert instant.is_preliminary is True
+    assert len(instant.recommendations) >= 3
+    assert any(evt == "recommendation_pushed" and p["is_preliminary"] is True for evt, p in broadcasts)
 
-    final_rec = await agent.recommend(draft, profile, auto_pushed=True, on_preliminary=on_prelim)
+    # 2. Wait for decoupled background LLM task to finish -> AI answer pushes automatically!
+    assert container._bg_llm_task is not None
+    await asyncio.wait_for(container._bg_llm_task, timeout=2.0)
 
-    # Stage 1 instant OP.GG picks MUST arrive in well under 250ms (before the 350ms mock LLM finishes!)
-    assert len(prelim_received) == 1
-    prelim_elapsed, prelim_rec = prelim_received[0]
-    assert prelim_elapsed < 0.25
-    assert prelim_rec.is_preliminary is True
-    assert prelim_rec.provider_used == "instant_opgg_engine"
-    assert len(prelim_rec.recommendations) >= 3
+    assert container.latest_recommendation is not None
+    assert container.latest_recommendation.provider_used == "gemini_api"
+    assert container.latest_recommendation.is_preliminary is False
+    pushed_events = [p for evt, p in broadcasts if evt == "recommendation_pushed"]
+    assert len(pushed_events) == 2
+    assert pushed_events[0]["provider_used"] == "instant_opgg_engine"
+    assert pushed_events[1]["provider_used"] == "gemini_api"
+    assert pushed_events[1]["is_preliminary"] is False
+    await container.shutdown()
 
-    # Stage 2 final AI recommendation upgrades seamlessly with compact prompt & draft-clock deadline
-    assert final_rec.is_preliminary is False
-    assert final_rec.provider_used == "gemini_api"
-    assert captured["deadline_seconds"] == 8.5
-    assert int(captured["prompt_len"]) < 5000
 
 
 

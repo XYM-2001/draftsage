@@ -146,8 +146,8 @@ class AntigravityCliProvider(LLMProvider):
                 "Antigravity CLI (`agy`) is not installed on this machine."
             )
 
-        # Never block the 27-second draft turn on a separate `agy usage` subprocess;
-        # check only the cached quota value here and catch live quota errors reactively.
+        # Check cached quota without blocking on a separate `agy usage` subprocess;
+        # reactive quota errors from `agy -p` still trigger immediate failover.
         if (
             self._quota_cache_pct is not None
             and (time.monotonic() - self._quota_cache_ts) < 120.0
@@ -157,10 +157,7 @@ class AntigravityCliProvider(LLMProvider):
                 f"Antigravity CLI quota exhausted ({self._quota_cache_pct:.1f}% remaining); failing over."
             )
 
-        deadline = context.get("deadline_seconds")
         effective_timeout = float(self.config.timeout_seconds)
-        if isinstance(deadline, (int, float)) and deadline > 0:
-            effective_timeout = max(6.0, min(effective_timeout, float(deadline)))
 
         schema = DraftRecommendationPayload.model_json_schema()
         combined_prompt = (
@@ -201,7 +198,7 @@ class AntigravityCliProvider(LLMProvider):
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(
                     proc.communicate(),
-                    timeout=effective_timeout + 2.0,
+                    timeout=effective_timeout + 5.0,
                 )
             except asyncio.TimeoutError as exc:
                 try:
