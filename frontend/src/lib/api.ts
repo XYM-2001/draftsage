@@ -49,12 +49,12 @@ async function request<T>(
 }
 
 export const api = {
-  bootstrap: () => request<BootstrapPayload>("/api/bootstrap"),
+  bootstrap: () => request<BootstrapPayload>("/api/bootstrap", { timeoutMs: 25_000 }),
 
   returnToLive: () =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       "/api/draft/live",
-      { method: "POST" }
+      { method: "POST", timeoutMs: 90_000 }
     ),
 
   recommend: (turn_type?: "ban" | "pick") =>
@@ -70,6 +70,7 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ role, auto_recommend }),
+        timeoutMs: 90_000,
       }
     ),
 
@@ -85,6 +86,7 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify(payload),
+        timeoutMs: 90_000,
       }
     ),
 
@@ -99,6 +101,7 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify(payload),
+        timeoutMs: 90_000,
       }
     ),
 
@@ -107,7 +110,7 @@ export const api = {
     if (role) params.set("role", role);
     if (force_refresh) params.set("force_refresh", "true");
     const qs = params.toString();
-    return request<OpggMetaResponse>(`/api/opgg/meta${qs ? `?${qs}` : ""}`);
+    return request<OpggMetaResponse>(`/api/opgg/meta${qs ? `?${qs}` : ""}`, { timeoutMs: 25_000 });
   },
 
   getChampions: () => request<{ patch: string; champions: ChampionCatalogItem[] }>("/api/champions"),
@@ -118,13 +121,14 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ scenario_id, step_index, auto_recommend }),
+        timeoutMs: 90_000,
       }
     ),
 
   stepSimulator: (direction: "next" | "prev" = "next") =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       `/api/simulator/step?direction=${direction}`,
-      { method: "POST" }
+      { method: "POST", timeoutMs: 90_000 }
     ),
 
   simulateExhaustion: (exhausted: boolean) =>
@@ -156,6 +160,7 @@ export const api = {
     }>("/api/config", {
       method: "PUT",
       body: JSON.stringify(payload),
+      timeoutMs: 25_000,
     }),
 
   syncPlayer: (payload: {
@@ -168,6 +173,7 @@ export const api = {
     request<PlayerProfile>("/api/player/sync", {
       method: "POST",
       body: JSON.stringify(payload),
+      timeoutMs: 35_000,
     }),
 
   getComplianceReport: () => request<ComplianceAuditReport>("/api/compliance/report"),

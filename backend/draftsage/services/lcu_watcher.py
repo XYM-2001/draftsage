@@ -205,8 +205,8 @@ def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
     return None
 
 
-def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
-    """Locate and parse the local League Client `lockfile` (read-only)."""
+def discover_lockfile_candidates(custom_path: str = "") -> list[LockfileInfo]:
+    """Return all discovered read-only League Client connection candidates (lockfiles + live process args)."""
     candidates: list[Path] = []
     if custom_path:
         candidates.append(Path(custom_path))
@@ -217,7 +217,6 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
             candidates.append(Path(f"{drive}:/Riot Games/League of Legends/lockfile"))
         if local_app := os.getenv("LOCALAPPDATA"):
             candidates.append(Path(local_app) / "Riot Games/League of Legends/lockfile")
-        # Check Riot Client install metadata if available
         installs_meta = Path("C:/ProgramData/Riot Games/RiotClientInstalls.json")
         if installs_meta.is_file():
             try:
@@ -225,7 +224,6 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
                 for key in ("rc_live", "rc_default", "rc_beta"):
                     val = data.get(key)
                     if isinstance(val, str) and val:
-                        # Sibling "League of Legends/lockfile" alongside Riot Client folder
                         candidates.append(Path(val).resolve().parents[1] / "League of Legends" / "lockfile")
             except Exception:
                 pass
@@ -237,21 +235,33 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
             ]
         )
     else:
-        # Linux / Wine / custom paths
         candidates.append(Path.home() / "Games/league-of-legends/lockfile")
 
-    seen: set[str] = set()
+    found: list[LockfileInfo] = []
+    seen_paths: set[str] = set()
+    seen_endpoints: set[tuple[int, str]] = set()
     for path in candidates:
         key = str(path).lower()
-        if key in seen:
+        if key in seen_paths:
             continue
-        seen.add(key)
+        seen_paths.add(key)
         parsed = _parse_lockfile_path(path)
-        if parsed:
-            return parsed
+        if parsed and (parsed.port, parsed.password) not in seen_endpoints:
+            seen_endpoints.add((parsed.port, parsed.password))
+            found.append(parsed)
 
-    # Fallback: read --app-port and --remoting-auth-token from running LeagueClientUx process
-    return _discover_from_process_args(sys_name)
+    proc_info = _discover_from_process_args(sys_name)
+    if proc_info and (proc_info.port, proc_info.password) not in seen_endpoints:
+        # Prefer live running process args if a stale lockfile on disk fails to respond
+        found.append(proc_info)
+
+    return found
+
+
+def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
+    """Locate and parse the local League Client `lockfile` (read-only)."""
+    found = discover_lockfile_candidates(custom_path)
+    return found[0] if found else None
 
 
 _ORDERED_ROLES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
@@ -424,6 +434,15 @@ def compute_team_comp(
     )
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def parse_champ_select_session(
     raw_session: dict[str, Any],
     ddragon: DataDragonService,
@@ -432,8 +451,8 @@ def parse_champ_select_session(
     scenario_name: str = "",
 ) -> DraftState:
     """Anonymize and convert a raw LCU champ-select session into a typed DraftState."""
-    clean = anonymize_champ_select_session(raw_session)
-    local_cell_id = int(clean.get("localPlayerCellId", 0) or 0)
+    clean = anonymize_champ_select_session(raw_session or {})
+    local_cell_id = _safe_int(clean.get("localPlayerCellId"), 0)
 
     # Flatten action groups to inspect active turns and bans/picks
     active_by_cell: dict[int, tuple[str, int]] = {}
@@ -443,20 +462,22 @@ def parse_champ_select_session(
 
     completed_my_bans: list[int] = []
     completed_their_bans: list[int] = []
-    my_team_cells = {int(m.get("cellId", -1)) for m in clean.get("myTeam", [])}
+    my_team_raw = [m for m in (clean.get("myTeam") or []) if isinstance(m, dict)]
+    their_team_raw = [m for m in (clean.get("theirTeam") or []) if isinstance(m, dict)]
+    my_team_cells = {_safe_int(m.get("cellId"), -1) for m in my_team_raw}
 
-    for group in clean.get("actions", []):
+    for group in clean.get("actions") or []:
         if not isinstance(group, list):
             continue
         for action in group:
             if not isinstance(action, dict):
                 continue
-            actor = int(action.get("actorCellId", -1))
-            atype = str(action.get("type", "")).lower()
+            actor = _safe_int(action.get("actorCellId"), -1)
+            atype = str(action.get("type", "") or "").lower()
             completed = bool(action.get("completed", False))
             in_progress = bool(action.get("isInProgress", False))
-            cid = int(action.get("championId", 0) or 0)
-            aid = int(action.get("id", 0) or 0)
+            cid = _safe_int(action.get("championId"), 0)
+            aid = _safe_int(action.get("id"), 0)
 
             if in_progress and not completed and atype in {"ban", "pick"}:
                 active_by_cell[actor] = (atype, aid)
@@ -472,9 +493,13 @@ def parse_champ_select_session(
                     completed_their_bans.append(cid)
 
     # Also read top-level `bans` field if populated
-    bans_obj = clean.get("bans") or {}
-    my_ban_ids = [int(x) for x in bans_obj.get("myTeamBans", []) if int(x) > 0] or completed_my_bans
-    their_ban_ids = [int(x) for x in bans_obj.get("theirTeamBans", []) if int(x) > 0] or completed_their_bans
+    bans_obj = clean.get("bans") if isinstance(clean.get("bans"), dict) else {}
+    my_ban_ids = [
+        _safe_int(x, 0) for x in (bans_obj.get("myTeamBans") or []) if _safe_int(x, 0) > 0
+    ] or completed_my_bans
+    their_ban_ids = [
+        _safe_int(x, 0) for x in (bans_obj.get("theirTeamBans") or []) if _safe_int(x, 0) > 0
+    ] or completed_their_bans
 
     def _to_ban(cid: int) -> BanEntry:
         info = ddragon.get_by_id(cid)
@@ -491,9 +516,9 @@ def parse_champ_select_session(
         nonlocal local_role
         slots: list[DraftSlot] = []
         for m in members:
-            cid = int(m.get("championId", 0) or 0)
-            intent_id = int(m.get("championPickIntent", 0) or 0)
-            cell_id = int(m.get("cellId", 0) or 0)
+            cid = _safe_int(m.get("championId"), 0)
+            intent_id = _safe_int(m.get("championPickIntent"), 0)
+            cell_id = _safe_int(m.get("cellId"), 0)
             role = normalize_role(m.get("assignedPosition"), default="")
             is_self = bool(m.get("isSelf", False))
             if is_self and role:
@@ -521,8 +546,8 @@ def parse_champ_select_session(
             )
         return slots
 
-    my_slots = _to_slots(clean.get("myTeam", []))
-    their_slots = _to_slots(clean.get("theirTeam", []))
+    my_slots = _to_slots(my_team_raw)
+    their_slots = _to_slots(their_team_raw)
 
     timer = clean.get("timer") or {}
     phase = str(timer.get("phase", "BAN_PICK") or "BAN_PICK")
@@ -638,8 +663,29 @@ class LcuWatcher:
     async def poll_once(self, emit: bool = True, force_emit: bool = False) -> DraftState:
         """Perform one read-only poll of the local League Client gameflow & Champ Select."""
         try:
-            lockfile = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
-            if not lockfile:
+            def _gather_candidates() -> list[LockfileInfo]:
+                ordered: list[LockfileInfo] = []
+                primary = discover_lockfile(self.lockfile_path)
+                if primary:
+                    ordered.append(primary)
+                for cand in discover_lockfile_candidates(self.lockfile_path):
+                    if not any(c.port == cand.port and c.password == cand.password for c in ordered):
+                        ordered.append(cand)
+                return ordered
+
+            candidates = await asyncio.to_thread(_gather_candidates)
+            active_client: ReadOnlyLcuClient | None = None
+            raw_phase: Any = None
+            for lockfile in candidates:
+                trial = ReadOnlyLcuClient(lockfile)
+                try:
+                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                    active_client = trial
+                    break
+                except Exception:
+                    continue
+
+            if not active_client:
                 self.connected = False
                 self.gameflow_phase = "Offline"
                 self._last_turn_key = ""
@@ -654,14 +700,12 @@ class LcuWatcher:
                     await self.on_draft_update(state, False)
                 return state
 
-            client = ReadOnlyLcuClient(lockfile)
-            raw_phase = await client.get("/lol-gameflow/v1/gameflow-phase")
-            phase_str = str(raw_phase or "None")
+            phase_str = str(raw_phase or "None").strip().strip('"')
             self.connected = True
             self.gameflow_phase = phase_str
 
             if phase_str == "ChampSelect":
-                raw_session = await client.get("/lol-champ-select/v1/session")
+                raw_session = await active_client.get("/lol-champ-select/v1/session")
                 if isinstance(raw_session, dict):
                     state = parse_champ_select_session(
                         raw_session,

@@ -131,13 +131,28 @@ class AppStateContainer:
         await self.ddragon.refresh()
         # Rebuild simulator now that Data Dragon catalog is refreshed
         self.simulator = DraftSimulator(self.ddragon)
-        self.current_profile = await self.riot.get_player_profile(
-            game_name=self.config.riot.game_name,
-            tag_line=self.config.riot.tag_line,
-            platform=self.config.riot.platform,
-            preferred_role=self.config.riot.preferred_role,
-            match_count=self.config.riot.match_history_count,
-        )
+        try:
+            self.current_profile = await self.riot.get_player_profile(
+                game_name=self.config.riot.game_name,
+                tag_line=self.config.riot.tag_line,
+                platform=self.config.riot.platform,
+                preferred_role=self.config.riot.preferred_role,
+                match_count=self.config.riot.match_history_count,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Initial Riot API profile sync failed (%s); falling back to demo profile until re-synced.",
+                exc,
+            )
+            from draftsage.services.riot_api import build_demo_player_profile
+
+            self.current_profile = build_demo_player_profile(
+                ddragon=self.ddragon,
+                game_name=self.config.riot.game_name or "DraftTester",
+                tag_line=self.config.riot.tag_line or "NA1",
+                platform=self.config.riot.platform,
+                preferred_role=self.config.riot.preferred_role,
+            )
         if self.start_lcu and self.config.lcu.enabled:
             # Immediately probe actual League Client status before serving requests
             live = await self.lcu_watcher.poll_once(emit=False)
@@ -173,7 +188,10 @@ class AppStateContainer:
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
         if auto_push and self.config.notifications.auto_push_on_turn:
-            await self.trigger_recommendation(auto_pushed=True)
+            try:
+                await self.trigger_recommendation(auto_pushed=True)
+            except Exception as exc:
+                logger.exception("Auto-pushed recommendation failed: %s", exc)
 
     async def trigger_recommendation(
         self,
@@ -182,12 +200,24 @@ class AppStateContainer:
     ) -> DraftRecommendationResponse:
         async with self._recommend_lock:
             if not self.current_profile:
-                self.current_profile = await self.riot.get_player_profile(
-                    game_name=self.config.riot.game_name,
-                    tag_line=self.config.riot.tag_line,
-                    platform=self.config.riot.platform,
-                    preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
-                )
+                try:
+                    self.current_profile = await self.riot.get_player_profile(
+                        game_name=self.config.riot.game_name,
+                        tag_line=self.config.riot.tag_line,
+                        platform=self.config.riot.platform,
+                        preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
+                    )
+                except Exception as exc:
+                    logger.warning("Profile lookup failed during recommendation (%s); using demo profile.", exc)
+                    from draftsage.services.riot_api import build_demo_player_profile
+
+                    self.current_profile = build_demo_player_profile(
+                        ddragon=self.ddragon,
+                        game_name=self.config.riot.game_name or "DraftTester",
+                        tag_line=self.config.riot.tag_line or "NA1",
+                        platform=self.config.riot.platform,
+                        preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
+                    )
 
             await self.ws_manager.broadcast(
                 "recommendation_loading",
@@ -198,12 +228,17 @@ class AppStateContainer:
                 },
             )
 
-            rec = await self.agent.recommend(
-                draft=self.current_draft,
-                profile=self.current_profile,
-                turn_override=turn_override,
-                auto_pushed=auto_pushed,
-            )
+            try:
+                rec = await self.agent.recommend(
+                    draft=self.current_draft,
+                    profile=self.current_profile,
+                    turn_override=turn_override,
+                    auto_pushed=auto_pushed,
+                )
+            except Exception as exc:
+                await self.ws_manager.broadcast("recommendation_error", {"detail": str(exc)})
+                raise
+
             self.latest_recommendation = rec
             await self.ws_manager.broadcast("recommendation_pushed", rec.model_dump(mode="json"))
             statuses = await self.router.get_provider_statuses()

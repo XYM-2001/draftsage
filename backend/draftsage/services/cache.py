@@ -36,19 +36,27 @@ class SqliteCache:
 
     def get(self, key: str) -> Any | None:
         now = time.time()
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT value_json, expires_at FROM cache_entries WHERE cache_key = ?",
-                (key,),
-            ).fetchone()
-            if not row:
-                return None
-            value_json, expires_at = row
-            if expires_at < now:
-                conn.execute("DELETE FROM cache_entries WHERE cache_key = ?", (key,))
-                conn.commit()
-                return None
-            return json.loads(value_json)
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT value_json, expires_at FROM cache_entries WHERE cache_key = ?",
+                    (key,),
+                ).fetchone()
+                if not row:
+                    return None
+                value_json, expires_at = row
+                if expires_at < now:
+                    conn.execute("DELETE FROM cache_entries WHERE cache_key = ?", (key,))
+                    conn.commit()
+                    return None
+                try:
+                    return json.loads(value_json)
+                except json.JSONDecodeError:
+                    conn.execute("DELETE FROM cache_entries WHERE cache_key = ?", (key,))
+                    conn.commit()
+                    return None
+        except sqlite3.Error:
+            return None
 
     def set(self, key: str, value: Any, ttl_seconds: int = 3600) -> None:
         now = time.time()

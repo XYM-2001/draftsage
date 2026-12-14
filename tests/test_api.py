@@ -180,3 +180,68 @@ def test_defaults_to_live_standby_and_syncs_actual_lcu_gameflow_phases(tmp_path,
         assert live_resp.json()["latest_recommendation"] is None
 
 
+def test_stability_edge_cases_expired_riot_key_stale_lockfile_corrupt_cache(tmp_path, monkeypatch):
+    import sqlite3
+    from draftsage.services import lcu_watcher, riot_api
+    from draftsage.services.cache import SqliteCache
+    from draftsage.services.ddragon import DataDragonService
+
+    # 1. Corrupted SQLite cache row self-heals instead of throwing JSONDecodeError
+    cache = SqliteCache(tmp_path / "corrupt.db")
+    with sqlite3.connect(str(tmp_path / "corrupt.db")) as conn:
+        conn.execute(
+            "INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at) VALUES (?, ?, ?, ?)",
+            ("broken-key", "{not-valid-json", 9999999999.0, 1.0),
+        )
+        conn.commit()
+    assert cache.get("broken-key") is None
+
+    # 2. Practice Tool / null-field LCU champ select payload never crashes parser
+    dd = DataDragonService()
+    minimal = lcu_watcher.parse_champ_select_session(
+        {
+            "localPlayerCellId": 0,
+            "actions": None,
+            "bans": None,
+            "myTeam": [{"cellId": 0, "championId": -1, "assignedPosition": None}],
+            "theirTeam": [],
+            "timer": None,
+        },
+        ddragon=dd,
+    )
+    assert minimal.anonymized is True
+    assert minimal.is_my_turn is False
+
+    # 3. Startup survives expired RIOT_API_KEY (HTTP 403) without crashing FastAPI lifespan
+    async def fail_riot_profile(self, *args, **kwargs):
+        raise riot_api.RiotApiError("Riot API authentication failed (HTTP 403).")
+
+    monkeypatch.setattr(riot_api.RiotApiClient, "get_player_profile", fail_riot_profile)
+    with _make_test_client(tmp_path) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        boot = client.get("/api/bootstrap")
+        assert boot.status_code == 200
+        assert boot.json()["player_profile"]["data_source"] == "demo_profile"
+
+        # 4. Stale lockfile on port 11111 fails over cleanly to live candidate on port 22222
+        stale = lcu_watcher.LockfileInfo("LeagueClient", 1, 11111, "old", "https")
+        live = lcu_watcher.LockfileInfo("LeagueClient", 2, 22222, "live-tok", "https")
+        monkeypatch.setattr(lcu_watcher, "discover_lockfile", lambda _p="": stale)
+        monkeypatch.setattr(lcu_watcher, "discover_lockfile_candidates", lambda _p="": [stale, live])
+
+        async def mock_lcu_get(self, path: str):
+            if self.lockfile.port == 11111:
+                raise ConnectionError("Stale lockfile port refused")
+            if path == "/lol-gameflow/v1/gameflow-phase":
+                return "Matchmaking"
+            return None
+
+        monkeypatch.setattr(lcu_watcher.ReadOnlyLcuClient, "get", mock_lcu_get)
+        res = client.post("/api/draft/live")
+        assert res.status_code == 200
+        assert res.json()["draft_state"]["lcu_connected"] is True
+        assert res.json()["draft_state"]["gameflow_phase"] == "Matchmaking"
+
+
+

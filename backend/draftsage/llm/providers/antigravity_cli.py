@@ -6,8 +6,8 @@ Invokes the official unmodified `agy` binary in headless JSON schema mode:
 Important Policy & Security Guarantees:
 - NEVER reads, copies, or spoofs Antigravity OAuth tokens directly.
 - Delegates cleanly to the user's own local `agy` binary for personal single-account use.
-- Proactively checks `agy usage --json` when supported and detects quota exhaustion
-  (`RESOURCE_EXHAUSTED`, quota errors, HTTP 429) so `LLMRouter` can immediately
+- Proactively checks `agy usage --json` (cached briefly to keep UI saves snappy) and detects
+  quota exhaustion (`RESOURCE_EXHAUSTED`, quota errors, HTTP 429) so `LLMRouter` can immediately
   switch over to the Gemini API (`GEMINI_API_KEY`).
 """
 
@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
+import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError
 
 from draftsage.config import ProviderConfig
 from draftsage.llm.providers.base import (
@@ -31,6 +36,14 @@ from draftsage.llm.providers.base import (
 from draftsage.llm.schemas import DraftRecommendationPayload, TokenUsage
 
 
+def _strip_json_fences(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
 class AntigravityCliProvider(LLMProvider):
     provider_id = "antigravity_cli"
     display_name = "Antigravity CLI (agy)"
@@ -41,12 +54,24 @@ class AntigravityCliProvider(LLMProvider):
 
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
+        self._quota_cache_pct: float | None = None
+        self._quota_cache_ts: float = 0.0
 
     def _binary_path(self) -> str | None:
         return shutil.which(self.config.cli_binary or "agy")
 
-    async def _check_remaining_quota_pct(self, binary: str) -> float | None:
-        """Query `agy usage --json` to check remaining Antigravity quota before calling."""
+    @staticmethod
+    def _subprocess_kwargs() -> dict[str, Any]:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": creation_flags} if creation_flags else {}
+
+    async def _check_remaining_quota_pct(self, binary: str, force: bool = False) -> float | None:
+        """Query `agy usage --json` (cached 30s) to check remaining Antigravity quota."""
+        now = time.monotonic()
+        if not force and (now - self._quota_cache_ts) < 30.0:
+            return self._quota_cache_pct
+
+        result_pct: float | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 binary,
@@ -54,29 +79,46 @@ class AntigravityCliProvider(LLMProvider):
                 "--json",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **self._subprocess_kwargs(),
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=6.0)
-            if proc.returncode != 0:
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                self._quota_cache_ts = now
+                self._quota_cache_pct = None
                 return None
-            data = json.loads(stdout.decode("utf-8", errors="ignore"))
-            if isinstance(data, dict):
-                for key in ("remaining_percent", "remainingPercent", "quota_remaining_pct"):
-                    if key in data and isinstance(data[key], (int, float)):
-                        return float(data[key])
-                # Look inside model list if present
-                models = data.get("models") or data.get("quotas") or []
-                if isinstance(models, list):
-                    for item in models:
-                        if not isinstance(item, dict):
-                            continue
-                        slug = str(item.get("model", "") or item.get("slug", ""))
-                        if self.config.model and self.config.model.startswith(slug) and slug:
-                            for key in ("remaining_percent", "remainingPercent"):
-                                if key in item and isinstance(item[key], (int, float)):
-                                    return float(item[key])
-            return None
+
+            if proc.returncode == 0:
+                data = json.loads(stdout.decode("utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    for key in ("remaining_percent", "remainingPercent", "quota_remaining_pct"):
+                        if key in data and isinstance(data[key], (int, float)):
+                            result_pct = float(data[key])
+                            break
+                    if result_pct is None:
+                        models = data.get("models") or data.get("quotas") or []
+                        if isinstance(models, list):
+                            for item in models:
+                                if not isinstance(item, dict):
+                                    continue
+                                slug = str(item.get("model", "") or item.get("slug", ""))
+                                if self.config.model and self.config.model.startswith(slug) and slug:
+                                    for key in ("remaining_percent", "remainingPercent"):
+                                        if key in item and isinstance(item[key], (int, float)):
+                                            result_pct = float(item[key])
+                                            break
+                                if result_pct is not None:
+                                    break
         except Exception:
-            return None
+            result_pct = None
+
+        self._quota_cache_pct = result_pct
+        self._quota_cache_ts = now
+        return result_pct
 
     async def check_availability(self) -> tuple[bool, str]:
         binary = self._binary_path()
@@ -144,6 +186,7 @@ class AntigravityCliProvider(LLMProvider):
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **self._subprocess_kwargs(),
             )
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(
@@ -151,7 +194,10 @@ class AntigravityCliProvider(LLMProvider):
                     timeout=self.config.timeout_seconds + 5.0,
                 )
             except asyncio.TimeoutError as exc:
-                proc.kill()
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
                 raise ProviderUnavailableError("Antigravity CLI request timed out.") from exc
 
             stdout_text = stdout_b.decode("utf-8", errors="ignore").strip()
@@ -160,7 +206,9 @@ class AntigravityCliProvider(LLMProvider):
             envelope: dict[str, Any] = {}
             if stdout_text:
                 try:
-                    envelope = json.loads(stdout_text)
+                    parsed = json.loads(stdout_text)
+                    if isinstance(parsed, dict):
+                        envelope = parsed
                 except json.JSONDecodeError:
                     envelope = {}
 
@@ -169,6 +217,8 @@ class AntigravityCliProvider(LLMProvider):
 
             if proc.returncode != 0 or (status and status != "SUCCESS"):
                 if looks_like_quota_error(error_msg):
+                    self._quota_cache_pct = 0.0
+                    self._quota_cache_ts = time.monotonic()
                     raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {error_msg}")
                 raise ProviderUnavailableError(
                     f"Antigravity CLI failed (exit={proc.returncode}, status={status}): {error_msg}"
@@ -176,21 +226,38 @@ class AntigravityCliProvider(LLMProvider):
 
             structured = envelope.get("structured_output")
             if structured is None:
-                raw_response = str(envelope.get("response", "")).strip()
+                raw_response = _strip_json_fences(str(envelope.get("response", "")))
                 if raw_response:
-                    structured = json.loads(raw_response)
+                    try:
+                        structured = json.loads(raw_response)
+                    except json.JSONDecodeError as exc:
+                        raise ProviderUnavailableError(
+                            f"Antigravity CLI returned non-JSON response: {exc}"
+                        ) from exc
 
             if not structured:
                 raise ProviderUnavailableError("Antigravity CLI returned empty structured output.")
 
-            payload = DraftRecommendationPayload.model_validate(structured)
+            try:
+                payload = DraftRecommendationPayload.model_validate(structured)
+            except ValidationError as exc:
+                raise ProviderUnavailableError(
+                    f"Antigravity CLI output failed schema validation: {exc}"
+                ) from exc
+
             raw_usage = envelope.get("usage") or {}
             usage = TokenUsage(
-                input_tokens=int(raw_usage.get("input_tokens", 0)),
-                output_tokens=int(raw_usage.get("output_tokens", 0)),
-                thinking_tokens=int(raw_usage.get("thinking_tokens", 0)),
-                total_tokens=int(raw_usage.get("total_tokens", 0)),
+                input_tokens=int(raw_usage.get("input_tokens", 0) or 0),
+                output_tokens=int(raw_usage.get("output_tokens", 0) or 0),
+                thinking_tokens=int(raw_usage.get("thinking_tokens", 0) or 0),
+                total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
             )
+            if usage.total_tokens == 0:
+                usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens
+
+            # Invalidate quota cache after a live call so next check reflects updated usage
+            self._quota_cache_ts = 0.0
+
             return LLMCallResult(
                 payload=payload,
                 provider_id=self.provider_id,

@@ -188,9 +188,15 @@ export default function App() {
   const [loadingCompliance, setLoadingCompliance] = useState(false);
 
   const soundRef = useRef(soundEnabled);
-  soundRef.current = soundEnabled;
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
-  desktopNotifsRef.current = desktopNotifsEnabled;
+
+  useEffect(() => {
+    soundRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    desktopNotifsRef.current = desktopNotifsEnabled;
+  }, [desktopNotifsEnabled]);
 
   const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -214,20 +220,26 @@ export default function App() {
     [pushToast]
   );
 
-  // Sync ticking countdown timer whenever draft turn changes
+  // Ticking countdown timer synced cleanly via interval callbacks (avoids synchronous setState in effect)
   useEffect(() => {
-    if (!draft?.time_left_ms || !draft.is_my_turn) {
-      setSecondsLeft(0);
-      return;
+    const targetMs = draft?.is_my_turn && draft.time_left_ms ? draft.time_left_ms : 0;
+    const deadline = Date.now() + targetMs;
+    const syncRemaining = () => {
+      const next = targetMs > 0 ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
+      setSecondsLeft(next);
+    };
+    const initTimer = window.setTimeout(syncRemaining, 0);
+    if (targetMs <= 0) {
+      return () => window.clearTimeout(initTimer);
     }
-    setSecondsLeft(Math.ceil(draft.time_left_ms / 1000));
-    const timer = window.setInterval(() => {
-      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
+    const interval = window.setInterval(syncRemaining, 500);
+    return () => {
+      window.clearTimeout(initTimer);
+      window.clearInterval(interval);
+    };
   }, [draft?.draft_fingerprint, draft?.time_left_ms, draft?.is_my_turn]);
 
-  // Bootstrap initial state, full champion catalog & first recommendation
+  // Bootstrap initial state, full champion catalog & first recommendation (only if already in an active turn)
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -267,37 +279,60 @@ export default function App() {
     };
   }, []);
 
-  // Load OP.GG Win-Rate Meta Leaderboard whenever user opens that tab or changes role
+  // Manual OP.GG Win-Rate Meta refresh handler
   const loadOpggMeta = useCallback(async (role?: string, forceRefresh = false) => {
     setLoadingOpggMeta(true);
     try {
       const res = await api.getOpggMeta(role, forceRefresh);
       setOpggMeta(res);
-    } catch {
-      // ignore fetch error
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
     } finally {
       setLoadingOpggMeta(false);
     }
-  }, []);
+  }, [pushToast]);
 
   useEffect(() => {
-    if (centerTab === "opgg_meta") {
-      loadOpggMeta(draft?.local_role);
-    }
-  }, [centerTab, draft?.local_role, config?.opgg.ranking_priority, loadOpggMeta]);
+    if (centerTab !== "opgg_meta") return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await api.getOpggMeta(draft?.local_role, false);
+        if (!cancelled) setOpggMeta(res);
+      } catch {
+        // ignore transient fetch failure on tab switch
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [centerTab, draft?.local_role, config?.opgg.ranking_priority]);
 
-  // Live WebSocket subscription for instant auto-push recommendations & failover banners
+  // Live WebSocket subscription with keep-alive ping & instant auto-push recommendations
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
     let disposed = false;
 
     const connect = () => {
       if (disposed) return;
       ws = new WebSocket(buildWsUrl());
-      ws.onopen = () => setWsConnected(true);
+      ws.onopen = () => {
+        setWsConnected(true);
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send("ping");
+          }
+        }, 25_000);
+      };
       ws.onclose = () => {
         setWsConnected(false);
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (!disposed) {
           reconnectTimer = window.setTimeout(connect, 2000);
         }
@@ -316,10 +351,18 @@ export default function App() {
               setRecommendation(null);
               setLoadingRec(false);
               break;
+            case "recommendation_error": {
+              const detail = (msg.payload as { detail?: string })?.detail || "Recommendation failed.";
+              setLoadingRec(false);
+              setErrorMsg(detail);
+              pushToast(detail, "warn");
+              break;
+            }
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
               setRecommendation(rec);
               setLoadingRec(false);
+              setErrorMsg("");
               setExpandedCards({});
               if (rec.auto_pushed) {
                 if (soundRef.current) playTurnChime(rec.turn_type);
@@ -356,6 +399,7 @@ export default function App() {
     return () => {
       disposed = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
     };
   }, [pushToast]);
@@ -370,21 +414,28 @@ export default function App() {
         const boot = await api.bootstrap();
         setProviders(boot.providers);
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : "Failed to generate recommendations.");
+        const msg = err instanceof Error ? err.message : "Failed to generate recommendations.";
+        setErrorMsg(msg);
+        pushToast(msg, "warn");
       } finally {
         setLoadingRec(false);
       }
     },
-    []
+    [pushToast]
   );
 
   const handleScenarioChange = async (scenarioId: string) => {
     setActiveScenario(scenarioId);
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       const res = await api.selectScenario(scenarioId, 0, true);
       setDraft(res.draft_state);
       if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load simulator scenario.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
@@ -392,17 +443,23 @@ export default function App() {
 
   const handleNextTurn = useCallback(async () => {
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       const res = await api.stepSimulator("next");
       setDraft(res.draft_state);
       if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to advance simulator turn.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
-  }, []);
+  }, [pushToast]);
 
   const handleReturnToLive = useCallback(async () => {
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       const res = await api.returnToLive();
       setDraft(res.draft_state);
@@ -413,6 +470,10 @@ export default function App() {
           : "Live Client Sync active — waiting for League of Legends",
         "info"
       );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to sync League Client status.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
@@ -420,11 +481,16 @@ export default function App() {
 
   const handleQuickRoleSwitch = async (role: RoleName) => {
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       const res = await api.switchRole(role, true);
       setDraft(res.draft_state);
       if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
-      pushToast(`Switched lane to ${role} — re-ranked by OP.GG win rate`, "info");
+      pushToast(`Switched lane to ${role}`, "info");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to switch lane.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
@@ -435,6 +501,7 @@ export default function App() {
     const target = pickerTarget;
     setPickerTarget(null);
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       if (target.mode === "slot") {
         const res = await api.editBoardSlot({
@@ -463,6 +530,10 @@ export default function App() {
         if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
         pushToast(`Added ban: ${championName}`, "info");
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update draft board.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
@@ -470,6 +541,7 @@ export default function App() {
 
   const handleRemoveBan = async (team: "my" | "their", championName: string) => {
     setLoadingRec(true);
+    setErrorMsg("");
     try {
       const res = await api.editBoardBan({
         team,
@@ -480,6 +552,10 @@ export default function App() {
       setDraft(res.draft_state);
       if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
       pushToast(`Removed ban: ${championName}`, "info");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to remove ban.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingRec(false);
     }
@@ -488,16 +564,22 @@ export default function App() {
   const handleToggleSimulatedFailover = async () => {
     if (!config) return;
     const nextVal = !config.llm.simulate_antigravity_exhausted;
-    const res = await api.simulateExhaustion(nextVal);
-    setConfig((prev) =>
-      prev ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: res.simulate_antigravity_exhausted } } : prev
-    );
-    setProviders(res.providers);
-    if (nextVal) {
-      await handleRefreshAdvice();
-    } else {
-      setFailoverAlert(null);
-      pushToast("Antigravity provider quota restored", "success");
+    try {
+      const res = await api.simulateExhaustion(nextVal);
+      setConfig((prev) =>
+        prev
+          ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: res.simulate_antigravity_exhausted } }
+          : prev
+      );
+      setProviders(res.providers);
+      if (nextVal) {
+        await handleRefreshAdvice();
+      } else {
+        setFailoverAlert(null);
+        pushToast("Antigravity provider quota restored", "success");
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to toggle failover test", "warn");
     }
   };
 
@@ -524,6 +606,8 @@ export default function App() {
     try {
       const report = await api.getComplianceReport();
       setComplianceReport(report);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to run compliance check", "warn");
     } finally {
       setLoadingCompliance(false);
     }
@@ -545,7 +629,7 @@ export default function App() {
         prevOpgg.ranking_priority !== res.config.opgg.ranking_priority ||
         prevOpgg.min_pick_rate !== res.config.opgg.min_pick_rate ||
         prevOpgg.tier !== res.config.opgg.tier);
-    if (opggChanged) {
+    if (opggChanged && (draft?.source === "simulator" || draft?.gameflow_phase === "ChampSelect")) {
       void handleRefreshAdvice();
     }
   };
@@ -563,14 +647,23 @@ export default function App() {
   };
 
   const handleResetProviders = async () => {
-    const res = await api.resetProviders();
-    setProviders(res.providers);
-    setFailoverAlert(null);
-    setConfig((prev) =>
-      prev ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: false } } : prev
-    );
-    pushToast("Reset LLM cooldowns and token counters", "info");
+    try {
+      const res = await api.resetProviders();
+      setProviders(res.providers);
+      setFailoverAlert(null);
+      setConfig((prev) =>
+        prev ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: false } } : prev
+      );
+      pushToast("Reset LLM cooldowns and token counters", "info");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Failed to reset providers", "warn");
+    }
   };
+
+  const inActiveDraft = Boolean(
+    draft && (draft.source === "simulator" || draft.gameflow_phase === "ChampSelect")
+  );
+  const inSimulator = draft?.source === "simulator";
 
   // Global keyboard shortcuts for zero-friction 30-second draft execution
   useEffect(() => {
@@ -592,16 +685,16 @@ export default function App() {
         setSettingsOpen(false);
         setWizardOpen(false);
         setComplianceOpen(false);
-      } else if (e.key === "r" || e.key === "R") {
+      } else if ((e.key === "r" || e.key === "R") && inActiveDraft) {
         e.preventDefault();
         handleRefreshAdvice();
-      } else if (e.key === "b" || e.key === "B") {
+      } else if ((e.key === "b" || e.key === "B") && inActiveDraft) {
         e.preventDefault();
         handleRefreshAdvice("ban");
-      } else if (e.key === "p" || e.key === "P") {
+      } else if ((e.key === "p" || e.key === "P") && inActiveDraft) {
         e.preventDefault();
         handleRefreshAdvice("pick");
-      } else if ((e.key === "n" || e.key === "N") && draft?.source === "simulator") {
+      } else if ((e.key === "n" || e.key === "N") && inSimulator) {
         e.preventDefault();
         handleNextTurn();
       } else if (e.key === ",") {
@@ -618,7 +711,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [draft?.lcu_connected, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
+  }, [inActiveDraft, inSimulator, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>
@@ -674,10 +767,6 @@ export default function App() {
   const enemiesConsidered = recommendation?.board_picks_considered.enemies_revealed?.length ?? 0;
   const bansConsidered = recommendation?.board_picks_considered.bans?.length ?? 0;
 
-  const inActiveDraft = Boolean(
-    draft && (draft.source === "simulator" || draft.gameflow_phase === "ChampSelect")
-  );
-  const inSimulator = draft?.source === "simulator";
   const liveStatus = formatGameflowStatus(draft?.gameflow_phase, Boolean(draft?.lcu_connected));
 
   return (
