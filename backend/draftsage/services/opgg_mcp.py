@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -49,6 +50,7 @@ class ChampionMetaStats(BaseModel):
     win_rate_rank: int = 0  # 1-indexed rank sorted strictly by win rate within the role
     pick_rate: float = 5.0
     ban_rate: float = 5.0
+    games: int = 0       # Sample size (play count from live OP.GG MCP)
     strong_against: list[MatchupEdge] = Field(default_factory=list)
     weak_against: list[MatchupEdge] = Field(default_factory=list)
     synergies: list[SynergyEdge] = Field(default_factory=list)
@@ -435,6 +437,167 @@ def _to_role_stats(
     return sort_meta_stats(out, ranking_priority=ranking_priority, min_pick_rate=min_pick_rate)
 
 
+_ROLE_TO_OPGG_POS: dict[str, str] = {
+    "TOP": "top",
+    "JUNGLE": "jungle",
+    "MIDDLE": "mid",
+    "BOTTOM": "adc",
+    "UTILITY": "support",
+}
+_OPGG_POS_TO_ROLE: dict[str, str] = {v: k for k, v in _ROLE_TO_OPGG_POS.items()}
+
+_OPGG_CHAMPION_ALIASES: dict[str, str] = {
+    "wukong": "MONKEYKING",
+    "nunu & willump": "NUNU",
+    "nunu": "NUNU",
+    "renata glasc": "RENATA",
+    "cho'gath": "CHOGATH",
+    "kha'zix": "KHAZIX",
+    "vel'koz": "VELKOZ",
+    "kog'maw": "KOGMAW",
+    "rek'sai": "REKSAI",
+    "kai'sa": "KAISA",
+    "bel'veth": "BELVETH",
+    "k'sante": "KSANTE",
+    "leblanc": "LEBLANC",
+}
+
+_LANE_META_OUTPUT_FIELDS: list[str] = [
+    f"data.positions.{pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
+    for pos in ("top", "jungle", "mid", "adc", "support")
+]
+
+
+def _to_opgg_champion_key(champion_name: str) -> str:
+    """Convert a display champion name into OP.GG MCP UPPER_SNAKE_CASE identifier."""
+    low = champion_name.strip().lower()
+    if low in _OPGG_CHAMPION_ALIASES:
+        return _OPGG_CHAMPION_ALIASES[low]
+    return re.sub(r"[^A-Za-z0-9]+", "_", champion_name.strip()).strip("_").upper()
+
+
+def parse_opgg_compact_response(text: str) -> Any:
+    """Parse OP.GG MCP compact class-expression responses into standard Python dicts/lists.
+
+    OP.GG's MCP server encodes structured responses in a compact dataclass format:
+        class LolListLaneMetaChampions: data
+        class Data: positions
+        class Positions: top,mid,jungle,adc,support
+        class Top: champion,play,win,win_rate,...
+
+        LolListLaneMetaChampions(Data(Positions([Top("Jhin",7126,3598,0.5,...), ...])))
+    """
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if stripped[0] in "{[":
+        return json.loads(stripped)
+
+    classes: dict[str, list[str]] = {}
+    expr_lines: list[str] = []
+    for line in stripped.splitlines():
+        s = line.strip()
+        if s.startswith("class ") and ":" in s:
+            hdr, fields_str = s[6:].split(":", 1)
+            classes[hdr.strip()] = [f.strip() for f in fields_str.split(",") if f.strip()]
+        elif s:
+            expr_lines.append(s)
+
+    if not classes or not expr_lines:
+        return {"text": stripped}
+
+    expr = "\n".join(expr_lines)
+    idx = 0
+    length = len(expr)
+
+    def _skip_ws() -> None:
+        nonlocal idx
+        while idx < length and expr[idx] in " \t\r\n":
+            idx += 1
+
+    def _parse_val() -> Any:
+        nonlocal idx
+        _skip_ws()
+        if idx >= length:
+            return None
+        ch = expr[idx]
+        if ch == '"':
+            idx += 1
+            buf: list[str] = []
+            while idx < length:
+                c = expr[idx]
+                if c == "\\" and idx + 1 < length:
+                    nxt = expr[idx + 1]
+                    buf.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(nxt, nxt))
+                    idx += 2
+                elif c == '"':
+                    idx += 1
+                    break
+                else:
+                    buf.append(c)
+                    idx += 1
+            return "".join(buf)
+
+        if ch == "[":
+            idx += 1
+            arr: list[Any] = []
+            _skip_ws()
+            if idx < length and expr[idx] == "]":
+                idx += 1
+                return arr
+            while idx < length:
+                arr.append(_parse_val())
+                _skip_ws()
+                if idx < length and expr[idx] == ",":
+                    idx += 1
+                elif idx < length and expr[idx] == "]":
+                    idx += 1
+                    break
+                else:
+                    break
+            return arr
+
+        start = idx
+        while idx < length and expr[idx] not in " \t\r\n,()[]":
+            idx += 1
+        tok = expr[start:idx]
+        _skip_ws()
+        if idx < length and expr[idx] == "(":
+            idx += 1
+            args: list[Any] = []
+            _skip_ws()
+            if idx < length and expr[idx] == ")":
+                idx += 1
+            else:
+                while idx < length:
+                    args.append(_parse_val())
+                    _skip_ws()
+                    if idx < length and expr[idx] == ",":
+                        idx += 1
+                    elif idx < length and expr[idx] == ")":
+                        idx += 1
+                        break
+                    else:
+                        break
+            fields = classes.get(tok)
+            if fields:
+                return {fields[i]: args[i] for i in range(min(len(fields), len(args)))}
+            return {"_class": tok, "_args": args}
+
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if tok == "null":
+            return None
+        try:
+            return int(tok) if "." not in tok and "e" not in tok.lower() else float(tok)
+        except ValueError:
+            return tok
+
+    return _parse_val()
+
+
 class OpggMcpClient:
     """Client for OP.GG's official Streamable HTTP MCP server (`https://mcp-api.op.gg/mcp`).
 
@@ -481,7 +644,7 @@ class OpggMcpClient:
         if params is not None:
             payload["params"] = params
 
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             resp = await client.post(self.mcp_url, headers=headers, json=payload)
             if sid := resp.headers.get("Mcp-Session-Id"):
                 self._session_id = sid
@@ -527,14 +690,48 @@ class OpggMcpClient:
         )
         if not result:
             return None
-        content = result.get("content", [])
+        if isinstance(result, dict) and result.get("isError"):
+            err_blocks = [
+                b.get("text", "") for b in result.get("content", []) if isinstance(b, dict)
+            ]
+            raise RuntimeError(f"OP.GG MCP tool '{tool_name}' error: {' '.join(err_blocks).strip()}")
+        content = result.get("content", []) if isinstance(result, dict) else []
         for block in content:
-            if block.get("type") == "text" and block.get("text"):
-                try:
-                    return json.loads(block["text"])
-                except json.JSONDecodeError:
-                    return {"text": block["text"]}
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                return parse_opgg_compact_response(block["text"])
         return result
+
+    async def _fetch_all_lanes_live(self) -> dict[str, list[ChampionMetaStats]]:
+        """Fetch live OP.GG meta stats for all 5 roles in a single MCP round-trip and cache each role."""
+        raw = await self.call_tool(
+            "lol_list_lane_meta_champions",
+            {
+                "lang": "en_US",
+                "position": "all",
+                "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
+                "client_app": "DraftSage/0.1.0",
+            },
+        )
+        positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
+        if not isinstance(positions, dict):
+            return {}
+
+        parsed_all: dict[str, list[ChampionMetaStats]] = {}
+        for opgg_pos, norm_role in _OPGG_POS_TO_ROLE.items():
+            rows = positions.get(opgg_pos)
+            if not isinstance(rows, list) or not rows:
+                continue
+            parsed = self._merge_live_lane_meta(norm_role, {"data": rows})
+            if parsed:
+                parsed_all[norm_role] = parsed
+                if self.cache:
+                    cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
+                    self.cache.set(
+                        cache_key,
+                        [c.model_dump(mode="json") for c in parsed],
+                        ttl_seconds=self.cache_ttl_seconds,
+                    )
+        return parsed_all
 
     async def get_lane_meta(
         self,
@@ -543,15 +740,9 @@ class OpggMcpClient:
     ) -> list[ChampionMetaStats]:
         """Retrieve ALL lane meta champions sorted by win rate first (preferring WR over tier)."""
         norm_role = role.upper()
-        opgg_pos = {
-            "TOP": "TOP",
-            "JUNGLE": "JUNGLE",
-            "MIDDLE": "MID",
-            "BOTTOM": "ADC",
-            "UTILITY": "SUPPORT",
-        }.get(norm_role, "MID")
+        opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role, "mid")
 
-        cache_key = f"opgg:lane_meta:v2:{opgg_pos}:{self.tier}"
+        cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
         if not force_refresh and self.cache:
             cached = self.cache.get(cache_key)
             if cached:
@@ -564,15 +755,22 @@ class OpggMcpClient:
                     min_pick_rate=self.min_pick_rate,
                 )
 
-        # Attempt live call to official OP.GG MCP server (`lol_list_lane_meta_champions`)
+        # Attempt single-call live fetch for all 5 lanes so role switches & full-draft checks hit cache
         try:
+            all_lanes = await self._fetch_all_lanes_live()
+            if norm_role in all_lanes:
+                return all_lanes[norm_role]
+
+            # Fallback to single-lane query if `all` did not include the requested lane
             raw = await self.call_tool(
                 "lol_list_lane_meta_champions",
                 {
+                    "lang": "en_US",
                     "position": opgg_pos,
                     "desired_output_fields": [
-                        "data[].{name,win_rate,pick_rate,ban_rate,tier}"
+                        f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                     ],
+                    "client_app": "DraftSage/0.1.0",
                 },
             )
             parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -585,7 +783,7 @@ class OpggMcpClient:
                     )
                 return parsed
         except Exception as exc:
-            logger.info(
+            logger.warning(
                 "OP.GG MCP live fetch unavailable for %s (%s); using offline patch snapshot.",
                 norm_role,
                 exc,
@@ -600,10 +798,19 @@ class OpggMcpClient:
         )
 
     def _merge_live_lane_meta(self, role: str, raw: Any) -> list[ChampionMetaStats]:
-        """Parse ALL OP.GG MCP lane meta champions (no tier truncation) and rank by win rate."""
+        """Parse ALL OP.GG MCP lane meta champions (no tier truncation) and rank by exact win rate."""
         if not isinstance(raw, dict):
             return []
-        rows = raw.get("data") or raw.get("champions") or []
+
+        opgg_pos = _ROLE_TO_OPGG_POS.get(role.upper(), "mid")
+        data_field = raw.get("data")
+        if isinstance(data_field, dict) and isinstance(data_field.get("positions"), dict):
+            rows = data_field["positions"].get(opgg_pos) or []
+        elif isinstance(data_field, list):
+            rows = data_field
+        else:
+            rows = raw.get("champions") or []
+
         if not isinstance(rows, list) or not rows:
             return []
 
@@ -617,13 +824,23 @@ class OpggMcpClient:
                 min_pick_rate=self.min_pick_rate,
             )
         }
+
+        # Compute exact lane match volume (`sum(play) / 2`) so pick_rate keeps 2-decimal precision
+        # instead of OP.GG MCP's coarse 1% rounded `pick_rate` field (which rounds 0.6% up to 1.0%).
+        total_plays = sum(
+            int(r.get("play") or 0) for r in rows if isinstance(r, dict) and int(r.get("play") or 0) > 0
+        )
+        total_matches = total_plays / 2.0 if total_plays > 0 else 0.0
+
         results: list[ChampionMetaStats] = []
         seen: set[str] = set()
         # Process EVERY row returned by OP.GG so high-win-rate Tier 2-5 picks are never dropped
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            name = str(row.get("name") or row.get("champion_name") or "").strip()
+            name = str(
+                row.get("champion") or row.get("name") or row.get("champion_name") or ""
+            ).strip()
             if not name:
                 continue
             low = name.lower()
@@ -632,24 +849,40 @@ class OpggMcpClient:
             seen.add(low)
 
             base = fallback_map.get(low)
-            wr = float(row.get("win_rate", base.win_rate if base else 50.0))
-            if wr <= 1.0:
-                wr *= 100.0
-            pr = float(row.get("pick_rate", base.pick_rate if base else 5.0))
-            if pr <= 1.0:
-                pr *= 100.0
+            play_count = int(row.get("play") or 0)
+            win_count = row.get("win")
+
+            # Prefer exact `(win / play) * 100` when available (matches OP.GG web to 0.01%)
+            if play_count > 0 and win_count is not None:
+                wr = (float(win_count) / float(play_count)) * 100.0
+            else:
+                wr = float(row.get("win_rate", base.win_rate if base else 50.0))
+                if wr <= 1.0:
+                    wr *= 100.0
+
+            if total_matches > 0 and play_count > 0:
+                pr = (float(play_count) / total_matches) * 100.0
+            else:
+                pr = float(row.get("pick_rate", base.pick_rate if base else 5.0))
+                if pr <= 1.0:
+                    pr *= 100.0
+
             br = float(row.get("ban_rate", base.ban_rate if base else 5.0))
             if br <= 1.0:
                 br *= 100.0
+
+            raw_tier = row.get("tier")
+            tier_val = int(raw_tier) if raw_tier is not None else (base.tier if base else 3)
 
             results.append(
                 ChampionMetaStats(
                     champion_name=name,
                     role=role,
-                    tier=int(row.get("tier", base.tier if base else 3)),
+                    tier=tier_val,
                     win_rate=round(wr, 2),
                     pick_rate=round(pr, 2),
                     ban_rate=round(br, 2),
+                    games=play_count,
                     strong_against=base.strong_against if base else [],
                     weak_against=base.weak_against if base else [],
                     synergies=base.synergies if base else [],
@@ -662,11 +895,36 @@ class OpggMcpClient:
             min_pick_rate=self.min_pick_rate,
         )
 
-    async def get_all_roles_meta(self) -> dict[str, list[ChampionMetaStats]]:
+    async def get_all_roles_meta(self, force_refresh: bool = False) -> dict[str, list[ChampionMetaStats]]:
         """Retrieve win-rate-sorted meta stats across all 5 League roles for full-draft analysis."""
+        roles = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
+        if not force_refresh and self.cache:
+            cached_all: dict[str, list[ChampionMetaStats]] = {}
+            for role in roles:
+                opgg_pos = _ROLE_TO_OPGG_POS[role]
+                cached = self.cache.get(f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}")
+                if cached:
+                    stats = [ChampionMetaStats.model_validate(item) for item in cached]
+                    for s in stats:
+                        s.data_source = "opgg_cached"
+                    cached_all[role] = sort_meta_stats(
+                        stats,
+                        ranking_priority=self.ranking_priority,
+                        min_pick_rate=self.min_pick_rate,
+                    )
+            if len(cached_all) == len(roles):
+                return cached_all
+
+        try:
+            live_all = await self._fetch_all_lanes_live()
+            if len(live_all) == len(roles):
+                return live_all
+        except Exception as exc:
+            logger.warning("OP.GG MCP batch fetch unavailable (%s); falling back per-role.", exc)
+
         out: dict[str, list[ChampionMetaStats]] = {}
-        for role in ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"):
-            out[role] = await self.get_lane_meta(role)
+        for role in roles:
+            out[role] = await self.get_lane_meta(role, force_refresh=False)
         return out
 
     async def find_champion_across_roles(
@@ -688,14 +946,14 @@ class OpggMcpClient:
     async def get_champion_analysis(
         self, champion_name: str, role: str
     ) -> ChampionMetaStats | None:
-        """Fetch counter matchups & synergies for one champion via OP.GG MCP or snapshot."""
+        """Fetch live counter matchups & synergies for one champion via OP.GG MCP or snapshot."""
         lane_stats = await self.get_lane_meta(role)
         base = next(
             (c for c in lane_stats if c.champion_name.lower() == champion_name.lower()),
             None,
         )
 
-        cache_key = f"opgg:champ:v2:{champion_name.lower()}:{role.upper()}"
+        cache_key = f"opgg:champ:v3:{champion_name.lower()}:{role.upper()}:{self.tier}"
         if self.cache:
             cached = self.cache.get(cache_key)
             if cached:
@@ -703,27 +961,32 @@ class OpggMcpClient:
                 obj.data_source = "opgg_cached"
                 return obj
 
-        opgg_pos = {
-            "TOP": "TOP",
-            "JUNGLE": "JUNGLE",
-            "MIDDLE": "MID",
-            "BOTTOM": "ADC",
-            "UTILITY": "SUPPORT",
-        }.get(role.upper(), "MID")
+        opgg_pos = _ROLE_TO_OPGG_POS.get(role.upper(), "mid")
+        opgg_champ = _to_opgg_champion_key(champion_name)
+        synergy_lanes = [p for p in ("adc", "jungle", "mid", "support") if p != opgg_pos]
+        desired_fields = [
+            "data.summary.average_stats.{ban_rate,kda,pick_rate,play,rank,tier,win_rate}",
+            "data.strong_counters",
+            "data.weak_counters[].{champion_id,champion_name,counter_win_rate,my_win_rate,play,win,win_rate}",
+            *[
+                f"data.synergies.{lane}[].{{champion_id,champion_name,play,position,score,score_rank,synergy_champion_id,synergy_champion_name,synergy_position,win,win_rate}}"
+                for lane in synergy_lanes
+            ],
+        ]
+
+        args: dict[str, Any] = {
+            "game_mode": "ranked",
+            "champion": opgg_champ,
+            "position": opgg_pos,
+            "lang": "en_US",
+            "desired_output_fields": desired_fields,
+            "client_app": "DraftSage/0.1.0",
+        }
+        if self.tier and self.tier != "all":
+            args["tier"] = self.tier
 
         try:
-            raw = await self.call_tool(
-                "lol_get_champion_analysis",
-                {
-                    "champion": champion_name,
-                    "position": opgg_pos,
-                    "desired_output_fields": [
-                        "data.summary.{win_rate,pick_rate,ban_rate,tier}",
-                        "data.counters[].{champion_name,win_rate,play}",
-                        "data.synergies[].{champion_name,win_rate,play}",
-                    ],
-                },
-            )
+            raw = await self.call_tool("lol_get_champion_analysis", args)
             if isinstance(raw, dict) and raw.get("data"):
                 merged = self._parse_champion_analysis(champion_name, role.upper(), raw["data"], base)
                 if self.cache:
@@ -741,26 +1004,88 @@ class OpggMcpClient:
         data: dict[str, Any],
         fallback: ChampionMetaStats | None,
     ) -> ChampionMetaStats:
-        summary = data.get("summary", {}) if isinstance(data, dict) else {}
-        wr = float(summary.get("win_rate", fallback.win_rate if fallback else 50.0))
+        summary_root = data.get("summary", {}) if isinstance(data, dict) else {}
+        avg_stats = (
+            summary_root.get("average_stats", {})
+            if isinstance(summary_root, dict) and isinstance(summary_root.get("average_stats"), dict)
+            else summary_root
+        )
+        # Keep exact lane-meta win_rate/pick_rate when available since average_stats rounds to 2 decimals
+        wr = float(avg_stats.get("win_rate", fallback.win_rate if fallback else 50.0))
         if wr <= 1.0:
             wr *= 100.0
-        pr = float(summary.get("pick_rate", fallback.pick_rate if fallback else 5.0))
+        if fallback and fallback.data_source in {"opgg_mcp", "opgg_cached"} and fallback.games > 0:
+            wr = fallback.win_rate
+        pr = float(avg_stats.get("pick_rate", fallback.pick_rate if fallback else 5.0))
         if pr <= 1.0:
             pr *= 100.0
-        br = float(summary.get("ban_rate", fallback.ban_rate if fallback else 5.0))
+        if fallback and fallback.data_source in {"opgg_mcp", "opgg_cached"} and fallback.games > 0:
+            pr = fallback.pick_rate
+        br = float(avg_stats.get("ban_rate", fallback.ban_rate if fallback else 5.0))
         if br <= 1.0:
             br *= 100.0
+        games = int(avg_stats.get("play") or (fallback.games if fallback else 0))
 
-        strong: list[MatchupEdge] = list(fallback.strong_against) if fallback else []
-        weak: list[MatchupEdge] = list(fallback.weak_against) if fallback else []
-        for entry in data.get("counters", []) or []:
+        strong: list[MatchupEdge] = []
+        weak: list[MatchupEdge] = []
+
+        # Live OP.GG MCP exposes `strong_counters` (good matchups) and `weak_counters` (hard counters)
+        for entry in data.get("strong_counters") or []:
+            if not isinstance(entry, dict):
+                continue
             opp = entry.get("champion_name")
+            if not opp:
+                continue
+            play = int(entry.get("play") or 0)
+            win = entry.get("win")
+            if play > 0 and win is not None:
+                c_wr = (float(win) / float(play)) * 100.0
+            else:
+                c_wr = float(entry.get("my_win_rate", entry.get("win_rate", 52.0)))
+                if c_wr <= 1.0:
+                    c_wr *= 100.0
+            strong.append(
+                MatchupEdge(
+                    opponent=str(opp),
+                    win_rate=round(c_wr, 1),
+                    delta=round(c_wr - 50.0, 1),
+                    games=play or 200,
+                )
+            )
+
+        for entry in data.get("weak_counters") or []:
+            if not isinstance(entry, dict):
+                continue
+            opp = entry.get("champion_name")
+            if not opp:
+                continue
+            play = int(entry.get("play") or 0)
+            win = entry.get("win")
+            if play > 0 and win is not None:
+                my_wr = (float(win) / float(play)) * 100.0
+            else:
+                my_wr = float(entry.get("my_win_rate", 47.0))
+                if my_wr <= 1.0:
+                    my_wr *= 100.0
+            weak.append(
+                MatchupEdge(
+                    opponent=str(opp),
+                    win_rate=round(my_wr, 1),
+                    delta=round(my_wr - 50.0, 1),
+                    games=play or 200,
+                )
+            )
+
+        # Backwards-compatible flat `counters` array parsing
+        for entry in data.get("counters") or []:
+            if not isinstance(entry, dict):
+                continue
+            opp = entry.get("champion_name")
+            if not opp:
+                continue
             c_wr = float(entry.get("win_rate", 50.0))
             if c_wr <= 1.0:
                 c_wr *= 100.0
-            if not opp:
-                continue
             edge = MatchupEdge(
                 opponent=str(opp),
                 win_rate=round(c_wr, 1),
@@ -772,20 +1097,48 @@ class OpggMcpClient:
             elif c_wr <= 49.5:
                 weak.append(edge)
 
-        synergies: list[SynergyEdge] = list(fallback.synergies) if fallback else []
-        for entry in data.get("synergies", []) or []:
-            ally = entry.get("champion_name")
-            s_wr = float(entry.get("win_rate", 50.0))
-            if s_wr <= 1.0:
-                s_wr *= 100.0
-            if ally:
-                synergies.append(
-                    SynergyEdge(
-                        ally=str(ally),
-                        win_rate=round(s_wr, 1),
-                        synergy_delta=round(s_wr - 50.0, 1),
-                    )
+        if not strong and fallback:
+            strong = list(fallback.strong_against)
+        if not weak and fallback:
+            weak = list(fallback.weak_against)
+
+        synergies: list[SynergyEdge] = []
+        raw_syn = data.get("synergies")
+        syn_rows: list[dict[str, Any]] = []
+        if isinstance(raw_syn, dict):
+            for lane_list in raw_syn.values():
+                if isinstance(lane_list, list):
+                    syn_rows.extend(r for r in lane_list if isinstance(r, dict))
+        elif isinstance(raw_syn, list):
+            syn_rows.extend(r for r in raw_syn if isinstance(r, dict))
+
+        seen_ally: set[str] = set()
+        for entry in syn_rows:
+            ally = entry.get("synergy_champion_name") or entry.get("champion_name")
+            if not ally:
+                continue
+            ally_str = str(ally)
+            if ally_str.lower() in seen_ally or ally_str.lower() == champion_name.lower():
+                continue
+            seen_ally.add(ally_str.lower())
+            play = int(entry.get("play") or 0)
+            win = entry.get("win")
+            if play > 0 and win is not None:
+                s_wr = (float(win) / float(play)) * 100.0
+            else:
+                s_wr = float(entry.get("win_rate", 50.0))
+                if s_wr <= 1.0:
+                    s_wr *= 100.0
+            synergies.append(
+                SynergyEdge(
+                    ally=ally_str,
+                    win_rate=round(s_wr, 1),
+                    synergy_delta=round(s_wr - 50.0, 1),
                 )
+            )
+
+        if not synergies and fallback:
+            synergies = list(fallback.synergies)
 
         strong.sort(key=lambda e: (e.win_rate, e.delta), reverse=True)
         weak.sort(key=lambda e: (e.win_rate, e.delta))
@@ -794,11 +1147,12 @@ class OpggMcpClient:
         return ChampionMetaStats(
             champion_name=champion_name,
             role=role,
-            tier=int(summary.get("tier", fallback.tier if fallback else 3)),
+            tier=int(avg_stats.get("tier") or (fallback.tier if fallback else 3)),
             win_rate=round(wr, 2),
             win_rate_rank=fallback.win_rate_rank if fallback else 0,
             pick_rate=round(pr, 2),
             ban_rate=round(br, 2),
+            games=games,
             strong_against=strong[:12],
             weak_against=weak[:12],
             synergies=synergies[:12],

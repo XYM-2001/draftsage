@@ -205,8 +205,11 @@ def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
     return None
 
 
-def discover_lockfile_candidates(custom_path: str = "") -> list[LockfileInfo]:
-    """Return all discovered read-only League Client connection candidates (lockfiles + live process args)."""
+def discover_lockfile_candidates(
+    custom_path: str = "",
+    include_process_fallback: bool = True,
+) -> list[LockfileInfo]:
+    """Return discovered read-only League Client connection candidates (lockfiles + optional process args)."""
     candidates: list[Path] = []
     if custom_path:
         candidates.append(Path(custom_path))
@@ -250,18 +253,22 @@ def discover_lockfile_candidates(custom_path: str = "") -> list[LockfileInfo]:
             seen_endpoints.add((parsed.port, parsed.password))
             found.append(parsed)
 
-    proc_info = _discover_from_process_args(sys_name)
-    if proc_info and (proc_info.port, proc_info.password) not in seen_endpoints:
-        # Prefer live running process args if a stale lockfile on disk fails to respond
-        found.append(proc_info)
+    if include_process_fallback:
+        proc_info = _discover_from_process_args(sys_name)
+        if proc_info and (proc_info.port, proc_info.password) not in seen_endpoints:
+            # Prefer live running process args if a stale lockfile on disk fails to respond
+            found.append(proc_info)
 
     return found
 
 
 def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
     """Locate and parse the local League Client `lockfile` (read-only)."""
-    found = discover_lockfile_candidates(custom_path)
-    return found[0] if found else None
+    found = discover_lockfile_candidates(custom_path, include_process_fallback=False)
+    if found:
+        return found[0]
+    proc_found = discover_lockfile_candidates(custom_path, include_process_fallback=True)
+    return proc_found[0] if proc_found else None
 
 
 _ORDERED_ROLES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
@@ -454,8 +461,10 @@ def parse_champ_select_session(
     clean = anonymize_champ_select_session(raw_session or {})
     local_cell_id = _safe_int(clean.get("localPlayerCellId"), 0)
 
-    # Flatten action groups to inspect active turns and bans/picks
+    # Flatten action groups to inspect active turns, bans/picks, and live pick-order sequence
     active_by_cell: dict[int, tuple[str, int]] = {}
+    pick_order_rank: dict[int, tuple[int, int]] = {}
+    pick_order_signature: list[tuple[int, int, str, bool, bool, int]] = []
     my_turn = False
     turn_type: Literal["ban", "pick"] | None = None
     turn_action_id: int | None = None
@@ -466,10 +475,10 @@ def parse_champ_select_session(
     their_team_raw = [m for m in (clean.get("theirTeam") or []) if isinstance(m, dict)]
     my_team_cells = {_safe_int(m.get("cellId"), -1) for m in my_team_raw}
 
-    for group in clean.get("actions") or []:
+    for group_idx, group in enumerate(clean.get("actions") or []):
         if not isinstance(group, list):
             continue
-        for action in group:
+        for action_idx, action in enumerate(group):
             if not isinstance(action, dict):
                 continue
             actor = _safe_int(action.get("actorCellId"), -1)
@@ -478,6 +487,12 @@ def parse_champ_select_session(
             in_progress = bool(action.get("isInProgress", False))
             cid = _safe_int(action.get("championId"), 0)
             aid = _safe_int(action.get("id"), 0)
+
+            if atype == "pick" and actor >= 0 and actor not in pick_order_rank:
+                pick_order_rank[actor] = (group_idx, action_idx)
+
+            if atype in {"ban", "pick"}:
+                pick_order_signature.append((group_idx, actor, atype, completed, in_progress, cid))
 
             if in_progress and not completed and atype in {"ban", "pick"}:
                 active_by_cell[actor] = (atype, aid)
@@ -515,7 +530,7 @@ def parse_champ_select_session(
     def _to_slots(members: list[dict[str, Any]]) -> list[DraftSlot]:
         nonlocal local_role
         slots: list[DraftSlot] = []
-        for m in members:
+        for idx_m, m in enumerate(members):
             cid = _safe_int(m.get("championId"), 0)
             intent_id = _safe_int(m.get("championPickIntent"), 0)
             cell_id = _safe_int(m.get("cellId"), 0)
@@ -544,6 +559,9 @@ def parse_champ_select_session(
                     locked_in=cid > 0 and (acting is None or acting[0] != "pick"),
                 )
             )
+        # Keep slots aligned with live pick order so pick-order swaps immediately reflect on the board
+        if pick_order_rank and any(s.cell_id in pick_order_rank for s in slots):
+            slots.sort(key=lambda s: pick_order_rank.get(s.cell_id, (999, s.cell_id)))
         return slots
 
     my_slots = _to_slots(my_team_raw)
@@ -559,13 +577,39 @@ def parse_champ_select_session(
     fingerprint_raw = json.dumps(
         {
             "phase": phase,
+            "local_cell_id": local_cell_id,
+            "local_role": local_role,
             "my_turn": my_turn,
             "turn_type": turn_type,
             "turn_action_id": turn_action_id,
-            "my_picks": [s.champion_id for s in my_slots],
-            "their_picks": [s.champion_id for s in their_slots],
+            "my_slots": [
+                (
+                    s.cell_id,
+                    s.is_self,
+                    s.assigned_role,
+                    s.champion_id,
+                    s.intent_champion_name,
+                    s.is_acting_now,
+                    s.action_type,
+                    s.locked_in,
+                )
+                for s in my_slots
+            ],
+            "their_slots": [
+                (
+                    s.cell_id,
+                    s.assigned_role,
+                    s.champion_id,
+                    s.intent_champion_name,
+                    s.is_acting_now,
+                    s.action_type,
+                    s.locked_in,
+                )
+                for s in their_slots
+            ],
             "my_bans": my_ban_ids,
             "their_bans": their_ban_ids,
+            "pick_order": pick_order_signature,
         },
         sort_keys=True,
     )
@@ -595,29 +639,63 @@ def parse_champ_select_session(
     )
 
 
+def _compute_auto_push_turn_key(state: DraftState) -> str:
+    """Build a stable auto-push trigger key that fires immediately on turns & pick-order swaps
+    while avoiding redundant LLM spam when the user simply clicks through champion hovers.
+    """
+    if not state.is_my_turn:
+        return ""
+    payload = {
+        "turn_type": state.turn_action_type,
+        "turn_action_id": state.turn_action_id,
+        "local_cell_id": state.local_cell_id,
+        "local_role": state.local_role,
+        "my_locked": [(s.cell_id, s.champion_id) for s in state.my_team if s.locked_in],
+        "their_locked": [(s.cell_id, s.champion_id) for s in state.their_team if s.locked_in],
+        "my_bans": [b.champion_id for b in state.my_bans],
+        "their_bans": [b.champion_id for b in state.their_bans],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
 class ReadOnlyLcuClient:
-    """Read-only HTTP client for local League Client API guarded by Riot compliance checks."""
+    """Read-only HTTP client for local League Client API guarded by Riot compliance checks.
+
+    Reuses a persistent keep-alive HTTP/TLS client so Champ Select polls complete in <10ms.
+    """
 
     def __init__(self, lockfile: LockfileInfo) -> None:
         self.lockfile = lockfile
+        # League Client uses a local self-signed TLS certificate on 127.0.0.1
+        self._http = httpx.AsyncClient(
+            verify=False,
+            timeout=2.5,
+            headers={"Authorization": self.lockfile.auth_header},
+        )
 
     async def get(self, path: str) -> Any:
         assert_lcu_request_compliant("GET", path)
-        headers = {"Authorization": self.lockfile.auth_header}
-        # League Client uses a local self-signed TLS certificate on 127.0.0.1
-        async with httpx.AsyncClient(verify=False, timeout=4.0) as client:
-            resp = await client.get(f"{self.lockfile.base_url}{path}", headers=headers)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return resp.json()
+        resp = await self._http.get(f"{self.lockfile.base_url}{path}")
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return resp.json()
+
+    async def aclose(self) -> None:
+        try:
+            await self._http.aclose()
+        except Exception:
+            pass
 
 
 DraftUpdateCallback = Callable[[DraftState, bool], Awaitable[None]]
 
 
 class LcuWatcher:
-    """Background task polling the local League Client read-only endpoints."""
+    """Background task polling the local League Client read-only endpoints with adaptive speed."""
+
+    CHAMP_SELECT_POLL_SECONDS = 0.35
+    READY_CHECK_POLL_SECONDS = 0.75
 
     def __init__(
         self,
@@ -634,6 +712,7 @@ class LcuWatcher:
         self.default_role = default_role
         self._running = False
         self._task: asyncio.Task[None] | None = None
+        self._active_client: ReadOnlyLcuClient | None = None
         self._last_fingerprint = ""
         self._last_turn_key = ""
         self.connected = False
@@ -659,31 +738,68 @@ class LcuWatcher:
             except asyncio.CancelledError:
                 pass
             self._task = None
+        await self._reset_active_client()
+
+    async def _reset_active_client(self) -> None:
+        if self._active_client is not None:
+            client = self._active_client
+            self._active_client = None
+            await client.aclose()
+
+    def _next_poll_delay(self) -> float:
+        """Poll rapidly (350ms) during active Champ Select so pick-order swaps feel instant."""
+        if not self.connected:
+            return max(self.poll_interval, 2.5)
+        if self.gameflow_phase == "ChampSelect":
+            return min(self.poll_interval, self.CHAMP_SELECT_POLL_SECONDS)
+        if self.gameflow_phase in {"ReadyCheck", "Matchmaking"}:
+            return min(self.poll_interval, self.READY_CHECK_POLL_SECONDS)
+        return self.poll_interval
+
+    async def _connect_and_get_phase(self) -> tuple[ReadOnlyLcuClient | None, Any]:
+        """Reuse the live LCU keep-alive connection when healthy; rediscover only on failure."""
+        if self._active_client is not None:
+            try:
+                raw_phase = await self._active_client.get("/lol-gameflow/v1/gameflow-phase")
+                return self._active_client, raw_phase
+            except Exception:
+                await self._reset_active_client()
+
+        tried: set[tuple[int, str]] = set()
+
+        # Fast path: try primary disk lockfile first without spawning PowerShell/ps
+        primary = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
+        if primary is not None:
+            tried.add((primary.port, primary.password))
+            trial = ReadOnlyLcuClient(primary)
+            try:
+                raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                self._active_client = trial
+                return trial, raw_phase
+            except Exception:
+                await trial.aclose()
+
+        # Fallback path: try all remaining lockfiles & live process command-line args
+        all_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
+        for lockfile in all_candidates:
+            key = (lockfile.port, lockfile.password)
+            if key in tried:
+                continue
+            tried.add(key)
+            trial = ReadOnlyLcuClient(lockfile)
+            try:
+                raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                self._active_client = trial
+                return trial, raw_phase
+            except Exception:
+                await trial.aclose()
+
+        return None, None
 
     async def poll_once(self, emit: bool = True, force_emit: bool = False) -> DraftState:
         """Perform one read-only poll of the local League Client gameflow & Champ Select."""
         try:
-            def _gather_candidates() -> list[LockfileInfo]:
-                ordered: list[LockfileInfo] = []
-                primary = discover_lockfile(self.lockfile_path)
-                if primary:
-                    ordered.append(primary)
-                for cand in discover_lockfile_candidates(self.lockfile_path):
-                    if not any(c.port == cand.port and c.password == cand.password for c in ordered):
-                        ordered.append(cand)
-                return ordered
-
-            candidates = await asyncio.to_thread(_gather_candidates)
-            active_client: ReadOnlyLcuClient | None = None
-            raw_phase: Any = None
-            for lockfile in candidates:
-                trial = ReadOnlyLcuClient(lockfile)
-                try:
-                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
-                    active_client = trial
-                    break
-                except Exception:
-                    continue
+            active_client, raw_phase = await self._connect_and_get_phase()
 
             if not active_client:
                 self.connected = False
@@ -714,14 +830,14 @@ class LcuWatcher:
                         source="lcu",
                     )
                     self.latest_live_state = state
-                    if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint):
+                    turn_key = _compute_auto_push_turn_key(state)
+                    if not state.is_my_turn:
+                        # Reset immediately so swapping away & back (or next turn) pushes instantly
+                        self._last_turn_key = ""
+
+                    should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
+                    if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint or should_push):
                         self._last_fingerprint = state.draft_fingerprint
-                        turn_key = (
-                            f"{state.turn_action_type}:{state.turn_action_id}:{state.draft_fingerprint}"
-                            if state.is_my_turn
-                            else ""
-                        )
-                        should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
                         if should_push:
                             self._last_turn_key = turn_key
                         await self.on_draft_update(state, should_push)
@@ -742,6 +858,7 @@ class LcuWatcher:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            await self._reset_active_client()
             self.connected = False
             self.gameflow_phase = "Offline"
             self._last_turn_key = ""
@@ -760,4 +877,4 @@ class LcuWatcher:
     async def _loop(self) -> None:
         while self._running:
             await self.poll_once(emit=True, force_emit=False)
-            await asyncio.sleep(self.poll_interval if self.connected else max(self.poll_interval, 2.0))
+            await asyncio.sleep(self._next_poll_delay())

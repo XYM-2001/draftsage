@@ -199,3 +199,205 @@ async def test_agent_prioritizes_counters_and_win_rate_over_mastery():
     assert "COUNTERS, WIN RATE & COMP FIT OVER MASTERY" in DRAFT_SYSTEM_INSTRUCTION
 
 
+def test_opgg_compact_parser_and_exact_win_rate_precision():
+    from draftsage.services.opgg_mcp import parse_opgg_compact_response
+
+    compact_text = (
+        "class LolListLaneMetaChampions: data\n"
+        "class Data: positions\n"
+        "class Positions: adc\n"
+        "class Adc: champion,is_rip,play,win,win_rate,pick_rate,role_rate,ban_rate,kda,tier,rank\n\n"
+        "LolListLaneMetaChampions(Data(Positions(["
+        'Adc("Jhin",false,7126,3598,0.5,0.24,0.98,0.06,3.03,1,2),'
+        'Adc("Sivir",false,1312,680,0.52,0.04,0.98,0.02,2.42,2,9),'
+        'Adc("Kog\'Maw",false,484,257,0.53,0.02,0.72,0.01,2.13,3,12),'
+        'Adc("Xerath",false,120,68,0.57,0.01,0.09,0.09,3.16,2,5)'
+        "])))"
+    )
+    parsed = parse_opgg_compact_response(compact_text)
+    assert isinstance(parsed, dict)
+
+    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate", min_pick_rate=3.0)
+    merged = opgg._merge_live_lane_meta("BOTTOM", parsed)
+    by_name = {c.champion_name: c for c in merged}
+
+    # Exact (win / play) * 100 precision instead of coarse 0.50 rounded bucket
+    assert by_name["Jhin"].win_rate == 50.49
+    assert by_name["Sivir"].win_rate == 51.83
+    assert by_name["Kog'Maw"].win_rate == 53.1
+    assert by_name["Jhin"].games == 7126
+    assert by_name["Jhin"].data_source == "opgg_mcp"
+    # Kog'Maw (53.10%, 10.7% PR) beats Sivir (51.83%) and Jhin (50.49%) even though Jhin is Tier 1
+    assert merged[0].champion_name == "Kog'Maw"
+    # Xerath (120 plays / 4521 matches = 2.65% PR < 3.0% min_pick_rate) is demoted below real meta picks
+    assert merged[-1].champion_name == "Xerath"
+
+
+def test_opgg_champion_analysis_compact_parser():
+    from draftsage.services.opgg_mcp import parse_opgg_compact_response
+
+    compact = (
+        "class LolGetChampionAnalysis: data\n"
+        "class Data: summary,strong_counters,weak_counters,synergies\n"
+        "class Summary: average_stats\n"
+        "class AverageStats: play,win_rate,pick_rate,ban_rate,kda,tier,rank\n"
+        "class StrongCounter: champion_id,champion_name,play,win,my_win_rate,counter_win_rate,win_rate\n"
+        "class Synergies: support\n"
+        "class Support: champion_id,champion_name,position,synergy_champion_id,synergy_champion_name,synergy_position,score_rank,score,play,win,win_rate\n\n"
+        "LolGetChampionAnalysis(Data("
+        "Summary(AverageStats(7240,0.5,0.24,0.06,3.01,1,1)),"
+        '[StrongCounter(42,"Corki",290,164,0.57,0.43,0.57)],'
+        '[StrongCounter(22,"Ashe",215,95,0.44,0.56,0.56)],'
+        'Synergies([Support(202,"Jhin","ADC",12,"Alistar","SUPPORT",5,0,3172,1704,0.54)])'
+        "))"
+    )
+    parsed = parse_opgg_compact_response(compact)
+    stats = OpggMcpClient._parse_champion_analysis("Jhin", "BOTTOM", parsed["data"], fallback=None)
+    assert stats.data_source == "opgg_mcp"
+    assert stats.strong_against[0].opponent == "Corki"
+    assert stats.strong_against[0].win_rate == 56.6
+    assert stats.weak_against[0].opponent == "Ashe"
+    assert stats.weak_against[0].win_rate == 44.2
+    assert stats.synergies[0].ally == "Alistar"
+    assert stats.synergies[0].win_rate == 53.7
+
+
+@pytest.mark.asyncio
+async def test_lcu_pick_order_swap_fast_detection_and_cached_connection(monkeypatch):
+    from draftsage.services import lcu_watcher
+
+    ddragon = DataDragonService()
+
+    def _session(local_cell: int, active_actor: int, pick_order: list[int], hover_id: int = 0) -> dict:
+        return {
+            "localPlayerCellId": local_cell,
+            "myTeam": [
+                {"cellId": 0, "assignedPosition": "top", "championId": 0, "championPickIntent": hover_id if local_cell == 0 else 0},
+                {"cellId": 1, "assignedPosition": "bottom", "championId": 0, "championPickIntent": hover_id if local_cell == 1 else 0},
+            ],
+            "theirTeam": [
+                {"cellId": 5, "assignedPosition": "top", "championId": 0},
+                {"cellId": 6, "assignedPosition": "bottom", "championId": 0},
+            ],
+            "actions": [
+                [{"id": 10, "type": "pick", "actorCellId": pick_order[0], "isInProgress": active_actor == pick_order[0], "completed": False, "championId": 0}],
+                [{"id": 11, "type": "pick", "actorCellId": pick_order[1], "isInProgress": active_actor == pick_order[1], "completed": False, "championId": 0}],
+            ],
+            "bans": {"myTeamBans": [], "theirTeamBans": []},
+            "timer": {"phase": "BAN_PICK", "adjustedTimeLeftInPhase": 25000},
+        }
+
+    # Step 1: Teammate (cell 0) is picking 1st, You (cell 1) are picking 2nd -> NOT your turn
+    # Step 2: Pick-order swap! You (cell 1) swap INTO 1st pick while action 10 is active -> YOUR turn!
+    # Step 3: You hover Jhin (202) on your turn -> UI updates, but NO duplicate LLM auto-push spam!
+    # Step 4: You swap pick order AWAY back to Teammate -> turn resets so swapping back pushes again
+    sessions = [
+        _session(local_cell=1, active_actor=0, pick_order=[0, 1]),
+        _session(local_cell=1, active_actor=1, pick_order=[1, 0]),
+        _session(local_cell=1, active_actor=1, pick_order=[1, 0], hover_id=202),
+        _session(local_cell=1, active_actor=0, pick_order=[0, 1]),
+        _session(local_cell=1, active_actor=1, pick_order=[1, 0]),
+    ]
+    poll_idx = {"i": 0}
+    discover_calls = {"count": 0}
+
+    class FakeLcuClient:
+        def __init__(self, lockfile):
+            self.lockfile = lockfile
+
+        async def get(self, path: str):
+            if path == "/lol-gameflow/v1/gameflow-phase":
+                return "ChampSelect"
+            if path == "/lol-champ-select/v1/session":
+                return sessions[poll_idx["i"]]
+            return None
+
+        async def aclose(self):
+            pass
+
+    def fake_discover(_custom: str = ""):
+        discover_calls["count"] += 1
+        return lcu_watcher.LockfileInfo("LeagueClient", 1234, 29999, "secret", "https")
+
+    monkeypatch.setattr(lcu_watcher, "discover_lockfile", fake_discover)
+    monkeypatch.setattr(lcu_watcher, "discover_lockfile_candidates", lambda _custom="": [fake_discover(_custom)])
+    monkeypatch.setattr(lcu_watcher, "ReadOnlyLcuClient", FakeLcuClient)
+
+    emitted: list[tuple[bool, bool, int]] = []
+
+    async def on_update(state, should_push: bool):
+        emitted.append((state.is_my_turn, should_push, state.my_team[0].cell_id))
+
+    watcher = lcu_watcher.LcuWatcher(ddragon=ddragon, on_draft_update=on_update, poll_interval=1.5)
+
+    for idx in range(len(sessions)):
+        poll_idx["i"] = idx
+        await watcher.poll_once(emit=True)
+
+    # Cached client reused across all 5 polls -> discover called ONLY once!
+    assert discover_calls["count"] == 1
+    # Adaptive fast polling during Champ Select (350ms)
+    assert watcher._next_poll_delay() == 0.35
+
+    # Verify all 5 visual transitions emitted cleanly & pick order reordered immediately:
+    # 0: not my turn, cell 0 first -> should_push=False
+    # 1: swapped INTO 1st pick -> cell 1 moved to slot 0, should_push=True!
+    # 2: hover changed -> UI updated, should_push=False (no LLM spam!)
+    # 3: swapped AWAY -> cell 0 back at slot 0, should_push=False
+    # 4: swapped BACK INTO 1st pick -> should_push=True again!
+    assert emitted == [
+        (False, False, 0),
+        (True, True, 1),
+        (True, False, 1),
+        (False, False, 0),
+        (True, True, 1),
+    ]
+    await watcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
+    import asyncio
+    import time
+    from draftsage.api.app import AppStateContainer
+
+    cfg = AppConfig()
+    cfg.opgg.mcp_url = "http://127.0.0.1:1/offline"
+    cfg.llm.provider_order = ["statistical_fallback"]
+    container = AppStateContainer(config=cfg, secrets=SecretStore(), cache_path=tmp_path / "c.db", start_lcu=False)
+
+    started = asyncio.Event()
+    cancelled = {"flag": False}
+
+    async def slow_recommend(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled["flag"] = True
+            raise
+
+    container.trigger_recommendation = slow_recommend  # type: ignore[method-assign]
+
+    sim = DraftSimulator(container.ddragon)
+    turn_draft = sim.select_scenario("mid_ranked_draft", 2).model_copy(
+        update={"source": "lcu", "gameflow_phase": "ChampSelect", "is_my_turn": True}
+    )
+
+    t0 = time.perf_counter()
+    await container._handle_lcu_update(turn_draft, auto_push=True)
+    elapsed = time.perf_counter() - t0
+
+    # Must return immediately (< 0.2s) instead of blocking the watcher loop for 5s!
+    assert elapsed < 0.2
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+
+    # Swapping turn away cancels the obsolete background recommendation cleanly
+    swapped_away = turn_draft.model_copy(update={"is_my_turn": False})
+    await container._handle_lcu_update(swapped_away, auto_push=False)
+    await asyncio.sleep(0.05)
+    assert cancelled["flag"] is True
+    await container.shutdown()
+
+
+

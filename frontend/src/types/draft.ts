@@ -133,6 +133,7 @@ export interface OpggMetaEntry {
   win_rate_rank: number;
   pick_rate: number;
   ban_rate: number;
+  games?: number;
   strong_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   weak_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   synergies: { ally: string; win_rate: number; synergy_delta: number }[];
@@ -147,6 +148,7 @@ export interface OpggMetaResponse {
   ranking_priority: "win_rate" | "tier" | string;
   min_pick_rate: number;
   tier_filter: string;
+  data_source?: string;
   count: number;
   champions: OpggMetaEntry[];
 }

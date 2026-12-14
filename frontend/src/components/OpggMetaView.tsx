@@ -35,6 +35,15 @@ export function OpggMetaView({
     );
   }
 
+  const dataSource = meta.data_source || meta.champions[0]?.data_source || "offline_meta_snapshot";
+  const isLiveOpgg = dataSource === "opgg_mcp" || dataSource === "opgg_cached";
+  const sourceLabel =
+    dataSource === "opgg_mcp"
+      ? "OP.GG Live"
+      : dataSource === "opgg_cached"
+      ? "OP.GG Live (Cached)"
+      : "Offline Snapshot";
+
   return (
     <div className="meta-view">
       <div className="meta-view-bar">
@@ -45,6 +54,16 @@ export function OpggMetaView({
             <span style={{ color: "var(--gold-bright)" }}>
               {meta.ranking_priority === "win_rate" ? "OP.GG Win Rate (WR > Tier)" : "OP.GG Tier"}
             </span>
+          </span>
+          <span
+            className="meta-pill"
+            style={
+              isLiveOpgg
+                ? { borderColor: "rgba(31, 209, 141, 0.45)", color: "var(--emerald)" }
+                : { borderColor: "rgba(245, 166, 35, 0.5)", color: "var(--amber)" }
+            }
+          >
+            {sourceLabel}
           </span>
           <span className="meta-pill">{meta.count} champions</span>
           <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>
@@ -88,7 +107,10 @@ export function OpggMetaView({
                           {row.champion_name}
                           {taken && <span className="taken-tag">Taken/Banned</span>}
                         </div>
-                        <div className="field-hint">{row.damage_type || row.role}</div>
+                        <div className="field-hint">
+                          {row.damage_type || row.role}
+                          {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
+                        </div>
                       </div>
                     </div>
                   </td>
@@ -104,7 +126,7 @@ export function OpggMetaView({
                         }`}
                         style={{ fontWeight: 700 }}
                       >
-                        {row.win_rate.toFixed(1)}%
+                        {row.win_rate.toFixed(2)}%
                       </span>
                       <div className="wr-bar-track">
                         <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />

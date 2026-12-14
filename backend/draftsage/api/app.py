@@ -126,6 +126,7 @@ class AppStateContainer:
         )
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
+        self._auto_rec_task: asyncio.Task[None] | None = None
 
     async def startup(self) -> None:
         await self.ddragon.refresh()
@@ -161,13 +162,27 @@ class AppStateContainer:
             self.lcu_watcher.start()
 
     async def shutdown(self) -> None:
+        self._cancel_auto_recommendation()
         await self.lcu_watcher.stop()
+
+    def _cancel_auto_recommendation(self) -> None:
+        if self._auto_rec_task and not self._auto_rec_task.done():
+            self._auto_rec_task.cancel()
+        self._auto_rec_task = None
+
+    async def _run_background_recommendation(self) -> None:
+        try:
+            await self.trigger_recommendation(auto_pushed=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Background auto-pushed recommendation failed: %s", exc)
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast("provider_failover", event.model_dump(mode="json"))
 
     async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
-        """Handle live updates from the League Client watcher."""
+        """Handle live updates from the League Client watcher without blocking future LCU polls."""
         entering_champ_select = draft.gameflow_phase == "ChampSelect"
         # Respect manual Simulator practice mode unless a real live Champ Select just started
         if self.current_draft.source == "simulator" and not entering_champ_select:
@@ -175,23 +190,43 @@ class AppStateContainer:
 
         # Clear stale recommendations when exiting Champ Select (e.g., dodge -> Lobby or start -> InProgress)
         if not entering_champ_select and self.latest_recommendation is not None:
+            self._cancel_auto_recommendation()
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": draft.gameflow_phase})
         elif entering_champ_select and self.current_draft.source == "simulator":
+            self._cancel_auto_recommendation()
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": "LiveChampSelect"})
 
-        await self._handle_draft_update(draft, auto_push=auto_push)
+        # Never await slow LLM calls inline inside LcuWatcher._loop() — run in background so
+        # pick-order swaps, hovers, locks, and bans stream to the UI in <400ms!
+        await self._handle_draft_update(draft, auto_push=auto_push, background=True)
 
-    async def _handle_draft_update(self, draft: DraftState, auto_push: bool) -> None:
+    async def _handle_draft_update(
+        self,
+        draft: DraftState,
+        auto_push: bool,
+        background: bool = False,
+    ) -> None:
         self.current_draft = draft
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
+        if background and not draft.is_my_turn:
+            # Cancel any obsolete in-flight auto-push if the user swapped away their turn or locked in
+            self._cancel_auto_recommendation()
+
         if auto_push and self.config.notifications.auto_push_on_turn:
-            try:
-                await self.trigger_recommendation(auto_pushed=True)
-            except Exception as exc:
-                logger.exception("Auto-pushed recommendation failed: %s", exc)
+            if background:
+                self._cancel_auto_recommendation()
+                self._auto_rec_task = asyncio.create_task(
+                    self._run_background_recommendation(),
+                    name="draftsage-auto-recommend",
+                )
+            else:
+                try:
+                    await self.trigger_recommendation(auto_pushed=True)
+                except Exception as exc:
+                    logger.exception("Auto-pushed recommendation failed: %s", exc)
 
     async def trigger_recommendation(
         self,
@@ -413,7 +448,9 @@ def create_app(
         state.opgg.tier = state.config.opgg.tier
         state.opgg.ranking_priority = state.config.opgg.ranking_priority
         state.opgg.min_pick_rate = state.config.opgg.min_pick_rate
-        state.lcu_watcher.lockfile_path = state.config.lcu.lockfile_path
+        if state.lcu_watcher.lockfile_path != state.config.lcu.lockfile_path:
+            state.lcu_watcher.lockfile_path = state.config.lcu.lockfile_path
+            await state.lcu_watcher._reset_active_client()
         state.lcu_watcher.default_role = state.config.riot.preferred_role
         state.router.config = state.config
         state.router.rebuild_providers()
@@ -713,6 +750,7 @@ def create_app(
             "ranking_priority": state.opgg.ranking_priority,
             "min_pick_rate": state.opgg.min_pick_rate,
             "tier_filter": state.opgg.tier,
+            "data_source": stats[0].data_source if stats else "offline_meta_snapshot",
             "count": len(rows),
             "champions": rows,
         }
