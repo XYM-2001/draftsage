@@ -57,6 +57,7 @@ class StatisticalFallbackProvider(LLMProvider):
         ally_lower: set[str] = {c.lower() for c in ally_all}
         enemy_champs: list[str] = context.get("enemy_champions", [])
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
+        min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
         # Aggregate ALL candidate ban targets across the target role AND high-WR cross-role threats
         threat_scores: dict[str, dict[str, Any]] = {}
@@ -68,10 +69,16 @@ class StatisticalFallbackProvider(LLMProvider):
                 br = float(stat.get("ban_rate", 5.0))
                 pr = float(stat.get("pick_rate", 5.0))
                 tier = int(stat.get("tier", 3))
+                eff_wr = wr
+                sample_pen = 0.0
+                if pr < min_pick_rate:
+                    shrink = max(0.0, min(1.0, pr / max(min_pick_rate, 0.1)))
+                    eff_wr = 50.0 + (wr - 50.0) * shrink * 0.5
+                    sample_pen = -14.0
                 # Strictly prefer OP.GG win rate over tier when ranking_priority == "win_rate"
                 wr_weight = 10.5 if ranking_priority == "win_rate" else 5.0
                 tier_weight = 0.25 if ranking_priority == "win_rate" else 3.2
-                base = (wr - 48.0) * wr_weight + br * 1.05 + pr * 0.5 + (4 - tier) * tier_weight
+                base = (eff_wr - 48.0) * wr_weight + br * 1.05 + pr * 0.5 + (4 - tier) * tier_weight + sample_pen
                 if not same_role:
                     base *= 0.72  # cross-role bans still considered when they hard-counter allies
                 threat_scores[name] = {
@@ -369,13 +376,18 @@ class StatisticalFallbackProvider(LLMProvider):
                 comfort_score += min(mastery_pts / 100_000.0, 3.5)
             comfort_score = max(-2.5, min(8.5, comfort_score))
 
-            # 5. OP.GG Win Rate STRICTLY prioritized over Tier (with low-sample PR reliability guard)
-            if ranking_priority == "win_rate":
-                meta_score = (meta_wr - 49.0) * 8.8 + (4 - tier) * 0.25
-            else:
-                meta_score = (meta_wr - 49.0) * 4.5 + (4 - tier) * 2.8
+            # 5. OP.GG Win Rate STRICTLY prioritized over Tier (with Bayesian low-sample PR shrinkage)
+            effective_wr = meta_wr
+            sample_penalty = 0.0
+            if meta_pr < min_pick_rate and personal_games < 3:
+                shrink = max(0.0, min(1.0, meta_pr / max(min_pick_rate, 0.1)))
+                effective_wr = 50.0 + (meta_wr - 50.0) * shrink * 0.5
+                sample_penalty = -18.0
 
-            sample_penalty = -18.0 if (meta_pr < min_pick_rate and personal_games < 3) else 0.0
+            if ranking_priority == "win_rate":
+                meta_score = (effective_wr - 49.0) * 8.8 + (4 - tier) * 0.25
+            else:
+                meta_score = (effective_wr - 49.0) * 4.5 + (4 - tier) * 2.8
 
             total = (
                 46.0
