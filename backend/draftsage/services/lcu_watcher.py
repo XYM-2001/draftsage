@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import platform
+import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
@@ -128,6 +130,81 @@ def normalize_role(raw: str | None, default: str = "MIDDLE") -> str:
     return _ROLE_NORMALIZE.get(raw.strip().lower(), default)
 
 
+def _parse_lockfile_path(path: Path) -> LockfileInfo | None:
+    if not path.is_file():
+        return None
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore").strip()
+        parts = content.split(":")
+        if len(parts) >= 5:
+            return LockfileInfo(
+                process_name=parts[0],
+                pid=int(parts[1]),
+                port=int(parts[2]),
+                password=parts[3],
+                protocol=parts[4] or "https",
+            )
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
+    """Fallback: read `--app-port` and `--remoting-auth-token` from running LeagueClientUx args.
+
+    Uses standard OS process listing only (zero game memory reading, zero injection).
+    """
+    try:
+        if sys_name == "windows":
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" "
+                    "| Select-Object -First 1 -ExpandProperty CommandLine",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.5,
+                creationflags=creation_flags,
+            )
+            cmdline = (proc.stdout or "").strip()
+        elif sys_name == "darwin":
+            proc = subprocess.run(
+                ["ps", "-ax", "-o", "args="],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+            )
+            cmdline = next(
+                (line for line in (proc.stdout or "").splitlines() if "LeagueClientUx" in line and "--app-port=" in line),
+                "",
+            )
+        else:
+            return None
+
+        if not cmdline:
+            return None
+
+        port_m = re.search(r"--app-port=(\d+)", cmdline)
+        token_m = re.search(r"--remoting-auth-token=([^\s\"']+)", cmdline)
+        pid_m = re.search(r"--app-pid=(\d+)", cmdline)
+        if port_m and token_m:
+            return LockfileInfo(
+                process_name="LeagueClient",
+                pid=int(pid_m.group(1)) if pid_m else 0,
+                port=int(port_m.group(1)),
+                password=token_m.group(1),
+                protocol="https",
+            )
+    except Exception:
+        return None
+    return None
+
+
 def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
     """Locate and parse the local League Client `lockfile` (read-only)."""
     candidates: list[Path] = []
@@ -136,37 +213,117 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
 
     sys_name = platform.system().lower()
     if sys_name == "windows":
+        for drive in ("C", "D", "E", "F", "G"):
+            candidates.append(Path(f"{drive}:/Riot Games/League of Legends/lockfile"))
+        if local_app := os.getenv("LOCALAPPDATA"):
+            candidates.append(Path(local_app) / "Riot Games/League of Legends/lockfile")
+        # Check Riot Client install metadata if available
+        installs_meta = Path("C:/ProgramData/Riot Games/RiotClientInstalls.json")
+        if installs_meta.is_file():
+            try:
+                data = json.loads(installs_meta.read_text(encoding="utf-8", errors="ignore"))
+                for key in ("rc_live", "rc_default", "rc_beta"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val:
+                        # Sibling "League of Legends/lockfile" alongside Riot Client folder
+                        candidates.append(Path(val).resolve().parents[1] / "League of Legends" / "lockfile")
+            except Exception:
+                pass
+    elif sys_name == "darwin":
         candidates.extend(
             [
-                Path("C:/Riot Games/League of Legends/lockfile"),
-                Path("D:/Riot Games/League of Legends/lockfile"),
-                Path(os.getenv("LOCALAPPDATA", "")) / "Riot Games/League of Legends/lockfile",
+                Path("/Applications/League of Legends.app/Contents/LoL/lockfile"),
+                Path.home() / "Applications/League of Legends.app/Contents/LoL/lockfile",
             ]
-        )
-    elif sys_name == "darwin":
-        candidates.append(
-            Path("/Applications/League of Legends.app/Contents/LoL/lockfile")
         )
     else:
         # Linux / Wine / custom paths
         candidates.append(Path.home() / "Games/league-of-legends/lockfile")
 
+    seen: set[str] = set()
     for path in candidates:
-        if path.is_file():
-            try:
-                content = path.read_text(encoding="utf-8", errors="ignore").strip()
-                parts = content.split(":")
-                if len(parts) >= 5:
-                    return LockfileInfo(
-                        process_name=parts[0],
-                        pid=int(parts[1]),
-                        port=int(parts[2]),
-                        password=parts[3],
-                        protocol=parts[4] or "https",
-                    )
-            except (OSError, ValueError):
-                continue
-    return None
+        key = str(path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        parsed = _parse_lockfile_path(path)
+        if parsed:
+            return parsed
+
+    # Fallback: read --app-port and --remoting-auth-token from running LeagueClientUx process
+    return _discover_from_process_args(sys_name)
+
+
+_ORDERED_ROLES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
+
+
+def build_non_draft_state(
+    gameflow_phase: str = "Offline",
+    lcu_connected: bool = False,
+    default_role: str = "MIDDLE",
+) -> DraftState:
+    """Build an accurate live non-ChampSelect state (Lobby, Matchmaking, InProgress, Offline, etc.)."""
+    norm_role = normalize_role(default_role, default="MIDDLE")
+    self_idx = _ORDERED_ROLES.index(norm_role) if norm_role in _ORDERED_ROLES else 2
+
+    my_slots: list[DraftSlot] = []
+    ally_num = 1
+    for i, role in enumerate(_ORDERED_ROLES):
+        is_self = i == self_idx
+        label = "You" if is_self else f"Ally {ally_num}"
+        if not is_self:
+            ally_num += 1
+        my_slots.append(
+            DraftSlot(
+                cell_id=i,
+                display_label=label,
+                is_self=is_self,
+                assigned_role=role,
+            )
+        )
+
+    their_slots = [
+        DraftSlot(
+            cell_id=5 + i,
+            display_label=f"Enemy {i + 1}",
+            is_self=False,
+            assigned_role=role,
+        )
+        for i, role in enumerate(_ORDERED_ROLES)
+    ]
+
+    fp = hashlib.sha256(
+        f"non_draft:{lcu_connected}:{gameflow_phase}:{norm_role}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    status_note = (
+        f"League Client connected ({gameflow_phase}) — armed and waiting for Champion Select."
+        if lcu_connected
+        else "Waiting for League of Legends Client to launch."
+    )
+
+    return DraftState(
+        source="lcu" if lcu_connected else "idle",
+        lcu_connected=lcu_connected,
+        gameflow_phase=gameflow_phase,
+        phase="IDLE",
+        my_side="blue",
+        local_cell_id=self_idx,
+        local_role=norm_role,
+        is_my_turn=False,
+        turn_action_type=None,
+        turn_action_id=None,
+        time_left_ms=0,
+        my_team=my_slots,
+        their_team=their_slots,
+        my_bans=[],
+        their_bans=[],
+        team_comp=TeamCompSummary(gap_summary=status_note),
+        enemy_comp=TeamCompSummary(gap_summary="No active draft — opponent picks appear once Champion Select begins."),
+        anonymized=True,
+        draft_fingerprint=fp,
+        scenario_name="",
+    )
 
 
 def compute_team_comp(
@@ -455,6 +612,12 @@ class LcuWatcher:
         self._last_fingerprint = ""
         self._last_turn_key = ""
         self.connected = False
+        self.gameflow_phase: str = "Offline"
+        self.latest_live_state: DraftState = build_non_draft_state(
+            gameflow_phase="Offline",
+            lcu_connected=False,
+            default_role=default_role,
+        )
 
     def start(self) -> None:
         if self._running:
@@ -472,42 +635,85 @@ class LcuWatcher:
                 pass
             self._task = None
 
+    async def poll_once(self, emit: bool = True, force_emit: bool = False) -> DraftState:
+        """Perform one read-only poll of the local League Client gameflow & Champ Select."""
+        try:
+            lockfile = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
+            if not lockfile:
+                self.connected = False
+                self.gameflow_phase = "Offline"
+                self._last_turn_key = ""
+                state = build_non_draft_state(
+                    gameflow_phase="Offline",
+                    lcu_connected=False,
+                    default_role=self.default_role,
+                )
+                self.latest_live_state = state
+                if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint):
+                    self._last_fingerprint = state.draft_fingerprint
+                    await self.on_draft_update(state, False)
+                return state
+
+            client = ReadOnlyLcuClient(lockfile)
+            raw_phase = await client.get("/lol-gameflow/v1/gameflow-phase")
+            phase_str = str(raw_phase or "None")
+            self.connected = True
+            self.gameflow_phase = phase_str
+
+            if phase_str == "ChampSelect":
+                raw_session = await client.get("/lol-champ-select/v1/session")
+                if isinstance(raw_session, dict):
+                    state = parse_champ_select_session(
+                        raw_session,
+                        ddragon=self.ddragon,
+                        default_role=self.default_role,
+                        source="lcu",
+                    )
+                    self.latest_live_state = state
+                    if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint):
+                        self._last_fingerprint = state.draft_fingerprint
+                        turn_key = (
+                            f"{state.turn_action_type}:{state.turn_action_id}:{state.draft_fingerprint}"
+                            if state.is_my_turn
+                            else ""
+                        )
+                        should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
+                        if should_push:
+                            self._last_turn_key = turn_key
+                        await self.on_draft_update(state, should_push)
+                    return state
+
+            # Connected to League Client, but NOT currently in Champion Select (e.g. Lobby, Matchmaking, InProgress)
+            self._last_turn_key = ""
+            state = build_non_draft_state(
+                gameflow_phase=phase_str,
+                lcu_connected=True,
+                default_role=self.default_role,
+            )
+            self.latest_live_state = state
+            if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint):
+                self._last_fingerprint = state.draft_fingerprint
+                await self.on_draft_update(state, False)
+            return state
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.connected = False
+            self.gameflow_phase = "Offline"
+            self._last_turn_key = ""
+            logger.debug("LCU poll waiting for League Client: %s", exc)
+            state = build_non_draft_state(
+                gameflow_phase="Offline",
+                lcu_connected=False,
+                default_role=self.default_role,
+            )
+            self.latest_live_state = state
+            if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint):
+                self._last_fingerprint = state.draft_fingerprint
+                await self.on_draft_update(state, False)
+            return state
+
     async def _loop(self) -> None:
         while self._running:
-            try:
-                lockfile = discover_lockfile(self.lockfile_path)
-                if not lockfile:
-                    self.connected = False
-                    await asyncio.sleep(max(self.poll_interval, 2.0))
-                    continue
-
-                client = ReadOnlyLcuClient(lockfile)
-                phase = await client.get("/lol-gameflow/v1/gameflow-phase")
-                self.connected = True
-
-                if phase == "ChampSelect":
-                    raw_session = await client.get("/lol-champ-select/v1/session")
-                    if isinstance(raw_session, dict):
-                        state = parse_champ_select_session(
-                            raw_session,
-                            ddragon=self.ddragon,
-                            default_role=self.default_role,
-                            source="lcu",
-                        )
-                        if state.draft_fingerprint != self._last_fingerprint:
-                            self._last_fingerprint = state.draft_fingerprint
-                            turn_key = (
-                                f"{state.turn_action_type}:{state.turn_action_id}:{state.draft_fingerprint}"
-                                if state.is_my_turn
-                                else ""
-                            )
-                            should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
-                            if should_push:
-                                self._last_turn_key = turn_key
-                            await self.on_draft_update(state, should_push)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.connected = False
-                logger.debug("LCU poll waiting for League Client: %s", exc)
-            await asyncio.sleep(self.poll_interval)
+            await self.poll_once(emit=True, force_emit=False)
+            await asyncio.sleep(self.poll_interval if self.connected else max(self.poll_interval, 2.0))

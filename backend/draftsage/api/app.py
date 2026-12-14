@@ -43,6 +43,7 @@ from draftsage.services.lcu_watcher import (
     BanEntry,
     DraftState,
     LcuWatcher,
+    build_non_draft_state,
     compute_team_comp,
 )
 from draftsage.services.opgg_mcp import OpggMcpClient
@@ -109,7 +110,7 @@ class AppStateContainer:
         self.simulator = DraftSimulator(self.ddragon)
         self.lcu_watcher = LcuWatcher(
             ddragon=self.ddragon,
-            on_draft_update=self._handle_draft_update,
+            on_draft_update=self._handle_lcu_update,
             lockfile_path=self.config.lcu.lockfile_path,
             poll_interval=self.config.lcu.poll_interval_seconds,
             default_role=self.config.riot.preferred_role,
@@ -117,7 +118,12 @@ class AppStateContainer:
         self.start_lcu = start_lcu
 
         self.current_profile: PlayerProfile | None = None
-        self.current_draft: DraftState = self.simulator.current_state()
+        # Default to real live status (waiting for League Client / Lobby / ChampSelect) — never fake picks!
+        self.current_draft: DraftState = build_non_draft_state(
+            gameflow_phase="Offline",
+            lcu_connected=False,
+            default_role=self.config.riot.preferred_role,
+        )
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
 
@@ -125,7 +131,6 @@ class AppStateContainer:
         await self.ddragon.refresh()
         # Rebuild simulator now that Data Dragon catalog is refreshed
         self.simulator = DraftSimulator(self.ddragon)
-        self.current_draft = self.simulator.current_state()
         self.current_profile = await self.riot.get_player_profile(
             game_name=self.config.riot.game_name,
             tag_line=self.config.riot.tag_line,
@@ -134,6 +139,10 @@ class AppStateContainer:
             match_count=self.config.riot.match_history_count,
         )
         if self.start_lcu and self.config.lcu.enabled:
+            # Immediately probe actual League Client status before serving requests
+            live = await self.lcu_watcher.poll_once(emit=False)
+            self.current_draft = live
+            self.lcu_watcher._last_fingerprint = live.draft_fingerprint
             self.lcu_watcher.start()
 
     async def shutdown(self) -> None:
@@ -141,6 +150,23 @@ class AppStateContainer:
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast("provider_failover", event.model_dump(mode="json"))
+
+    async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
+        """Handle live updates from the League Client watcher."""
+        entering_champ_select = draft.gameflow_phase == "ChampSelect"
+        # Respect manual Simulator practice mode unless a real live Champ Select just started
+        if self.current_draft.source == "simulator" and not entering_champ_select:
+            return
+
+        # Clear stale recommendations when exiting Champ Select (e.g., dodge -> Lobby or start -> InProgress)
+        if not entering_champ_select and self.latest_recommendation is not None:
+            self.latest_recommendation = None
+            await self.ws_manager.broadcast("recommendation_cleared", {"reason": draft.gameflow_phase})
+        elif entering_champ_select and self.current_draft.source == "simulator":
+            self.latest_recommendation = None
+            await self.ws_manager.broadcast("recommendation_cleared", {"reason": "LiveChampSelect"})
+
+        await self._handle_draft_update(draft, auto_push=auto_push)
 
     async def _handle_draft_update(self, draft: DraftState, auto_push: bool) -> None:
         self.current_draft = draft
@@ -291,6 +317,7 @@ def create_app(
             "version": __version__,
             "status": "ok",
             "lcu_connected": state.lcu_watcher.connected,
+            "gameflow_phase": state.lcu_watcher.gameflow_phase,
             "ddragon_patch": state.ddragon.patch,
             "legal_disclaimer": RIOT_LEGAL_DISCLAIMER,
         }
@@ -351,6 +378,8 @@ def create_app(
         state.opgg.tier = state.config.opgg.tier
         state.opgg.ranking_priority = state.config.opgg.ranking_priority
         state.opgg.min_pick_rate = state.config.opgg.min_pick_rate
+        state.lcu_watcher.lockfile_path = state.config.lcu.lockfile_path
+        state.lcu_watcher.default_role = state.config.riot.preferred_role
         state.router.config = state.config
         state.router.rebuild_providers()
 
@@ -452,6 +481,25 @@ def create_app(
     async def get_draft_state() -> dict[str, Any]:
         return state.current_draft.model_dump(mode="json")
 
+    @app.post("/api/draft/live")
+    async def return_to_live_sync() -> dict[str, Any]:
+        """Exit Simulator practice mode and immediately resync with the actual League Client."""
+        live_state = await state.lcu_watcher.poll_once(emit=False)
+        state.lcu_watcher._last_fingerprint = live_state.draft_fingerprint
+        state.current_draft = live_state
+        if live_state.gameflow_phase != "ChampSelect":
+            state.latest_recommendation = None
+            await state.ws_manager.broadcast("recommendation_cleared", {"reason": live_state.gameflow_phase})
+        await state.ws_manager.broadcast("draft_state", live_state.model_dump(mode="json"))
+        if live_state.gameflow_phase == "ChampSelect" and live_state.is_my_turn:
+            await state.trigger_recommendation(auto_pushed=True)
+        return {
+            "draft_state": state.current_draft.model_dump(mode="json"),
+            "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
+            if state.latest_recommendation
+            else None,
+        }
+
     @app.post("/api/draft/recommend")
     async def recommend_now(req: RecommendRequest | None = None) -> dict[str, Any]:
         rec = await state.trigger_recommendation(
@@ -467,6 +515,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid role: {req.role}")
         draft = state.current_draft.model_copy(deep=True)
         draft.local_role = norm
+        state.lcu_watcher.default_role = norm
         for slot in draft.my_team:
             if slot.is_self:
                 slot.assigned_role = norm
@@ -480,7 +529,8 @@ def create_app(
             await state.ws_manager.broadcast(
                 "player_profile", state.current_profile.model_dump(mode="json")
             )
-        await state._handle_draft_update(draft, auto_push=req.auto_recommend)
+        in_active_draft = draft.source == "simulator" or draft.gameflow_phase == "ChampSelect"
+        await state._handle_draft_update(draft, auto_push=(req.auto_recommend and in_active_draft))
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
@@ -491,12 +541,18 @@ def create_app(
     @app.post("/api/draft/board/slot")
     async def edit_board_slot(req: BoardSlotEditRequest) -> dict[str, Any]:
         """Interactive simulator/sandbox board editor: modify any of the 10 team picks and re-evaluate."""
-        if state.current_draft.source == "lcu":
+        if state.current_draft.source == "lcu" and state.current_draft.gameflow_phase == "ChampSelect":
             raise HTTPException(
                 status_code=400,
-                detail="Cannot manually edit board slots while connected to a live read-only LCU session.",
+                detail="Cannot manually edit board slots while connected to a live read-only Champ Select session.",
             )
         draft = state.current_draft.model_copy(deep=True)
+        if draft.source != "simulator":
+            draft.source = "simulator"
+            draft.phase = "BAN_PICK"
+            draft.is_my_turn = True
+            draft.turn_action_type = "pick"
+            draft.scenario_name = "Custom Draft Sandbox"
         slots = draft.my_team if req.team == "my" else draft.their_team
         target = next((s for s in slots if s.cell_id == req.cell_id), None)
         if not target:
@@ -542,12 +598,18 @@ def create_app(
     @app.post("/api/draft/board/ban")
     async def edit_board_ban(req: BoardBanEditRequest) -> dict[str, Any]:
         """Interactive simulator/sandbox ban editor: add or remove any champion ban and re-evaluate."""
-        if state.current_draft.source == "lcu":
+        if state.current_draft.source == "lcu" and state.current_draft.gameflow_phase == "ChampSelect":
             raise HTTPException(
                 status_code=400,
-                detail="Cannot manually edit bans while connected to a live read-only LCU session.",
+                detail="Cannot manually edit bans while connected to a live read-only Champ Select session.",
             )
         draft = state.current_draft.model_copy(deep=True)
+        if draft.source != "simulator":
+            draft.source = "simulator"
+            draft.phase = "BAN_PICK"
+            draft.is_my_turn = True
+            draft.turn_action_type = "ban"
+            draft.scenario_name = "Custom Draft Sandbox"
         ban_list = draft.my_bans if req.team == "my" else draft.their_bans
         info = state.ddragon.get_by_name(req.champion_name)
         if not info:

@@ -143,3 +143,40 @@ def test_save_secrets_to_env_preserves_comments_and_filters_allowed_keys(tmp_pat
     assert "RIOT_API_KEY=test-riot-value" in content
     assert "DISALLOWED_VAR" not in content
 
+
+def test_defaults_to_live_standby_and_syncs_actual_lcu_gameflow_phases(tmp_path, monkeypatch):
+    from draftsage.services import lcu_watcher
+
+    with _make_test_client(tmp_path) as client:
+        # 1. Default startup must be real live standby (never fake Simulator picks!)
+        boot = client.get("/api/bootstrap").json()
+        draft = boot["draft_state"]
+        assert draft["source"] == "idle"
+        assert draft["lcu_connected"] is False
+        assert draft["gameflow_phase"] == "Offline"
+        assert draft["is_my_turn"] is False
+        assert all(not s["champion_name"] and not s["intent_champion_name"] for s in draft["my_team"])
+        assert all(not s["champion_name"] for s in draft["their_team"])
+        assert draft["my_bans"] == [] and draft["their_bans"] == []
+
+        # 2. Simulate League Client open in Lobby -> /api/draft/live reflects real Lobby phase
+        fake_lockfile = lcu_watcher.LockfileInfo("LeagueClient", 1234, 29999, "secret-token", "https")
+        monkeypatch.setattr(lcu_watcher, "discover_lockfile", lambda _p="": fake_lockfile)
+
+        async def fake_get(self, path: str):
+            if path == "/lol-gameflow/v1/gameflow-phase":
+                return "Lobby"
+            return None
+
+        monkeypatch.setattr(lcu_watcher.ReadOnlyLcuClient, "get", fake_get)
+
+        live_resp = client.post("/api/draft/live")
+        assert live_resp.status_code == 200
+        live_draft = live_resp.json()["draft_state"]
+        assert live_draft["source"] == "lcu"
+        assert live_draft["lcu_connected"] is True
+        assert live_draft["gameflow_phase"] == "Lobby"
+        assert live_draft["is_my_turn"] is False
+        assert live_resp.json()["latest_recommendation"] is None
+
+

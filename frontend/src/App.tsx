@@ -75,6 +75,72 @@ function formatTokens(tokens: number): string {
   return String(tokens);
 }
 
+function formatGameflowStatus(phase: string | undefined, lcuConnected: boolean): {
+  short: string;
+  headline: string;
+  detail: string;
+} {
+  if (!lcuConnected) {
+    return {
+      short: "Client Offline",
+      headline: "Waiting for League of Legends Client",
+      detail:
+        "Launch League of Legends and DraftSage will automatically detect your Lobby, Queue, and Champion Select turns (read-only). Zero AI tokens are spent while waiting.",
+    };
+  }
+  switch (phase) {
+    case "ChampSelect":
+      return {
+        short: "Champion Select",
+        headline: "Live Champion Select Connected",
+        detail: "Tracking all 10 draft slots and bans in real time.",
+      };
+    case "Lobby":
+      return {
+        short: "In Lobby",
+        headline: "League Client Connected — In Lobby",
+        detail:
+          "Armed and ready. DraftSage stays quiet in Lobby (0 AI tokens used) and will automatically push counter & win-rate advice the moment your Ban or Pick turn starts.",
+      };
+    case "Matchmaking":
+      return {
+        short: "In Queue",
+        headline: "League Client Connected — In Queue (Matchmaking)",
+        detail:
+          "Searching for a match. DraftSage will automatically lock onto Champion Select as soon as queue pops.",
+      };
+    case "ReadyCheck":
+      return {
+        short: "Match Found",
+        headline: "Match Found — Ready Check!",
+        detail: "Accept the queue — DraftSage will attach automatically once Champion Select opens.",
+      };
+    case "InProgress":
+    case "Reconnect":
+      return {
+        short: "In Game",
+        headline: "Match In Progress",
+        detail:
+          "Good luck on the Rift! DraftSage stays idle during gameplay (zero AI tokens) and will automatically re-arm for your next draft.",
+      };
+    case "WaitingForStats":
+    case "PreEndOfGame":
+    case "EndOfGame":
+      return {
+        short: "Post-Game",
+        headline: "Post-Game Screen",
+        detail: "Match complete. Queue up again whenever you're ready — DraftSage is standing by.",
+      };
+    default:
+      return {
+        short: "Client Home",
+        headline: "League Client Connected — Client Home",
+        detail:
+          "Connected to League of Legends (strictly read-only). Join a Lobby or start queue — DraftSage will auto-activate when Champion Select begins.",
+      };
+  }
+}
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [secretsStatus, setSecretsStatus] = useState<BootstrapPayload["secrets_status"]>({
@@ -246,6 +312,10 @@ export default function App() {
             case "recommendation_loading":
               setLoadingRec(true);
               break;
+            case "recommendation_cleared":
+              setRecommendation(null);
+              setLoadingRec(false);
+              break;
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
               setRecommendation(rec);
@@ -330,6 +400,23 @@ export default function App() {
       setLoadingRec(false);
     }
   }, []);
+
+  const handleReturnToLive = useCallback(async () => {
+    setLoadingRec(true);
+    try {
+      const res = await api.returnToLive();
+      setDraft(res.draft_state);
+      setRecommendation(res.latest_recommendation);
+      pushToast(
+        res.draft_state.lcu_connected
+          ? `Synced with League Client (${res.draft_state.gameflow_phase})`
+          : "Live Client Sync active — waiting for League of Legends",
+        "info"
+      );
+    } finally {
+      setLoadingRec(false);
+    }
+  }, [pushToast]);
 
   const handleQuickRoleSwitch = async (role: RoleName) => {
     setLoadingRec(true);
@@ -514,7 +601,7 @@ export default function App() {
       } else if (e.key === "p" || e.key === "P") {
         e.preventDefault();
         handleRefreshAdvice("pick");
-      } else if ((e.key === "n" || e.key === "N") && !draft?.lcu_connected) {
+      } else if ((e.key === "n" || e.key === "N") && draft?.source === "simulator") {
         e.preventDefault();
         handleNextTurn();
       } else if (e.key === ",") {
@@ -587,6 +674,12 @@ export default function App() {
   const enemiesConsidered = recommendation?.board_picks_considered.enemies_revealed?.length ?? 0;
   const bansConsidered = recommendation?.board_picks_considered.bans?.length ?? 0;
 
+  const inActiveDraft = Boolean(
+    draft && (draft.source === "simulator" || draft.gameflow_phase === "ChampSelect")
+  );
+  const inSimulator = draft?.source === "simulator";
+  const liveStatus = formatGameflowStatus(draft?.gameflow_phase, Boolean(draft?.lcu_connected));
+
   return (
     <div className="app-shell">
       {/* Top Header Bar */}
@@ -606,15 +699,27 @@ export default function App() {
 
         <div className="header-controls">
           <div
-            className={`status-chip ${draft?.lcu_connected ? "status-chip--live" : "status-chip--sim"}`}
+            className={`status-chip ${
+              inSimulator
+                ? "status-chip--sim"
+                : draft?.lcu_connected
+                ? "status-chip--live"
+                : ""
+            }`}
             title={
-              draft?.lcu_connected
-                ? "Read-only League Client watcher connected"
-                : "Interactive Draft Simulator & Manual Board Editor active"
+              inSimulator
+                ? "Interactive Draft Simulator active — automatically switches to Live when Champion Select starts"
+                : draft?.lcu_connected
+                ? `Read-only League Client connected (${draft.gameflow_phase})`
+                : "Waiting for League of Legends Client to open"
             }
           >
             <span className="status-dot" />
-            {draft?.lcu_connected ? "LCU Live (Read-Only)" : "Simulator Mode"}
+            {inSimulator
+              ? "Simulator Mode"
+              : draft?.lcu_connected
+              ? `LCU Live · ${liveStatus.short}`
+              : "Waiting for League Client"}
             {wsConnected ? " · WS" : ""}
           </div>
 
@@ -685,7 +790,7 @@ export default function App() {
               bans={draft.my_bans}
               comp={draft.team_comp}
               anonymized={draft.anonymized}
-              editable={!draft.lcu_connected}
+              editable={inSimulator}
               onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
               onAddBan={(team) => setPickerTarget({ mode: "ban", team })}
               onRemoveBan={handleRemoveBan}
@@ -732,65 +837,104 @@ export default function App() {
             </div>
           )}
 
-          {/* Live Turn Status Banner */}
+          {/* Live Turn / Gameflow Status Banner */}
           <section className={turnBannerClass} aria-live="polite">
             <div className="turn-banner-top">
               <div className="turn-headline-group">
                 <div className="turn-eyebrow">
-                  <span>{draft?.local_role || "MIDDLE"} LANE</span>
-                  <span>·</span>
-                  <span>{draft?.is_my_turn ? "AUTO-PUSH ARMED" : "SCOUTING ALL 10 PICKS"}</span>
-                  {draft?.is_my_turn && secondsLeft > 0 && (
+                  {inActiveDraft ? (
                     <>
+                      <span>{draft?.local_role || "MIDDLE"} LANE</span>
                       <span>·</span>
-                      <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
-                        <Clock size={11} /> {secondsLeft}s
-                      </span>
+                      <span>{draft?.is_my_turn ? "AUTO-PUSH ARMED" : "SCOUTING ALL 10 PICKS"}</span>
+                      {draft?.is_my_turn && secondsLeft > 0 && (
+                        <>
+                          <span>·</span>
+                          <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
+                            <Clock size={11} /> {secondsLeft}s
+                          </span>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <span>{draft?.lcu_connected ? "LEAGUE CLIENT SYNCED" : "LIVE CLIENT STANDBY"}</span>
+                      <span>·</span>
+                      <span>{liveStatus.short.toUpperCase()}</span>
+                      <span>·</span>
+                      <span>AUTO-PUSH ARMED</span>
                     </>
                   )}
                 </div>
                 <h2 className="turn-headline">
-                  {draft?.is_my_turn
-                    ? draft.turn_action_type === "ban"
-                      ? "Your Turn to Ban — Highest-WR Threats & Pool Protectors"
-                      : "Your Turn to Pick — Win-Rate-First Full-Draft Options"
-                    : "Waiting for Draft Turn — Pre-Analyzing All Picks"}
+                  {inActiveDraft
+                    ? draft?.is_my_turn
+                      ? draft.turn_action_type === "ban"
+                        ? "Your Turn to Ban — Highest-WR Threats & Pool Protectors"
+                        : "Your Turn to Pick — Win-Rate-First Full-Draft Options"
+                      : "Waiting for Draft Turn — Pre-Analyzing All Picks"
+                    : liveStatus.headline}
                 </h2>
               </div>
 
               <div className="turn-actions">
-                <button
-                  id="analyze-ban-btn"
-                  className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
-                  onClick={() => handleRefreshAdvice("ban")}
-                  disabled={loadingRec}
-                  title="Preview Ban recommendations (Shortcut: B)"
-                >
-                  Ban Options
-                </button>
-                <button
-                  id="analyze-pick-btn"
-                  className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
-                  onClick={() => handleRefreshAdvice("pick")}
-                  disabled={loadingRec}
-                  title="Preview Pick recommendations (Shortcut: P)"
-                >
-                  Pick Options
-                </button>
-                <button
-                  id="refresh-advice-btn"
-                  className="btn btn--primary"
-                  onClick={() => handleRefreshAdvice()}
-                  disabled={loadingRec}
-                  title="Re-analyze current draft (Shortcut: R)"
-                >
-                  <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze"}
-                </button>
+                {inActiveDraft ? (
+                  <>
+                    <button
+                      id="analyze-ban-btn"
+                      className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
+                      onClick={() => handleRefreshAdvice("ban")}
+                      disabled={loadingRec}
+                      title="Preview Ban recommendations (Shortcut: B)"
+                    >
+                      Ban Options
+                    </button>
+                    <button
+                      id="analyze-pick-btn"
+                      className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
+                      onClick={() => handleRefreshAdvice("pick")}
+                      disabled={loadingRec}
+                      title="Preview Pick recommendations (Shortcut: P)"
+                    >
+                      Pick Options
+                    </button>
+                    <button
+                      id="refresh-advice-btn"
+                      className="btn btn--primary"
+                      onClick={() => handleRefreshAdvice()}
+                      disabled={loadingRec}
+                      title="Re-analyze current draft (Shortcut: R)"
+                    >
+                      <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      id="sync-live-status-btn"
+                      className="btn btn--ghost"
+                      onClick={handleReturnToLive}
+                      disabled={loadingRec}
+                      title="Re-check local League of Legends Client status right now"
+                    >
+                      <RefreshCw size={13} /> Sync Client
+                    </button>
+                    <button
+                      id="launch-simulator-btn"
+                      className="btn btn--primary"
+                      onClick={() => handleScenarioChange(activeScenario)}
+                      disabled={loadingRec}
+                      title="Open interactive Draft Simulator to practice Ban/Pick or test LLM failover"
+                    >
+                      Try Draft Simulator
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
-            {/* Quick Role Switcher Strip (in Simulator / Manual Mode) */}
-            {!draft?.lcu_connected && (
+            {/* Quick Role Switcher Strip */}
+            {(!draft?.lcu_connected || !inActiveDraft || inSimulator) && (
               <div className="role-switcher-row">
                 <span className="kpi-label">Your Role:</span>
                 <div className="filter-pills">
@@ -807,12 +951,14 @@ export default function App() {
                   ))}
                 </div>
                 <span className="field-hint" style={{ marginLeft: "auto" }}>
-                  Tip: Click any Blue/Red champion or ban slot to test custom matchups
+                  {inSimulator
+                    ? "Tip: Click any Blue/Red champion or ban slot to test custom matchups"
+                    : "Role is auto-detected from Champion Select when your match starts"}
                 </span>
               </div>
             )}
 
-            {draft?.is_my_turn && (
+            {inActiveDraft && draft?.is_my_turn && (
               <div className="timer-track" title={`Phase timer: ${secondsLeft}s remaining`}>
                 <div
                   className={`timer-fill ${
@@ -824,8 +970,8 @@ export default function App() {
             )}
           </section>
 
-          {/* Draft Simulator Control Bar (Active when LCU isn't connected locally) */}
-          {!draft?.lcu_connected && scenarios.length > 0 && (
+          {/* Draft Simulator Control Bar (Only shown while practicing in Simulator Mode) */}
+          {inSimulator && scenarios.length > 0 && (
             <section className="panel sim-bar" aria-label="Interactive Draft Simulator">
               <div className="sim-bar-left">
                 <span className="kpi-label" style={{ whiteSpace: "nowrap" }}>
@@ -845,6 +991,15 @@ export default function App() {
                 </select>
               </div>
               <div className="sim-bar-actions">
+                <button
+                  id="exit-simulator-btn"
+                  className="btn btn--ghost"
+                  onClick={handleReturnToLive}
+                  disabled={loadingRec}
+                  title="Exit Draft Simulator and sync with your actual League Client"
+                >
+                  Live Client Sync
+                </button>
                 <button
                   id="sim-failover-btn"
                   className={`btn ${config?.llm.simulate_antigravity_exhausted ? "btn--warn" : "btn--ghost"}`}
@@ -1127,8 +1282,31 @@ export default function App() {
                     })}
                   </div>
                 ) : (
-                  <div className="loading-state">
-                    <span>Click &ldquo;Analyze&rdquo; or advance to your turn in the Draft Simulator.</span>
+                  <div className="loading-state" style={{ padding: "32px 24px", gap: 12 }}>
+                    <div
+                      className={`status-chip ${draft?.lcu_connected ? "status-chip--live" : ""}`}
+                      style={{ fontSize: 12 }}
+                    >
+                      <span className="status-dot" />
+                      {draft?.lcu_connected ? `Live Client: ${liveStatus.short}` : "Waiting for League Client"}
+                    </div>
+                    <strong style={{ fontSize: 15, color: "var(--text-primary)" }}>{liveStatus.headline}</strong>
+                    <span style={{ maxWidth: 520, lineHeight: 1.55 }}>{liveStatus.detail}</span>
+                    <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
+                      <button
+                        className="btn btn--primary"
+                        onClick={() => setCenterTab("opgg_meta")}
+                      >
+                        <TrendingUp size={13} /> Browse OP.GG Win-Rate Meta
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => handleScenarioChange(activeScenario)}
+                        disabled={loadingRec}
+                      >
+                        Try Draft Simulator
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1144,7 +1322,7 @@ export default function App() {
                   <span>
                     <kbd>B</kbd>/<kbd>P</kbd> Ban/Pick
                   </span>
-                  {!draft?.lcu_connected && (
+                  {inSimulator && (
                     <span>
                       <kbd>N</kbd> Next Turn
                     </span>
@@ -1215,7 +1393,7 @@ export default function App() {
               comp={draft.enemy_comp}
               isEnemyComp={true}
               anonymized={draft.anonymized}
-              editable={!draft.lcu_connected}
+              editable={inSimulator}
               onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
               onAddBan={(team) => setPickerTarget({ mode: "ban", team })}
               onRemoveBan={handleRemoveBan}

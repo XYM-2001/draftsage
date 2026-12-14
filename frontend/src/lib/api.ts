@@ -51,6 +51,12 @@ async function request<T>(
 export const api = {
   bootstrap: () => request<BootstrapPayload>("/api/bootstrap"),
 
+  returnToLive: () =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/live",
+      { method: "POST" }
+    ),
+
   recommend: (turn_type?: "ban" | "pick") =>
     request<DraftRecommendationResponse>("/api/draft/recommend", {
       method: "POST",
