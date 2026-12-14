@@ -627,6 +627,13 @@ class OpggMcpClient:
         self._mem_lanes_expires_at: float = 0.0
         self._live_fail_until: float = 0.0
 
+    def invalidate_memory_cache(self) -> None:
+        """Clear in-memory OP.GG lanes cache and outage backoff (called when Settings change)."""
+        self._mem_lanes.clear()
+        self._mem_lanes_expires_at = 0.0
+        self._live_fail_until = 0.0
+        self._session_id = None
+
     def _next_id(self) -> int:
         self._req_id += 1
         return self._req_id

@@ -318,6 +318,10 @@ class AppStateContainer:
             # Active turn or pick-order swap into turn: push instant non-LLM now, run LLM in background!
             await self.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
         elif not draft.is_my_turn:
+            if draft.phase.upper() == "FINALIZATION":
+                # All picks are locked (rune/summoner/trade phase) — stop any lingering AI run
+                self._cancel_background_llm()
+                return
             # Waiting for turn in Champ Select: cancel any old turn LLM and push instant 0-token preview!
             turn_preview = "ban" if draft.phase.upper() == "PLANNING" else "pick"
             await self.push_instant_then_background_llm(
@@ -547,8 +551,13 @@ def create_app(
                     if val:
                         saved_secrets[env_key] = val
 
-        state.opgg.mcp_url = state.config.opgg.mcp_url
-        state.opgg.tier = state.config.opgg.tier
+        if (
+            state.opgg.mcp_url != state.config.opgg.mcp_url
+            or state.opgg.tier != state.config.opgg.tier
+        ):
+            state.opgg.mcp_url = state.config.opgg.mcp_url
+            state.opgg.tier = state.config.opgg.tier
+            state.opgg.invalidate_memory_cache()
         state.opgg.ranking_priority = state.config.opgg.ranking_priority
         state.opgg.min_pick_rate = state.config.opgg.min_pick_rate
         if state.lcu_watcher.lockfile_path != state.config.lcu.lockfile_path:

@@ -245,6 +245,7 @@ class StatisticalFallbackProvider(LLMProvider):
         needs_frontline = int(comp_needs.get("picked_count", 0)) >= 3 and int(comp_needs.get("tank_count", 0)) == 0
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
+        min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
         scored: list[dict[str, Any]] = []
         for stat in meta_stats:
@@ -254,6 +255,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 continue
 
             meta_wr = float(stat.get("win_rate", 50.0))
+            meta_pr = float(stat.get("pick_rate", 5.0))
             wr_rank = int(stat.get("win_rate_rank", 0) or 0)
             tier = int(stat.get("tier", 3) or 3)
             rec = recent_map.get(low)
@@ -367,15 +369,18 @@ class StatisticalFallbackProvider(LLMProvider):
                 comfort_score += min(mastery_pts / 100_000.0, 3.5)
             comfort_score = max(-2.5, min(8.5, comfort_score))
 
-            # 5. OP.GG Win Rate STRICTLY prioritized over Tier
+            # 5. OP.GG Win Rate STRICTLY prioritized over Tier (with low-sample PR reliability guard)
             if ranking_priority == "win_rate":
                 meta_score = (meta_wr - 49.0) * 8.8 + (4 - tier) * 0.25
             else:
                 meta_score = (meta_wr - 49.0) * 4.5 + (4 - tier) * 2.8
 
+            sample_penalty = -18.0 if (meta_pr < min_pick_rate and personal_games < 3) else 0.0
+
             total = (
                 46.0
                 + meta_score
+                + sample_penalty
                 + counter_delta * 5.8
                 + synergy_delta * 4.2
                 + comp_bonus

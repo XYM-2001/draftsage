@@ -202,6 +202,9 @@ export function playTurnChime(kind: "ban" | "pick") {
       osc.start(now + idx * 0.09);
       osc.stop(now + idx * 0.09 + 0.25);
     });
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 650);
   } catch {
     // Audio playback blocked before user gesture
   }

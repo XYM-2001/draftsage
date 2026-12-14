@@ -231,6 +231,7 @@ class DraftAdvisorAgent:
             "role": role,
             "my_side": draft.my_side,
             "opgg_ranking_priority": self.opgg.ranking_priority,
+            "opgg_min_pick_rate": self.opgg.min_pick_rate,
             "ally_champions": ally_champs,
             "allies_locked": allies_locked,
             "allies_hovered": allies_hovered,

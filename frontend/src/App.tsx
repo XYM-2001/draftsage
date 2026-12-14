@@ -435,15 +435,34 @@ export default function App() {
     };
   }, [pushToast]);
 
+  const applyRestRecommendation = useCallback((rec: DraftRecommendationResponse | null) => {
+    if (!rec) {
+      setRecommendation(null);
+      setRefiningAi(false);
+      return;
+    }
+    setRecommendation((prev) => {
+      // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
+      if (
+        prev &&
+        !prev.is_preliminary &&
+        rec.is_preliminary &&
+        prev.generated_at >= rec.generated_at
+      ) {
+        return prev;
+      }
+      setRefiningAi(Boolean(rec.is_preliminary));
+      return rec;
+    });
+  }, []);
+
   const handleRefreshAdvice = useCallback(
     async (turnOverride?: "ban" | "pick") => {
       setLoadingRec(true);
       setErrorMsg("");
       try {
         const rec = await api.recommend(turnOverride);
-        setRecommendation(rec);
-        const boot = await api.bootstrap();
-        setProviders(boot.providers);
+        applyRestRecommendation(rec);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Failed to generate recommendations.";
         setErrorMsg(msg);
@@ -452,7 +471,7 @@ export default function App() {
         setLoadingRec(false);
       }
     },
-    [pushToast]
+    [applyRestRecommendation, pushToast]
   );
 
   const handleScenarioChange = async (scenarioId: string) => {
@@ -462,7 +481,7 @@ export default function App() {
     try {
       const res = await api.selectScenario(scenarioId, 0, true);
       setDraft(res.draft_state);
-      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to load simulator scenario.";
       setErrorMsg(msg);
@@ -478,7 +497,7 @@ export default function App() {
     try {
       const res = await api.stepSimulator("next");
       setDraft(res.draft_state);
-      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to advance simulator turn.";
       setErrorMsg(msg);
@@ -486,7 +505,7 @@ export default function App() {
     } finally {
       setLoadingRec(false);
     }
-  }, [pushToast]);
+  }, [applyRestRecommendation, pushToast]);
 
   const handleReturnToLive = useCallback(async () => {
     setLoadingRec(true);
@@ -494,7 +513,7 @@ export default function App() {
     try {
       const res = await api.returnToLive();
       setDraft(res.draft_state);
-      setRecommendation(res.latest_recommendation);
+      applyRestRecommendation(res.latest_recommendation);
       pushToast(
         res.draft_state.lcu_connected
           ? `Synced with League Client (${res.draft_state.gameflow_phase})`
@@ -508,7 +527,7 @@ export default function App() {
     } finally {
       setLoadingRec(false);
     }
-  }, [pushToast]);
+  }, [applyRestRecommendation, pushToast]);
 
   const handleQuickRoleSwitch = async (role: RoleName) => {
     setLoadingRec(true);
