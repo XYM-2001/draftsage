@@ -400,4 +400,77 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
     await container.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_two_stage_instant_push_beats_draft_clock_and_compact_prompt():
+    import asyncio
+    import time
+    from draftsage.llm.providers.base import LLMCallResult, LLMProvider
+    from draftsage.llm.providers.heuristic import StatisticalFallbackProvider
+    from draftsage.llm.schemas import TokenUsage
+
+    ddragon = DataDragonService()
+    sim = DraftSimulator(ddragon)
+    profile = build_demo_player_profile(ddragon, preferred_role="MIDDLE")
+
+    captured: dict[str, object] = {}
+
+    class SlowMockRemoteLlm(LLMProvider):
+        provider_id = "gemini_api"
+        display_name = "Slow Mock Gemini"
+
+        async def check_availability(self):
+            return (True, "ready")
+
+        async def generate_recommendations(self, system_instruction, user_prompt, context):
+            captured["prompt_len"] = len(user_prompt)
+            captured["deadline_seconds"] = context.get("deadline_seconds")
+            await asyncio.sleep(0.35)
+            fb = await StatisticalFallbackProvider().generate_recommendations(
+                system_instruction, user_prompt, context
+            )
+            return LLMCallResult(
+                payload=fb.payload,
+                provider_id=self.provider_id,
+                model_used="gemini-4-hydrogen",
+                usage=TokenUsage(input_tokens=600, output_tokens=300, total_tokens=900),
+            )
+
+    cfg = AppConfig()
+    cfg.llm.provider_order = ["gemini_api", "statistical_fallback"]
+    cfg.llm.providers["antigravity_cli"].enabled = False
+    cfg.llm.providers["gemini_api"].enabled = True
+    router = LLMRouter(cfg, SecretStore())
+    router.register_provider(SlowMockRemoteLlm())
+
+    opgg = OpggMcpClient(mcp_url="http://127.0.0.1:1/unreachable", ranking_priority="win_rate")
+    agent = DraftAdvisorAgent(ddragon, opgg, router)
+
+    draft = sim.select_scenario("mid_ranked_draft", 2).model_copy(
+        update={"source": "lcu", "gameflow_phase": "ChampSelect", "time_left_ms": 12000}
+    )
+
+    t0 = time.perf_counter()
+    prelim_received: list[tuple[float, object]] = []
+
+    async def on_prelim(rec):
+        prelim_received.append((time.perf_counter() - t0, rec))
+
+    final_rec = await agent.recommend(draft, profile, auto_pushed=True, on_preliminary=on_prelim)
+
+    # Stage 1 instant OP.GG picks MUST arrive in well under 250ms (before the 350ms mock LLM finishes!)
+    assert len(prelim_received) == 1
+    prelim_elapsed, prelim_rec = prelim_received[0]
+    assert prelim_elapsed < 0.25
+    assert prelim_rec.is_preliminary is True
+    assert prelim_rec.provider_used == "instant_opgg_engine"
+    assert len(prelim_rec.recommendations) >= 3
+
+    # Stage 2 final AI recommendation upgrades seamlessly with compact prompt & draft-clock deadline
+    assert final_rec.is_preliminary is False
+    assert final_rec.provider_used == "gemini_api"
+    assert captured["deadline_seconds"] == 8.5
+    assert int(captured["prompt_len"]) < 5000
+
+
+
 

@@ -69,6 +69,10 @@ class GeminiApiProvider(LLMProvider):
             )
 
         model = normalize_gemini_model(self.config.model)
+        deadline = context.get("deadline_seconds")
+        effective_timeout = float(self.config.timeout_seconds)
+        if isinstance(deadline, (int, float)) and deadline > 0:
+            effective_timeout = max(5.0, min(effective_timeout, float(deadline)))
 
         def _invoke_sync() -> Any:
             from google import genai
@@ -79,8 +83,8 @@ class GeminiApiProvider(LLMProvider):
                 system_instruction=system_instruction,
                 input=user_prompt,
                 generation_config={
-                    "thinking_level": self.config.thinking_level or "low",
-                    "max_output_tokens": 2200,
+                    "thinking_level": self.config.thinking_level or "minimal",
+                    "max_output_tokens": 1400,
                 },
                 response_format={
                     "type": "text",
@@ -93,10 +97,12 @@ class GeminiApiProvider(LLMProvider):
         try:
             interaction = await asyncio.wait_for(
                 asyncio.to_thread(_invoke_sync),
-                timeout=self.config.timeout_seconds,
+                timeout=effective_timeout,
             )
         except asyncio.TimeoutError as exc:
-            raise ProviderUnavailableError("Gemini API request timed out.") from exc
+            raise ProviderUnavailableError(
+                f"Gemini API timed out after {int(effective_timeout)}s."
+            ) from exc
         except Exception as exc:
             msg = str(exc)
             if looks_like_quota_error(msg):

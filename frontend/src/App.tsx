@@ -176,6 +176,7 @@ export default function App() {
 
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
+  const [refiningAi, setRefiningAi] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [desktopNotifsEnabled, setDesktopNotifsEnabled] = useState(false);
@@ -189,6 +190,7 @@ export default function App() {
 
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
+  const lastChimeKeyRef = useRef<string>("");
 
   useEffect(() => {
     soundRef.current = soundEnabled;
@@ -345,28 +347,43 @@ export default function App() {
               setDraft(msg.payload as DraftState);
               break;
             case "recommendation_loading":
-              setLoadingRec(true);
+              setRefiningAi(true);
+              setRecommendation((prev) => {
+                if (!prev) setLoadingRec(true);
+                return prev;
+              });
               break;
             case "recommendation_cleared":
               setRecommendation(null);
               setLoadingRec(false);
+              setRefiningAi(false);
+              lastChimeKeyRef.current = "";
               break;
             case "recommendation_error": {
               const detail = (msg.payload as { detail?: string })?.detail || "Recommendation failed.";
               setLoadingRec(false);
+              setRefiningAi(false);
               setErrorMsg(detail);
               pushToast(detail, "warn");
               break;
             }
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
+              const isPrelim = Boolean(rec.is_preliminary);
               setRecommendation(rec);
               setLoadingRec(false);
+              setRefiningAi(isPrelim);
               setErrorMsg("");
-              setExpandedCards({});
+              if (!isPrelim) {
+                setExpandedCards({});
+              }
               if (rec.auto_pushed) {
-                if (soundRef.current) playTurnChime(rec.turn_type);
-                if (desktopNotifsRef.current) sendDesktopTurnNotification(rec);
+                const chimeKey = `${rec.turn_type}:${rec.role}:${rec.board_picks_considered?.enemies_revealed?.join(",") || ""}:${rec.board_picks_considered?.bans?.join(",") || ""}`;
+                if (lastChimeKeyRef.current !== chimeKey) {
+                  lastChimeKeyRef.current = chimeKey;
+                  if (soundRef.current) playTurnChime(rec.turn_type);
+                  if (desktopNotifsRef.current) sendDesktopTurnNotification(rec);
+                }
               }
               break;
             }
@@ -1141,11 +1158,28 @@ export default function App() {
 
               {recommendation && centerTab === "advice" && (
                 <div className="rec-meta-pills">
-                  <span className="meta-pill meta-pill--emerald">
-                    OP.GG: {recommendation.opgg_ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}
-                  </span>
-                  <span className="meta-pill meta-pill--gold">{recommendation.provider_used}</span>
-                  <span className="meta-pill">{recommendation.latency_ms}ms</span>
+                  {refiningAi ? (
+                    <span
+                      className="meta-pill"
+                      style={{
+                        borderColor: "rgba(31, 209, 141, 0.5)",
+                        color: "var(--emerald)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <Zap size={11} /> Instant OP.GG · Refining with AI...
+                    </span>
+                  ) : (
+                    <>
+                      <span className="meta-pill meta-pill--emerald">
+                        OP.GG: {recommendation.opgg_ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}
+                      </span>
+                      <span className="meta-pill meta-pill--gold">{recommendation.provider_used}</span>
+                      <span className="meta-pill">{recommendation.latency_ms}ms</span>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1200,7 +1234,7 @@ export default function App() {
                   </div>
                 )}
 
-                {loadingRec ? (
+                {loadingRec && !recommendation ? (
                   <div className="loading-state">
                     <div className="spinner" />
                     <span>Evaluating all candidates by OP.GG win rate against all 10 draft slots...</span>

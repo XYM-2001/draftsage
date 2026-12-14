@@ -110,3 +110,4 @@ class DraftRecommendationResponse(DraftRecommendationPayload):
     latency_ms: int = 0
     generated_at: float = Field(default_factory=time.time)
     auto_pushed: bool = False
+    is_preliminary: bool = False

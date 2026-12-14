@@ -120,6 +120,7 @@ export interface DraftRecommendationResponse {
   latency_ms: number;
   generated_at: number;
   auto_pushed: boolean;
+  is_preliminary?: boolean;
 }
 
 export interface OpggMetaEntry {

@@ -146,11 +146,21 @@ class AntigravityCliProvider(LLMProvider):
                 "Antigravity CLI (`agy`) is not installed on this machine."
             )
 
-        remaining = await self._check_remaining_quota_pct(binary)
-        if remaining is not None and remaining <= 0.5:
+        # Never block the 27-second draft turn on a separate `agy usage` subprocess;
+        # check only the cached quota value here and catch live quota errors reactively.
+        if (
+            self._quota_cache_pct is not None
+            and (time.monotonic() - self._quota_cache_ts) < 120.0
+            and self._quota_cache_pct <= 0.5
+        ):
             raise QuotaExhaustedError(
-                f"Antigravity CLI quota exhausted ({remaining:.1f}% remaining); failing over."
+                f"Antigravity CLI quota exhausted ({self._quota_cache_pct:.1f}% remaining); failing over."
             )
+
+        deadline = context.get("deadline_seconds")
+        effective_timeout = float(self.config.timeout_seconds)
+        if isinstance(deadline, (int, float)) and deadline > 0:
+            effective_timeout = max(6.0, min(effective_timeout, float(deadline)))
 
         schema = DraftRecommendationPayload.model_json_schema()
         combined_prompt = (
@@ -177,7 +187,7 @@ class AntigravityCliProvider(LLMProvider):
                 "--mode",
                 "plan",
                 "--print-timeout",
-                f"{int(self.config.timeout_seconds)}s",
+                f"{int(effective_timeout)}s",
             ]
             if self.config.model:
                 cmd.extend(["--model", self.config.model])
@@ -191,14 +201,16 @@ class AntigravityCliProvider(LLMProvider):
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(
                     proc.communicate(),
-                    timeout=self.config.timeout_seconds + 5.0,
+                    timeout=effective_timeout + 2.0,
                 )
             except asyncio.TimeoutError as exc:
                 try:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                raise ProviderUnavailableError("Antigravity CLI request timed out.") from exc
+                raise ProviderUnavailableError(
+                    f"Antigravity CLI timed out after {int(effective_timeout)}s."
+                ) from exc
 
             stdout_text = stdout_b.decode("utf-8", errors="ignore").strip()
             stderr_text = stderr_b.decode("utf-8", errors="ignore").strip()

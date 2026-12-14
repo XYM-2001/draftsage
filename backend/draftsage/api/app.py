@@ -160,15 +160,50 @@ class AppStateContainer:
             self.current_draft = live
             self.lcu_watcher._last_fingerprint = live.draft_fingerprint
             self.lcu_watcher.start()
+            # Pre-warm all 5 OP.GG lanes in background so the first draft turn has 0ms OP.GG wait
+            self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
+        else:
+            self._prewarm_task = None
+
+    async def _prewarm_opgg(self) -> None:
+        try:
+            await self.opgg.get_all_roles_meta()
+        except Exception as exc:
+            logger.debug("Background OP.GG prewarm skipped: %s", exc)
 
     async def shutdown(self) -> None:
         self._cancel_auto_recommendation()
+        prewarm = getattr(self, "_prewarm_task", None)
+        if prewarm and not prewarm.done():
+            prewarm.cancel()
         await self.lcu_watcher.stop()
 
     def _cancel_auto_recommendation(self) -> None:
         if self._auto_rec_task and not self._auto_rec_task.done():
             self._auto_rec_task.cancel()
         self._auto_rec_task = None
+
+    async def _ensure_profile(self) -> PlayerProfile:
+        if not self.current_profile:
+            try:
+                self.current_profile = await self.riot.get_player_profile(
+                    game_name=self.config.riot.game_name,
+                    tag_line=self.config.riot.tag_line,
+                    platform=self.config.riot.platform,
+                    preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
+                )
+            except Exception as exc:
+                logger.warning("Profile lookup failed during recommendation (%s); using demo profile.", exc)
+                from draftsage.services.riot_api import build_demo_player_profile
+
+                self.current_profile = build_demo_player_profile(
+                    ddragon=self.ddragon,
+                    game_name=self.config.riot.game_name or "DraftTester",
+                    tag_line=self.config.riot.tag_line or "NA1",
+                    platform=self.config.riot.platform,
+                    preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
+                )
+        return self.current_profile
 
     async def _run_background_recommendation(self) -> None:
         try:
@@ -177,6 +212,26 @@ class AppStateContainer:
             raise
         except Exception as exc:
             logger.exception("Background auto-pushed recommendation failed: %s", exc)
+
+    async def _run_instant_preview(self, draft: DraftState) -> None:
+        """Compute zero-token live OP.GG counter preview while waiting for your turn in Champ Select."""
+        try:
+            profile = await self._ensure_profile()
+            turn_preview = "ban" if draft.phase.upper() == "PLANNING" else "pick"
+            rec = await self.agent.recommend_instant(
+                draft=draft,
+                profile=profile,
+                turn_override=turn_preview,
+                auto_pushed=False,
+            )
+            # Only apply if we are still in Champ Select and not currently refining an active turn
+            if self.current_draft.gameflow_phase == "ChampSelect" and not self.current_draft.is_my_turn:
+                self.latest_recommendation = rec
+                await self.ws_manager.broadcast("recommendation_pushed", rec.model_dump(mode="json"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Pre-turn instant preview skipped: %s", exc)
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast("provider_failover", event.model_dump(mode="json"))
@@ -187,6 +242,12 @@ class AppStateContainer:
         # Respect manual Simulator practice mode unless a real live Champ Select just started
         if self.current_draft.source == "simulator" and not entering_champ_select:
             return
+
+        # Pre-warm OP.GG cache as soon as ReadyCheck or ChampSelect begins
+        if draft.gameflow_phase in {"ReadyCheck", "ChampSelect"}:
+            prewarm = getattr(self, "_prewarm_task", None)
+            if not prewarm or prewarm.done():
+                self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
 
         # Clear stale recommendations when exiting Champ Select (e.g., dodge -> Lobby or start -> InProgress)
         if not entering_champ_select and self.latest_recommendation is not None:
@@ -201,6 +262,15 @@ class AppStateContainer:
         # Never await slow LLM calls inline inside LcuWatcher._loop() — run in background so
         # pick-order swaps, hovers, locks, and bans stream to the UI in <400ms!
         await self._handle_draft_update(draft, auto_push=auto_push, background=True)
+
+        # While waiting for your turn in live Champ Select, push a 0-token instant OP.GG preview
+        # so counter picks are ALREADY visible on screen before your 27s countdown even starts!
+        if entering_champ_select and not draft.is_my_turn and not auto_push:
+            self._cancel_auto_recommendation()
+            self._auto_rec_task = asyncio.create_task(
+                self._run_instant_preview(draft),
+                name="draftsage-instant-preview",
+            )
 
     async def _handle_draft_update(
         self,
@@ -234,25 +304,7 @@ class AppStateContainer:
         auto_pushed: bool = False,
     ) -> DraftRecommendationResponse:
         async with self._recommend_lock:
-            if not self.current_profile:
-                try:
-                    self.current_profile = await self.riot.get_player_profile(
-                        game_name=self.config.riot.game_name,
-                        tag_line=self.config.riot.tag_line,
-                        platform=self.config.riot.platform,
-                        preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
-                    )
-                except Exception as exc:
-                    logger.warning("Profile lookup failed during recommendation (%s); using demo profile.", exc)
-                    from draftsage.services.riot_api import build_demo_player_profile
-
-                    self.current_profile = build_demo_player_profile(
-                        ddragon=self.ddragon,
-                        game_name=self.config.riot.game_name or "DraftTester",
-                        tag_line=self.config.riot.tag_line or "NA1",
-                        platform=self.config.riot.platform,
-                        preferred_role=self.current_draft.local_role or self.config.riot.preferred_role,
-                    )
+            profile = await self._ensure_profile()
 
             await self.ws_manager.broadcast(
                 "recommendation_loading",
@@ -263,13 +315,23 @@ class AppStateContainer:
                 },
             )
 
+            async def _push_preliminary(prelim: DraftRecommendationResponse) -> None:
+                # Immediately deliver <50ms instant OP.GG picks so the player NEVER misses a 27s countdown
+                self.latest_recommendation = prelim
+                await self.ws_manager.broadcast(
+                    "recommendation_pushed", prelim.model_dump(mode="json")
+                )
+
             try:
                 rec = await self.agent.recommend(
                     draft=self.current_draft,
-                    profile=self.current_profile,
+                    profile=profile,
                     turn_override=turn_override,
                     auto_pushed=auto_pushed,
+                    on_preliminary=_push_preliminary,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 await self.ws_manager.broadcast("recommendation_error", {"detail": str(exc)})
                 raise

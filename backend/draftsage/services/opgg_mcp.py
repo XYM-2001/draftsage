@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -622,6 +623,9 @@ class OpggMcpClient:
         self.cache_ttl_seconds = cache_ttl_seconds
         self._session_id: str | None = None
         self._req_id = 0
+        self._mem_lanes: dict[str, list[ChampionMetaStats]] = {}
+        self._mem_lanes_expires_at: float = 0.0
+        self._live_fail_until: float = 0.0
 
     def _next_id(self) -> int:
         self._req_id += 1
@@ -644,7 +648,7 @@ class OpggMcpClient:
         if params is not None:
             payload["params"] = params
 
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.post(self.mcp_url, headers=headers, json=payload)
             if sid := resp.headers.get("Mcp-Session-Id"):
                 self._session_id = sid
@@ -731,6 +735,10 @@ class OpggMcpClient:
                         [c.model_dump(mode="json") for c in parsed],
                         ttl_seconds=self.cache_ttl_seconds,
                     )
+        if parsed_all:
+            self._mem_lanes = parsed_all
+            self._mem_lanes_expires_at = time.monotonic() + min(self.cache_ttl_seconds, 1800)
+            self._live_fail_until = 0.0
         return parsed_all
 
     async def get_lane_meta(
@@ -741,6 +749,15 @@ class OpggMcpClient:
         """Retrieve ALL lane meta champions sorted by win rate first (preferring WR over tier)."""
         norm_role = role.upper()
         opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role, "mid")
+        now = time.monotonic()
+
+        if not force_refresh and norm_role in self._mem_lanes and now < self._mem_lanes_expires_at:
+            stats = [s.model_copy(deep=True) for s in self._mem_lanes[norm_role]]
+            return sort_meta_stats(
+                stats,
+                ranking_priority=self.ranking_priority,
+                min_pick_rate=self.min_pick_rate,
+            )
 
         cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
         if not force_refresh and self.cache:
@@ -749,45 +766,53 @@ class OpggMcpClient:
                 stats = [ChampionMetaStats.model_validate(item) for item in cached]
                 for s in stats:
                     s.data_source = "opgg_cached"
-                return sort_meta_stats(
+                sorted_stats = sort_meta_stats(
                     stats,
                     ranking_priority=self.ranking_priority,
                     min_pick_rate=self.min_pick_rate,
                 )
+                self._mem_lanes[norm_role] = sorted_stats
+                self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
+                return sorted_stats
 
-        # Attempt single-call live fetch for all 5 lanes so role switches & full-draft checks hit cache
-        try:
-            all_lanes = await self._fetch_all_lanes_live()
-            if norm_role in all_lanes:
-                return all_lanes[norm_role]
+        # Skip repeated network retries during a brief transient outage unless explicitly refreshed
+        if force_refresh or now >= self._live_fail_until:
+            try:
+                all_lanes = await self._fetch_all_lanes_live()
+                if norm_role in all_lanes:
+                    return all_lanes[norm_role]
 
-            # Fallback to single-lane query if `all` did not include the requested lane
-            raw = await self.call_tool(
-                "lol_list_lane_meta_champions",
-                {
-                    "lang": "en_US",
-                    "position": opgg_pos,
-                    "desired_output_fields": [
-                        f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
-                    ],
-                    "client_app": "DraftSage/0.1.0",
-                },
-            )
-            parsed = self._merge_live_lane_meta(norm_role, raw)
-            if parsed:
-                if self.cache:
-                    self.cache.set(
-                        cache_key,
-                        [c.model_dump(mode="json") for c in parsed],
-                        ttl_seconds=self.cache_ttl_seconds,
-                    )
-                return parsed
-        except Exception as exc:
-            logger.warning(
-                "OP.GG MCP live fetch unavailable for %s (%s); using offline patch snapshot.",
-                norm_role,
-                exc,
-            )
+                # Fallback to single-lane query if `all` did not include the requested lane
+                raw = await self.call_tool(
+                    "lol_list_lane_meta_champions",
+                    {
+                        "lang": "en_US",
+                        "position": opgg_pos,
+                        "desired_output_fields": [
+                            f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
+                        ],
+                        "client_app": "DraftSage/0.1.0",
+                    },
+                )
+                parsed = self._merge_live_lane_meta(norm_role, raw)
+                if parsed:
+                    self._mem_lanes[norm_role] = parsed
+                    self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
+                    self._live_fail_until = 0.0
+                    if self.cache:
+                        self.cache.set(
+                            cache_key,
+                            [c.model_dump(mode="json") for c in parsed],
+                            ttl_seconds=self.cache_ttl_seconds,
+                        )
+                    return parsed
+            except Exception as exc:
+                self._live_fail_until = time.monotonic() + 15.0
+                logger.warning(
+                    "OP.GG MCP live fetch unavailable for %s (%s); using offline patch snapshot.",
+                    norm_role,
+                    exc,
+                )
 
         return _to_role_stats(
             norm_role,
@@ -898,6 +923,22 @@ class OpggMcpClient:
     async def get_all_roles_meta(self, force_refresh: bool = False) -> dict[str, list[ChampionMetaStats]]:
         """Retrieve win-rate-sorted meta stats across all 5 League roles for full-draft analysis."""
         roles = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
+        now = time.monotonic()
+
+        if (
+            not force_refresh
+            and len(self._mem_lanes) == len(roles)
+            and now < self._mem_lanes_expires_at
+        ):
+            return {
+                role: sort_meta_stats(
+                    [s.model_copy(deep=True) for s in self._mem_lanes[role]],
+                    ranking_priority=self.ranking_priority,
+                    min_pick_rate=self.min_pick_rate,
+                )
+                for role in roles
+            }
+
         if not force_refresh and self.cache:
             cached_all: dict[str, list[ChampionMetaStats]] = {}
             for role in roles:
@@ -913,19 +954,30 @@ class OpggMcpClient:
                         min_pick_rate=self.min_pick_rate,
                     )
             if len(cached_all) == len(roles):
+                self._mem_lanes = cached_all
+                self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
                 return cached_all
 
-        try:
-            live_all = await self._fetch_all_lanes_live()
-            if len(live_all) == len(roles):
-                return live_all
-        except Exception as exc:
-            logger.warning("OP.GG MCP batch fetch unavailable (%s); falling back per-role.", exc)
+        if force_refresh or now >= self._live_fail_until:
+            try:
+                live_all = await self._fetch_all_lanes_live()
+                if len(live_all) == len(roles):
+                    return live_all
+            except Exception as exc:
+                self._live_fail_until = time.monotonic() + 15.0
+                logger.warning("OP.GG MCP batch fetch unavailable (%s); using offline patch snapshot.", exc)
 
-        out: dict[str, list[ChampionMetaStats]] = {}
-        for role in roles:
-            out[role] = await self.get_lane_meta(role, force_refresh=False)
-        return out
+        # Immediately return offline snapshot across all 5 roles instead of retrying 5 dead HTTP calls
+        return {
+            role: _to_role_stats(
+                role,
+                _OFFLINE_META.get(role, _OFFLINE_META["MIDDLE"]),
+                source="offline_meta_snapshot",
+                ranking_priority=self.ranking_priority,
+                min_pick_rate=self.min_pick_rate,
+            )
+            for role in roles
+        }
 
     async def find_champion_across_roles(
         self, champion_name: str
