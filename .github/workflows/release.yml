@@ -155,12 +155,13 @@ jobs:
       - name: Create / Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* -R "$REPO" --clobber
           else
-            gh release create "$TAG" artifacts/* \
+            gh release create "$TAG" artifacts/* -R "$REPO" \
               --title "DraftSage $TAG — Standalone Desktop App" \
               --notes "## Zero-Setup Standalone Executables
 
