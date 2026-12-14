@@ -121,6 +121,7 @@ export const api = {
     notifications?: Partial<AppConfig["notifications"]>;
     secrets?: Record<string, string>;
     persist?: boolean;
+    persist_secrets?: boolean;
   }) =>
     request<{
       config: AppConfig;

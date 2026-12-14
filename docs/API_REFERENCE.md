@@ -76,7 +76,7 @@ Exits with status code `0` when all 12 static + runtime Riot Games policy checks
 | Method | Endpoint | Body | Description |
 | :---: | :--- | :--- | :--- |
 | `GET` | `/api/config` | — | Returns current non-secret `AppConfig` and boolean `secrets_status` flags (never leaks secret values). |
-| `PUT` | `/api/config` | `{"riot": {...}, "opgg": {...}, "lcu": {...}, "llm": {...}, "notifications": {...}, "secrets": {...}, "persist": true}` | Merges config updates, applies in-memory secrets (`RIOT_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`), rebuilds `LLMRouter` + `OpggMcpClient`, persists non-secret YAML if `persist: true`, and broadcasts `provider_status`. |
+| `PUT` | `/api/config` | `{"riot": {...}, "opgg": {...}, "lcu": {...}, "llm": {...}, "notifications": {...}, "secrets": {...}, "persist": true, "persist_secrets": true}` | Merges config updates, applies runtime secrets (`RIOT_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`), rebuilds `LLMRouter` + `OpggMcpClient`, persists non-secret YAML (`config.yaml`) and optional local gitignored `.env` secrets, and broadcasts `provider_status`. |
 | `GET` | `/api/providers` | — | Lists `provider_order`, `simulate_antigravity_exhausted`, live `ProviderHealth[]`, and `failover_history`. |
 | `POST` | `/api/providers/order` | `{"provider_order": ["antigravity_cli", "gemini_api", "statistical_fallback"]}` | Reorders the active LLM failover chain dynamically. |
 | `POST` | `/api/providers/simulate-exhaustion` | `{"exhausted": true}` | Toggles simulated Antigravity quota exhaustion to test live Antigravity → Gemini API failover. |

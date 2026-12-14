@@ -7,6 +7,8 @@ never persisting secrets into tracked repository files.
 from __future__ import annotations
 
 import os
+import re
+import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,7 +16,85 @@ import yaml
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-load_dotenv()
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ALLOWED_SECRET_KEYS = frozenset({"RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"})
+
+
+def is_frozen() -> bool:
+    """Return True when running as a standalone PyInstaller executable."""
+    return bool(getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"))
+
+
+def bundle_root() -> Path:
+    """Return read-only bundled assets root (PyInstaller _MEIPASS or repo root)."""
+    if is_frozen():
+        return Path(getattr(sys, "_MEIPASS"))
+    return REPO_ROOT
+
+
+def _dir_is_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".draftsage_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def app_storage_dir() -> Path:
+    """Return writable local directory for `.env`, `config.yaml`, and `data/cache.db`.
+
+    - Source mode: repository root (or current working directory).
+    - Frozen executable mode: directory alongside `DraftSage.exe` if writable,
+      otherwise per-user app config folder (`%APPDATA%/DraftSage`, etc.).
+    """
+    if is_frozen():
+        exe_dir = Path(sys.executable).resolve().parent
+        if _dir_is_writable(exe_dir):
+            return exe_dir
+        if os.name == "nt":
+            base = Path(os.getenv("APPDATA") or Path.home() / "AppData" / "Roaming")
+            fallback = base / "DraftSage"
+        elif sys.platform == "darwin":
+            fallback = Path.home() / "Library" / "Application Support" / "DraftSage"
+        else:
+            fallback = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "draftsage"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+    if (REPO_ROOT / "pyproject.toml").exists():
+        return REPO_ROOT
+    return Path.cwd()
+
+
+def default_env_path() -> Path:
+    if not is_frozen():
+        cwd_env = Path.cwd() / ".env"
+        if cwd_env.exists():
+            return cwd_env
+    return app_storage_dir() / ".env"
+
+
+def default_config_path() -> Path:
+    if not is_frozen():
+        cwd_cfg = Path.cwd() / "config.yaml"
+        if cwd_cfg.exists():
+            return cwd_cfg
+    return app_storage_dir() / "config.yaml"
+
+
+def default_data_dir(configured: str = "data") -> Path:
+    p = Path(configured)
+    if p.is_absolute():
+        return p
+    return app_storage_dir() / p
+
+
+# Load local gitignored .env from app storage dir and/or working directory
+load_dotenv(app_storage_dir() / ".env", override=False)
+load_dotenv(Path.cwd() / ".env", override=False)
 
 RoleName = Literal["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"]
 
@@ -175,7 +255,7 @@ class SecretStore:
 def load_config(config_path: Path | None = None) -> AppConfig:
     """Load AppConfig from YAML file overlaid with environment variables."""
     raw: dict[str, Any] = {}
-    path = config_path or Path("config.yaml")
+    path = config_path or default_config_path()
     if path.exists():
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
@@ -221,6 +301,59 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 
 def save_config(cfg: AppConfig, config_path: Path | None = None) -> None:
     """Persist non-secret configuration to local gitignored `config.yaml`."""
-    path = config_path or Path("config.yaml")
+    path = config_path or default_config_path()
     payload = cfg.model_dump(mode="json")
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+
+
+def save_secrets_to_env(
+    secrets: dict[str, str],
+    env_path: Path | None = None,
+) -> Path:
+    """Persist user-supplied API keys into local gitignored `.env` (never tracked files).
+
+    Preserves existing comments and unrelated environment variables in `.env`.
+    """
+    filtered = {
+        k: v.strip()
+        for k, v in secrets.items()
+        if k in ALLOWED_SECRET_KEYS and v is not None and v.strip()
+    }
+    path = env_path or default_env_path()
+    if not filtered:
+        return path
+
+    if path.exists():
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        example = path.parent / ".env.example"
+        lines = (
+            example.read_text(encoding="utf-8").splitlines()
+            if example.exists()
+            else ["# DraftSage Local Secrets (gitignored — NEVER commit this file)"]
+        )
+
+    remaining = dict(filtered)
+    updated_lines: list[str] = []
+    for line in lines:
+        matched_key = None
+        for key in list(remaining):
+            if re.match(rf"^\s*{re.escape(key)}\s*=", line):
+                matched_key = key
+                break
+        if matched_key is not None:
+            val = remaining.pop(matched_key).replace("\r", "").replace("\n", "")
+            updated_lines.append(f"{matched_key}={val}")
+        else:
+            updated_lines.append(line)
+
+    for key, val in remaining.items():
+        clean_val = val.replace("\r", "").replace("\n", "")
+        updated_lines.append(f"{key}={clean_val}")
+
+    path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path

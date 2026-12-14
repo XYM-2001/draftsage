@@ -28,8 +28,11 @@ from draftsage.compliance.policy import RIOT_LEGAL_DISCLAIMER
 from draftsage.config import (
     AppConfig,
     SecretStore,
+    bundle_root,
+    default_data_dir,
     load_config,
     save_config,
+    save_secrets_to_env,
 )
 from draftsage.llm.router import LLMRouter
 from draftsage.llm.schemas import DraftRecommendationResponse, FailoverEvent
@@ -86,7 +89,7 @@ class AppStateContainer:
         self.config = config or load_config()
         self.secrets = secrets or SecretStore()
         self.ws_manager = ConnectionManager()
-        self.cache = SqliteCache(cache_path or Path(self.config.data_dir) / "cache.db")
+        self.cache = SqliteCache(cache_path or default_data_dir(self.config.data_dir) / "cache.db")
         self.ddragon = DataDragonService(cache=self.cache)
         self.riot = RiotApiClient(self.secrets, self.ddragon, cache=self.cache)
         self.opgg = OpggMcpClient(
@@ -195,6 +198,7 @@ class ConfigUpdateRequest(BaseModel):
     notifications: dict[str, Any] | None = None
     secrets: dict[str, str] | None = None
     persist: bool = True
+    persist_secrets: bool = True
 
 
 class RecommendRequest(BaseModel):
@@ -334,10 +338,14 @@ def create_app(
         state.config = AppConfig.model_validate(merged)
         state.config.riot.region = state.config.riot.resolved_region()
 
+        saved_secrets: dict[str, str] = {}
         if req.secrets:
             for env_key in ("RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"):
                 if env_key in req.secrets and req.secrets[env_key] is not None:
-                    state.secrets.set_runtime(env_key, req.secrets[env_key])
+                    val = req.secrets[env_key].strip()
+                    state.secrets.set_runtime(env_key, val)
+                    if val:
+                        saved_secrets[env_key] = val
 
         state.opgg.mcp_url = state.config.opgg.mcp_url
         state.opgg.tier = state.config.opgg.tier
@@ -351,6 +359,11 @@ def create_app(
                 save_config(state.config)
             except OSError as exc:
                 logger.warning("Could not persist config.yaml: %s", exc)
+            if req.persist_secrets and saved_secrets:
+                try:
+                    save_secrets_to_env(saved_secrets)
+                except OSError as exc:
+                    logger.warning("Could not persist secrets to local .env: %s", exc)
 
         statuses = await state.router.get_provider_statuses()
         await state.ws_manager.broadcast(
@@ -696,8 +709,10 @@ def create_app(
         except WebSocketDisconnect:
             state.ws_manager.disconnect(websocket)
 
-    # Serve compiled React/Vite frontend if present (single-command production mode)
-    dist_dir = Path(__file__).resolve().parents[3] / "frontend" / "dist"
+    # Serve compiled React/Vite frontend if present (works in both source & frozen .exe mode)
+    dist_dir = bundle_root() / "frontend" / "dist"
+    if not dist_dir.is_dir():
+        dist_dir = Path(__file__).resolve().parents[3] / "frontend" / "dist"
     if dist_dir.is_dir():
         assets_dir = dist_dir / "assets"
         if assets_dir.is_dir():

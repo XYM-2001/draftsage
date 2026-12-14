@@ -120,3 +120,26 @@ def test_opgg_meta_leaderboard_and_interactive_board_editing(tmp_path):
         assert ban_add.status_code == 200
         rec_names = [r["champion_name"] for r in ban_add.json()["latest_recommendation"]["recommendations"]]
         assert "Malphite" not in rec_names
+
+
+def test_save_secrets_to_env_preserves_comments_and_filters_allowed_keys(tmp_path):
+    from draftsage.config import save_secrets_to_env
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("# Keep comment\nGEMINI_API_KEY=\nDRAFTSAGE_PORT=8765\n", encoding="utf-8")
+
+    save_secrets_to_env(
+        {
+            "GEMINI_API_KEY": "test-gemini-value",
+            "RIOT_API_KEY": "test-riot-value",
+            "DISALLOWED_VAR": "should-not-be-written",
+        },
+        env_path=env_file,
+    )
+    content = env_file.read_text(encoding="utf-8")
+    assert "# Keep comment" in content
+    assert "DRAFTSAGE_PORT=8765" in content
+    assert "GEMINI_API_KEY=test-gemini-value" in content
+    assert "RIOT_API_KEY=test-riot-value" in content
+    assert "DISALLOWED_VAR" not in content
+

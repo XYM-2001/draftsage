@@ -25,6 +25,7 @@ import { ChampionPortrait } from "./components/ChampionPortrait";
 import { ComplianceModal } from "./components/ComplianceModal";
 import { OpggMetaView } from "./components/OpggMetaView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { SetupWizardModal } from "./components/SetupWizardModal";
 import { TeamRail } from "./components/TeamRail";
 import { api, buildWsUrl, playTurnChime, sendDesktopTurnNotification } from "./lib/api";
 import type {
@@ -115,6 +116,7 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string>("");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [complianceReport, setComplianceReport] = useState<ComplianceAuditReport | null>(null);
   const [loadingCompliance, setLoadingCompliance] = useState(false);
@@ -484,6 +486,7 @@ export default function App() {
         if (e.key === "Escape") {
           setPickerTarget(null);
           setSettingsOpen(false);
+          setWizardOpen(false);
           setComplianceOpen(false);
         }
         return;
@@ -493,6 +496,7 @@ export default function App() {
       if (e.key === "Escape") {
         setPickerTarget(null);
         setSettingsOpen(false);
+        setWizardOpen(false);
         setComplianceOpen(false);
       } else if (e.key === "r" || e.key === "R") {
         e.preventDefault();
@@ -644,6 +648,15 @@ export default function App() {
             aria-label="Toggle audio alerts"
           >
             {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+          </button>
+
+          <button
+            id="open-wizard-btn"
+            className="btn"
+            onClick={() => setWizardOpen(true)}
+            title="Guided 3-step setup for AI failover, Riot ID, and turn alerts"
+          >
+            <Sparkles size={14} /> Quick Setup
           </button>
 
           <button id="open-settings-btn" className="btn" onClick={() => setSettingsOpen(true)}>
@@ -1326,6 +1339,18 @@ export default function App() {
           onSaveConfig={handleSaveConfig}
           onSyncRiot={handleSyncRiot}
           onResetProviders={handleResetProviders}
+        />
+      )}
+
+      {/* Guided 3-Step Quick Setup Wizard */}
+      {wizardOpen && config && (
+        <SetupWizardModal
+          config={config}
+          secretsStatus={secretsStatus}
+          providers={providers}
+          onSaveConfig={handleSaveConfig}
+          onSyncRiot={handleSyncRiot}
+          onClose={() => setWizardOpen(false)}
         />
       )}
 

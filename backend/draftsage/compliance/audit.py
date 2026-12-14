@@ -131,7 +131,12 @@ def _iter_source_files(root: Path) -> Iterable[Path]:
 
 def run_compliance_audit(repo_root: Path | None = None) -> ComplianceAuditReport:
     """Execute the full suite of static and runtime Riot Games compliance checks."""
-    root = (repo_root or Path(__file__).resolve().parents[3]).resolve()
+    if repo_root is not None:
+        root = repo_root.resolve()
+    elif getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        root = Path(getattr(sys, "_MEIPASS")).resolve()
+    else:
+        root = Path(__file__).resolve().parents[3].resolve()
     checks: list[ComplianceCheckResult] = []
 
     # 1. Static scans across all backend + frontend source files
@@ -268,11 +273,20 @@ def run_compliance_audit(repo_root: Path | None = None) -> ComplianceAuditReport
     readme_ok = readme_path.exists() and (
         "isn't endorsed by Riot Games" in readme_path.read_text(encoding="utf-8", errors="ignore")
     )
-    frontend_dir = root / "frontend" / "src"
+    frontend_src_dir = root / "frontend" / "src"
+    frontend_dist_dir = root / "frontend" / "dist"
     ui_disclaimer_ok = False
-    if frontend_dir.exists():
-        for ui_file in frontend_dir.rglob("*"):
+    if frontend_src_dir.exists():
+        for ui_file in frontend_src_dir.rglob("*"):
             if ui_file.is_file() and ui_file.suffix in {".ts", ".tsx"}:
+                if "isn't endorsed by Riot Games" in ui_file.read_text(
+                    encoding="utf-8", errors="ignore"
+                ):
+                    ui_disclaimer_ok = True
+                    break
+    elif frontend_dist_dir.exists():
+        for ui_file in frontend_dist_dir.rglob("*"):
+            if ui_file.is_file() and ui_file.suffix in {".js", ".html"}:
                 if "isn't endorsed by Riot Games" in ui_file.read_text(
                     encoding="utf-8", errors="ignore"
                 ):

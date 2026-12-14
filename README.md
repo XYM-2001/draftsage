@@ -67,57 +67,51 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Quick Start (Zero Virtual Environment Required)
 
-### 1. Install Backend & Build Frontend
+### Option 1 — Download Standalone App *(Easiest · Zero Setup)*
 
-```bash
-# Requires Python 3.11+ and Node.js 20+
-python3 -m venv .venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
+No Python, no Node.js, and no terminal required:
 
-# Optional: install Google Antigravity Python SDK
-# pip install -e ".[antigravity]"
+1. Download the latest executable from [**GitHub Releases**](https://github.com/XYM-2001/draftsage/releases/latest):
+   - **Windows**: `DraftSage-windows-x64.exe`
+   - **macOS (Apple Silicon)**: `DraftSage-macos-arm64.zip`
+   - **Linux**: `DraftSage-linux-x64.tar.gz`
+2. **Double-click `DraftSage.exe`** (or run `./DraftSage`) — it automatically launches and opens the War-Room UI at `http://127.0.0.1:8765`.
+3. Click **Quick Setup** in the top bar to optionally enter your Gemini API key or Riot ID/API key (saved privately to a local `.env` beside the app so you never need to re-enter them).
 
-# Build the React/TypeScript War-Room UI
-cd frontend
-npm install
-npm run build
-cd ..
-```
+---
 
-### 2. Configure Credentials *(Optional for Simulator Mode)*
-
-Copy `.env.example` to `.env` (`.env` and `config.yaml` are gitignored — never commit secrets):
+### Option 2 — One-Click Launch From Source *(No Manual `venv` Activation)*
 
 ```bash
-cp .env.example .env
+git clone https://github.com/XYM-2001/draftsage.git
+cd draftsage
 ```
+
+- **Windows**: Double-click **`start.bat`** (or run `.\start.ps1`)
+- **macOS**: Double-click **`start.command`** in Finder (or run `./start.sh`)
+- **Linux**: Run **`./start.sh`**
+
+On the very first launch, the script automatically creates `.venv`, installs dependencies, builds the React UI, and opens your browser. Every launch after that starts in ~1 second with zero manual virtual environment activation.
+
+> [!TIP]
+> Want to type `draftsage` from **any** terminal without activating a virtual environment?
+> - **macOS / Linux**: `./start.sh --install-command`
+> - **Windows PowerShell**: `.\start.ps1 -InstallCommand`
+
+> [!NOTE]
+> **Build your own `.exe` locally**: Run `pip install pyinstaller && python packaging/build_exe.py` to compile `dist/DraftSage.exe` (Windows) or `dist/DraftSage` (macOS/Linux) directly from source.
+
+---
+
+### Optional Credentials (Configure Inside **Quick Setup** UI or `.env`)
 
 - **Antigravity Quota (Primary)**: Install the official Google Antigravity CLI (`agy`) and sign in once with `agy`. DraftSage invokes the unmodified local binary in headless JSON mode (`--mode plan`) and never reads or extracts credentials.
-- **Gemini API (Automatic Fallback)**: Generate a key in [Google AI Studio](https://aistudio.google.com/app/api-keys) and set `GEMINI_API_KEY` in `.env` or the UI Settings Drawer.
-- **Riot Games API (Personal Mastery & History)**: Obtain a key at the [Riot Developer Portal](https://developer.riotgames.com/) and set `RIOT_API_KEY` + your Riot ID (`GameName#TagLine`).
+- **Gemini API (Automatic Fallback)**: Generate a key in [Google AI Studio](https://aistudio.google.com/app/api-keys) and paste it in **Quick Setup** (or set `GEMINI_API_KEY` in `.env`).
+- **Riot Games API (Optional Personal Mastery Tie-Breaker)**: Obtain a key at the [Riot Developer Portal](https://developer.riotgames.com/) and paste it in **Quick Setup** (which also includes a 1-click **Copy Ready Description** button for Riot Personal Key registration).
 
 See [LLM Routing & Config](./docs/LLM_ROUTING.md) for all YAML and environment options.
-
-### 3. Launch DraftSage
-
-**Single-command mode** (serves API, WebSocket, and built React UI on `http://127.0.0.1:8765`):
-
-```bash
-draftsage
-```
-
-**Development mode with hot reload** (two terminals):
-
-```bash
-# Terminal 1 — FastAPI backend
-uvicorn draftsage.api.app:app --reload --host 127.0.0.1 --port 8765
-
-# Terminal 2 — Vite React frontend
-cd frontend && npm run dev
-```
 
 ---
 

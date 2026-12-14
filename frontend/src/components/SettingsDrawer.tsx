@@ -14,6 +14,7 @@ interface SettingsDrawerProps {
     llm?: Partial<AppConfig["llm"]>;
     notifications?: Partial<AppConfig["notifications"]>;
     secrets?: Record<string, string>;
+    persist_secrets?: boolean;
   }) => Promise<void>;
   onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<void>;
   onResetProviders: () => Promise<void>;
@@ -46,6 +47,7 @@ export function SettingsDrawer({
   const [riotApiKey, setRiotApiKey] = useState("");
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [openaiApiKey, setOpenaiApiKey] = useState("");
+  const [persistSecrets, setPersistSecrets] = useState(true);
 
   const [order, setOrder] = useState<string[]>([...config.llm.provider_order]);
   const [providerConfigs, setProviderConfigs] = useState(() => ({ ...config.llm.providers }));
@@ -122,11 +124,16 @@ export function SettingsDrawer({
           browser_notifications: desktopNotifs,
         },
         secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
+        persist_secrets: persistSecrets,
       });
       setRiotApiKey("");
       setGeminiApiKey("");
       setOpenaiApiKey("");
-      setFeedback("Configuration saved.");
+      setFeedback(
+        persistSecrets && Object.keys(secrets).length > 0
+          ? "Configuration and local API keys saved to .env."
+          : "Configuration saved."
+      );
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : "Failed to save settings.");
     } finally {
@@ -139,7 +146,10 @@ export function SettingsDrawer({
     setFeedback("");
     try {
       if (riotApiKey.trim()) {
-        await onSaveConfig({ secrets: { RIOT_API_KEY: riotApiKey.trim() } });
+        await onSaveConfig({
+          secrets: { RIOT_API_KEY: riotApiKey.trim() },
+          persist_secrets: persistSecrets,
+        });
         setRiotApiKey("");
       }
       await onSyncRiot(gameName, tagLine, platform, role);
@@ -219,7 +229,7 @@ export function SettingsDrawer({
 
             <div className="field">
               <label htmlFor="riot-api-key">
-                Riot API Key {secretsStatus.riot_api_key_configured ? "(Configured in runtime)" : "(Optional for Demo Mode)"}
+                Riot API Key {secretsStatus.riot_api_key_configured ? "(Saved)" : "(Optional for Demo Mode)"}
               </label>
               <input
                 id="riot-api-key"
@@ -229,9 +239,18 @@ export function SettingsDrawer({
                 placeholder={secretsStatus.riot_api_key_configured ? "•••••••• (leave blank to keep)" : "RGAPI-..."}
               />
               <span className="field-hint">
-                Stored in local runtime memory only — never written to git. Get yours at developer.riotgames.com.
+                Saved only to your private local .env file (gitignored) — never committed or shared. Get yours at developer.riotgames.com.
               </span>
             </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-secondary)" }}>
+              <input
+                type="checkbox"
+                checked={persistSecrets}
+                onChange={(e) => setPersistSecrets(e.target.checked)}
+              />
+              Remember entered API keys locally in gitignored <code>.env</code> across restarts
+            </label>
 
             <div>
               <button id="sync-riot-btn" className="btn" onClick={handleSync} disabled={syncing}>

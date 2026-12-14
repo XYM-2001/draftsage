@@ -171,11 +171,15 @@ draftsage/
 │   │   ├── OpggMetaView.tsx          # Live OP.GG Win-Rate Meta leaderboard tab
 │   │   ├── ChampionPortrait.tsx      # Resilient Data Dragon square portrait with fallback initials
 │   │   ├── SettingsDrawer.tsx        # Riot ID sync, OP.GG priority, LLM chain & notification drawer
+│   │   ├── SetupWizardModal.tsx      # Guided 3-step setup wizard with local .env persistence
 │   │   └── ComplianceModal.tsx       # Live 12/12 Riot Compliance Audit viewer
 │   └── styles/                       # Vanilla CSS design tokens (tokens.css) & war-room styles (app.css)
+├── packaging/                        # PyInstaller spec, icon & build_exe.py for standalone DraftSage.exe
+├── start.bat / start.ps1             # Windows one-click launchers (zero manual venv activation)
+├── start.sh / start.command          # macOS & Linux one-click launchers (Finder double-click ready)
 ├── docs/                             # Detailed Architecture, Features, LLM Routing & API docs
 ├── tests/                            # Pytest suite (compliance, failover router, LCU/agent, API)
-└── .github/workflows/ci.yml          # Automated Compliance Audit + pytest + Vite TypeScript CI
+└── .github/workflows/                # CI compliance/tests (ci.yml) + standalone .exe Release builder (release.yml)
 ```
 
 ---
