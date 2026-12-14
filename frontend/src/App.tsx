@@ -443,16 +443,23 @@ export default function App() {
   };
 
   const handleSaveConfig = async (patch: Parameters<typeof api.updateConfig>[0]) => {
+    const prevOpgg = config?.opgg;
     const res = await api.updateConfig(patch);
     setConfig(res.config);
     setSecretsStatus(res.secrets_status);
     setProviders(res.providers);
     setSoundEnabled(res.config.notifications.sound_alerts);
     setDesktopNotifsEnabled(res.config.notifications.browser_notifications);
-    pushToast("Settings updated", "success");
-    // Refresh recommendations immediately if OP.GG ranking priority changed
-    if (patch.opgg) {
-      await handleRefreshAdvice();
+    pushToast("Settings saved locally", "success");
+
+    const opggChanged =
+      Boolean(patch.opgg) &&
+      (!prevOpgg ||
+        prevOpgg.ranking_priority !== res.config.opgg.ranking_priority ||
+        prevOpgg.min_pick_rate !== res.config.opgg.min_pick_rate ||
+        prevOpgg.tier !== res.config.opgg.tier);
+    if (opggChanged) {
+      void handleRefreshAdvice();
     }
   };
 

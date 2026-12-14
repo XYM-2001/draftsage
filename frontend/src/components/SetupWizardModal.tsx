@@ -108,7 +108,9 @@ export function SetupWizardModal({
 
       await onSaveConfig({
         riot: { game_name: gameName.trim(), tag_line: tagLine.trim(), platform, preferred_role: role },
-        opgg: { ...config.opgg, ranking_priority: "win_rate" },
+        ...(config.opgg.ranking_priority !== "win_rate"
+          ? { opgg: { ranking_priority: "win_rate" } }
+          : {}),
         llm: { ...config.llm, providers: updatedProviders },
         notifications: {
           auto_push_on_turn: autoPush,
@@ -120,13 +122,15 @@ export function SetupWizardModal({
       });
 
       if (gameName.trim() && tagLine.trim() && (riotApiKey.trim() || secretsStatus.riot_api_key_configured)) {
+        setStatusMsg("Settings saved — syncing Riot profile...");
         try {
           await onSyncRiot(gameName.trim(), tagLine.trim(), platform, role);
         } catch (syncErr) {
+          setStatusMsg("");
           setErrorMsg(
             syncErr instanceof Error
-              ? `Saved settings, but Riot sync returned: ${syncErr.message}`
-              : "Saved settings, but Riot sync failed."
+              ? `Settings saved, but Riot sync returned: ${syncErr.message}`
+              : "Settings saved, but Riot sync failed."
           );
           setSaving(false);
           return;
@@ -134,10 +138,10 @@ export function SetupWizardModal({
       }
 
       setStatusMsg("All set! Configuration saved locally.");
-      setTimeout(() => onClose(), 550);
+      setSaving(false);
+      setTimeout(() => onClose(), 350);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Could not save setup configuration.");
-    } finally {
       setSaving(false);
     }
   };
