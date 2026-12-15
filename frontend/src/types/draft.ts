@@ -348,6 +348,139 @@ export interface ComplianceAuditReport {
   checks: ComplianceCheckResult[];
 }
 
+export interface LiveGameState {
+  in_game: boolean;
+  source: "live_client_api" | "champ_select_carryover" | "offline" | string;
+  game_mode: string;
+  normalized_mode: string;
+  is_mayhem: boolean;
+  map_number: number;
+  champion_name: string;
+  champion_key: string;
+  champion_id: number;
+  icon_url: string;
+  level: number;
+  game_time_seconds: number;
+  is_dead: boolean;
+  items: string[];
+  augment_breakpoints: number[];
+  unlocked_augment_slots: number;
+  current_augment_milestone: number;
+  next_augment_level: number | null;
+  can_select_augment_now: boolean;
+}
+
+export type AugmentRarity = "silver" | "gold" | "prismatic" | "unknown";
+
+export interface MayhemCatalogAugment {
+  id: number;
+  name: string;
+  key: string;
+  description: string;
+  icon_url: string;
+  rarity: AugmentRarity | string;
+  tier: number; // True OP.GG scale: 0=S+, 1=S, 2=A, 3=B, 4=C, 5=D
+  grade: string;
+  performance: number;
+  popular: number;
+  strength_score: number;
+  percentile: number;
+}
+
+export interface MayhemAugmentsCatalogResponse {
+  champion_name: string;
+  champion_key: string;
+  champion_id: number;
+  icon_url: string;
+  data_source: string;
+  uses_llm: boolean;
+  rarity_filter: string;
+  total_count: number;
+  filtered_count: number;
+  counts_by_rarity: Record<string, number>;
+  counts_by_grade: Record<string, number>;
+  augments: MayhemCatalogAugment[];
+}
+
+export type MayhemRefreshVerdict =
+  | "LOCK_IN"
+  | "KEEP_OR_FREE_ROLL"
+  | "REFRESH_WEAK_SLOTS"
+  | "REFRESH_ALL"
+  | "PICK_BEST_NO_REFRESH";
+
+export type MayhemSlotAction =
+  | "LOCK_IN"
+  | "KEEP_BACKUP"
+  | "FREE_ROLL"
+  | "REFRESH"
+  | "NO_REFRESH_LEFT";
+
+export interface EvaluatedAugmentOption {
+  rank: number;
+  slot_index: number;
+  query: string;
+  matched: boolean;
+  id: number;
+  name: string;
+  rarity: string;
+  tier: number;
+  grade: string;
+  strength_score: number;
+  percentile: number;
+  pool_rank: number;
+  pool_total: number;
+  popular: number;
+  icon_url: string;
+  description: string;
+  refresh_available: boolean;
+  slot_action: MayhemSlotAction;
+  reason: string;
+}
+
+export interface ChaseTargetAugment {
+  id: number;
+  name: string;
+  rarity: string;
+  tier: number;
+  grade: string;
+  strength_score: number;
+  percentile: number;
+  icon_url: string;
+  description: string;
+}
+
+export interface MayhemAugmentEvaluation {
+  champion_name: string;
+  data_source: string;
+  uses_llm: boolean;
+  engine: string;
+  active_rarity: string;
+  refresh_target_rarity: string;
+  command_line_headliner: boolean;
+  verdict: MayhemRefreshVerdict;
+  should_refresh: boolean;
+  recommended_pick: string;
+  recommended_pick_grade: string;
+  recommended_pick_slot: number;
+  slots_to_refresh: number[];
+  headline: string;
+  detail: string;
+  pool_total: number;
+  pool_remaining: number;
+  better_remaining_count: number;
+  s_plus_remaining_count: number;
+  s_or_better_remaining_count: number;
+  upgrade_probability_pct: number;
+  single_slot_upgrade_pct: number;
+  top_tier_hit_pct: number;
+  s_plus_hit_pct: number;
+  expected_strength_gain: number;
+  ranked_options: EvaluatedAugmentOption[];
+  top_chase_targets: ChaseTargetAugment[];
+  compliance_verified: boolean;
+}
+
 export interface BootstrapPayload {
   app: string;
   version: string;
@@ -361,6 +494,8 @@ export interface BootstrapPayload {
   failover_history: FailoverEvent[];
   player_profile: PlayerProfile | null;
   draft_state: DraftState;
+  live_game?: LiveGameState;
+  suggested_mayhem_champion?: string;
   latest_recommendation: DraftRecommendationResponse | null;
   simulator_scenarios: SimulatorScenario[];
   legal_disclaimer: string;

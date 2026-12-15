@@ -27,6 +27,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChampionPickerModal } from "./components/ChampionPickerModal";
 import { ChampionPortrait } from "./components/ChampionPortrait";
 import { ComplianceModal } from "./components/ComplianceModal";
+import { MayhemInGameView } from "./components/MayhemInGameView";
 import { OpggMetaView } from "./components/OpggMetaView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { SetupWizardModal } from "./components/SetupWizardModal";
@@ -49,6 +50,7 @@ import type {
   DraftSlot,
   DraftState,
   FailoverEvent,
+  LiveGameState,
   OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
@@ -183,6 +185,9 @@ export default function App() {
   const [legalDisclaimer, setLegalDisclaimer] = useState(RIOT_FALLBACK_DISCLAIMER);
 
   // Enhanced UX state
+  const [appView, setAppView] = useState<"draft" | "mayhem_ingame">("draft");
+  const [liveGame, setLiveGame] = useState<LiveGameState | null>(null);
+  const [suggestedMayhemChamp, setSuggestedMayhemChamp] = useState<string>("Jinx");
   const [centerTab, setCenterTab] = useState<"advice" | "opgg_meta">("advice");
   const [recFilter, setRecFilter] = useState<RecFilter>("all");
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
@@ -346,6 +351,15 @@ export default function App() {
         setProviders(data.providers);
         setProfile(data.player_profile);
         setDraft(data.draft_state);
+        if (data.live_game) {
+          setLiveGame(data.live_game);
+          if (data.live_game.in_game && data.live_game.is_mayhem) {
+            setAppView("mayhem_ingame");
+          }
+        }
+        if (data.suggested_mayhem_champion) {
+          setSuggestedMayhemChamp(data.suggested_mayhem_champion);
+        }
         setScenarios(data.simulator_scenarios);
         setChampionCatalog(champsRes.champions);
         setSoundEnabled(data.config.notifications.sound_alerts);
@@ -449,11 +463,31 @@ export default function App() {
             case "draft_state": {
               const nextDraft = msg.payload as DraftState;
               setDraft(nextDraft);
+              const selfChamp = nextDraft.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
+              if (selfChamp) setSuggestedMayhemChamp(selfChamp);
+              if (nextDraft.source === "lcu" && nextDraft.gameflow_phase === "ChampSelect") {
+                setAppView("draft");
+              }
               setRecommendation((prev) =>
                 prev && prev.game_mode && nextDraft.game_mode && prev.game_mode !== nextDraft.game_mode
                   ? null
                   : prev
               );
+              break;
+            }
+            case "live_game_state": {
+              const nextLive = msg.payload as LiveGameState;
+              setLiveGame(nextLive);
+              if (nextLive.in_game && nextLive.champion_name) {
+                setSuggestedMayhemChamp(nextLive.champion_name);
+                if (nextLive.is_mayhem) {
+                  setAppView("mayhem_ingame");
+                  pushToast(
+                    `Live ARAM: Mayhem detected (${nextLive.champion_name}) — In-Game Augment Advisor ready`,
+                    "success"
+                  );
+                }
+              }
               break;
             }
             case "recommendation_loading":
@@ -598,6 +632,7 @@ export default function App() {
 
   const handleScenarioChange = async (scenarioId: string) => {
     const reqId = ++navReqIdRef.current;
+    setAppView("draft");
     setActiveScenario(scenarioId);
     setRecFilter("all");
     setLoadingRec(true);
@@ -606,6 +641,8 @@ export default function App() {
       const res = await api.selectScenario(scenarioId, 0, true);
       if (reqId !== navReqIdRef.current) return;
       setDraft(res.draft_state);
+      const selfChamp = res.draft_state.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
+      if (selfChamp) setSuggestedMayhemChamp(selfChamp);
       if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
     } catch (err) {
       if (reqId !== navReqIdRef.current) return;
@@ -638,6 +675,7 @@ export default function App() {
 
   const handleReturnToLive = useCallback(async () => {
     const reqId = ++navReqIdRef.current;
+    setAppView("draft");
     setRecFilter("all");
     setLoadingRec(true);
     setErrorMsg("");
@@ -661,6 +699,12 @@ export default function App() {
       if (reqId === navReqIdRef.current) setLoadingRec(false);
     }
   }, [applyRestRecommendation, pushToast]);
+
+  const handleOpenMayhemInGame = useCallback(() => {
+    const selfChamp = draft?.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
+    if (selfChamp) setSuggestedMayhemChamp(selfChamp);
+    setAppView("mayhem_ingame");
+  }, [draft]);
 
   const handleQuickRoleSwitch = async (role: RoleName) => {
     const reqId = ++navReqIdRef.current;
@@ -1061,7 +1105,9 @@ export default function App() {
         <nav className="mode-nav-group" aria-label="Mode Switcher">
           <button
             type="button"
-            className={`mode-nav-btn ${!inSimulator ? "mode-nav-btn--active mode-nav-btn--live" : ""}`}
+            className={`mode-nav-btn ${
+              appView === "draft" && !inSimulator ? "mode-nav-btn--active mode-nav-btn--live" : ""
+            }`}
             onClick={handleReturnToLive}
             disabled={loadingRec}
             title={
@@ -1075,7 +1121,9 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`mode-nav-btn ${inSimulator && !isAramMode ? "mode-nav-btn--active" : ""}`}
+            className={`mode-nav-btn ${
+              appView === "draft" && inSimulator && !isAramMode ? "mode-nav-btn--active" : ""
+            }`}
             onClick={() =>
               handleScenarioChange(
                 activeScenario.startsWith("aram") ? "bot_guess_enemy_adc" : activeScenario
@@ -1088,7 +1136,11 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`mode-nav-btn ${inSimulator && draft?.game_mode === "aram" ? "mode-nav-btn--active" : ""}`}
+            className={`mode-nav-btn ${
+              appView === "draft" && inSimulator && draft?.game_mode === "aram"
+                ? "mode-nav-btn--active"
+                : ""
+            }`}
             onClick={() => handleScenarioChange("aram_bench_swap")}
             disabled={loadingRec}
             title="Practice Classic ARAM Shared Bench Swaps"
@@ -1097,12 +1149,28 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`mode-nav-btn ${inSimulator && isMayhemMode ? "mode-nav-btn--active mode-nav-btn--mayhem" : ""}`}
+            className={`mode-nav-btn ${
+              appView === "draft" && inSimulator && isMayhemMode
+                ? "mode-nav-btn--active mode-nav-btn--mayhem"
+                : ""
+            }`}
             onClick={() => handleScenarioChange("aram_mayhem_augments")}
             disabled={loadingRec}
             title="Practice ARAM: Mayhem Bench & Target Augments"
           >
             Mayhem
+          </button>
+          <button
+            id="nav-mayhem-ingame-btn"
+            type="button"
+            className={`mode-nav-btn ${
+              appView === "mayhem_ingame" ? "mode-nav-btn--active mode-nav-btn--mayhem" : ""
+            }`}
+            onClick={handleOpenMayhemInGame}
+            title="In-Game ARAM: Mayhem Live OP.GG Augment & Refresh Advisor (Zero-LLM)"
+          >
+            {liveGame?.in_game && <span className="status-dot" />}
+            In-Game Augments
           </button>
         </nav>
 
@@ -1185,7 +1253,18 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main 3-Column Draft War Room */}
+      {appView === "mayhem_ingame" ? (
+        <main className="mayhem-shell">
+          <MayhemInGameView
+            liveGame={liveGame}
+            suggestedChampion={suggestedMayhemChamp}
+            championCatalog={championCatalog}
+            onLiveGameUpdate={setLiveGame}
+            onToast={pushToast}
+          />
+        </main>
+      ) : (
+      /* Main 3-Column Draft War Room */
       <main className="war-room">
         {/* Left Column: Blue Side (Your Team) */}
         <div className="rail-column">
@@ -1333,6 +1412,17 @@ export default function App() {
                         </button>
                       </>
                     )}
+                    {isMayhemMode && (
+                      <button
+                        id="mayhem-open-ingame-shortcut"
+                        type="button"
+                        className="btn btn--ghost"
+                        onClick={handleOpenMayhemInGame}
+                        title="Open live OP.GG In-Game Augment & Refresh Advisor (0 AI tokens)"
+                      >
+                        <Sparkles size={13} /> In-Game Augments
+                      </button>
+                    )}
                     <button
                       id="refresh-advice-btn"
                       className="btn btn--primary"
@@ -1353,6 +1443,16 @@ export default function App() {
                       title="Re-check local League of Legends Client status right now"
                     >
                       <RefreshCw size={13} /> Sync Client
+                    </button>
+                    <button
+                      id="open-mayhem-ingame-cta"
+                      className={`btn ${
+                        draft?.gameflow_phase === "InProgress" ? "btn--primary" : "btn--ghost"
+                      }`}
+                      onClick={handleOpenMayhemInGame}
+                      title="Live OP.GG ARAM: Mayhem Augment & Refresh Advisor (Zero-LLM)"
+                    >
+                      <Sparkles size={13} /> In-Game Augments
                     </button>
                     <button
                       id="launch-aram-btn"
@@ -2261,6 +2361,7 @@ export default function App() {
           </section>
         </div>
       </main>
+      )}
 
       {/* Bottom-Right Live Toast Stack */}
       {toasts.length > 0 && (

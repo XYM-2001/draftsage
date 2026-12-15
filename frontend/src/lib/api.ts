@@ -5,6 +5,9 @@ import type {
   ComplianceAuditReport,
   DraftRecommendationResponse,
   DraftState,
+  LiveGameState,
+  MayhemAugmentEvaluation,
+  MayhemAugmentsCatalogResponse,
   OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
@@ -189,6 +192,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
       timeoutMs: 35_000,
+    }),
+
+  getMayhemLiveGame: () =>
+    request<{ live_game: LiveGameState; suggested_champion: string }>("/api/mayhem/live-game", {
+      timeoutMs: 8_000,
+    }),
+
+  getMayhemAugments: (champion: string, rarity = "all", force_refresh = false) => {
+    const params = new URLSearchParams({ champion, rarity });
+    if (force_refresh) params.set("force_refresh", "true");
+    return request<MayhemAugmentsCatalogResponse>(`/api/mayhem/augments?${params.toString()}`, {
+      timeoutMs: 15_000,
+    });
+  },
+
+  evaluateMayhemAugments: (payload: {
+    champion_name: string;
+    offered: string[];
+    rarity?: "auto" | "silver" | "gold" | "prismatic";
+    refreshes_available?: boolean[];
+    already_seen?: string[];
+    command_line_headliner?: boolean;
+    force_refresh?: boolean;
+  }) =>
+    request<MayhemAugmentEvaluation>("/api/mayhem/evaluate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 10_000,
     }),
 
   getComplianceReport: () => request<ComplianceAuditReport>("/api/compliance/report"),

@@ -42,6 +42,14 @@ ALLOWED_LCU_WS_EVENTS: frozenset[str] = frozenset(
     }
 )
 
+# Strict read-only allowlist for Riot's official local Live Client Data API (127.0.0.1:2999).
+# Used ONLY for local active-player champion/level/mode detection in ARAM: Mayhem (zero memory access).
+ALLOWED_LIVE_CLIENT_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "/liveclientdata/allgamedata",
+    }
+)
+
 # Riot policy prohibits displaying custom match histories without RSO opt-in,
 # Arena Augment win rates, Brawl mode data, or League Classic aggregated data.
 EXCLUDED_QUEUE_IDS: frozenset[int] = frozenset(

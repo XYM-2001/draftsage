@@ -51,6 +51,7 @@ _CORE_CHAMPIONS: tuple[tuple[int, str, str, tuple[str, ...], str, tuple[str, ...
     (150, "Gnar", "Gnar", ("TOP",), "AD", ("engage", "teamfight", "blind_safe")),
     (126, "Jayce", "Jayce", ("TOP", "MIDDLE"), "AD", ("poke", "early", "flex")),
     (799, "Ambessa", "Ambessa", ("TOP", "JUNGLE"), "AD", ("diver", "skirmisher", "teamfight")),
+    (62, "MonkeyKing", "Wukong", ("TOP", "JUNGLE"), "AD", ("bruiser", "engage", "teamfight")),
     # JUNGLE
     (64, "LeeSin", "Lee Sin", ("JUNGLE",), "AD", ("early", "playmaker", "diver")),
     (254, "Vi", "Vi", ("JUNGLE",), "AD", ("engage", "pick", "frontline")),

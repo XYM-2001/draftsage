@@ -811,10 +811,11 @@ class StatisticalFallbackProvider(LLMProvider):
             rec_augments: list[AramAugmentRecommendation] = []
             mayhem_bonus = 0.0
             if is_mayhem and raw_augments:
+                tier_to_grade = {0: "S+", 1: "S", 2: "A", 3: "B", 4: "C", 5: "D"}
                 for aug in raw_augments[:4]:
-                    a_tier = int(aug.get("tier", 3) or 3)
-                    a_perf = float(aug.get("performance", 0.0) or 0.0)
-                    grade = "S+" if (a_tier >= 5 or a_perf >= 78.0) else ("S" if (a_tier >= 4 or a_perf >= 70.0) else "A")
+                    raw_t = aug.get("tier")
+                    a_tier = int(raw_t) if raw_t is not None else 2
+                    grade = tier_to_grade.get(max(0, min(5, a_tier)), "B")
                     rec_augments.append(
                         AramAugmentRecommendation(
                             id=int(aug.get("id", 0) or 0),

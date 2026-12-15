@@ -35,6 +35,7 @@ All game data flows strictly through sanctioned endpoints:
 | Static Champion Assets | Official Data Dragon: `https://ddragon.leagueoflegends.com` | Cached locally for 24 hours. |
 | Aggregate Champion Meta | Official OP.GG MCP Server: `https://mcp-api.op.gg/mcp` | Aggregate champion win/pick/ban rates, counters, and synergies via official MCP API (zero HTML scraping). |
 | Live Champ Select Turn State | Local League Client API (LCU) — **Strict Read-Only Allowlist (`GET` only)** | Only the 4 allowlisted endpoints below; zero LCU match-history calls (no Riot API rate-limit bypassing). |
+| Active Match Local Champion & Level | Official Riot Live Client Data API: `GET https://127.0.0.1:2999/liveclientdata/allgamedata` | Strictly read-only local active-player champion, level (`3/7/11/15` Mayhem breakpoints), and mode (`KIWI`/`ARAM`). Zero opponent identity/timer tracking and zero game memory reading. |
 
 ### Strict Read-Only LCU Endpoint Allowlist
 

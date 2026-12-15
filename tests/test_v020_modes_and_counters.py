@@ -407,10 +407,13 @@ async def test_aram_bench_swap_and_mayhem_augments_strict_compliance():
     )
     assert violations == []
 
-    # Verify AramAugmentInfo.grade property tiers (tier 5 / perf >= 78 -> S+, tier 4 -> S, tier 3 -> A)
-    assert AramAugmentInfo(id=1, name="Jeweled Gauntlet", tier=5, performance=82.0).grade == "S+"
-    assert AramAugmentInfo(id=2, name="Infernal Conduit", tier=4, performance=72.0).grade == "S"
-    assert AramAugmentInfo(id=3, name="Executioner", tier=3, performance=62.0).grade == "A"
+    # Verify AramAugmentInfo.grade property tiers (true OP.GG scale: 0=S+, 1=S, 2=A, 3=B, 4=C, 5=D)
+    assert AramAugmentInfo(id=1, name="Jeweled Gauntlet", tier=0, performance=88.0).grade == "S+"
+    assert AramAugmentInfo(id=2, name="Infernal Conduit", tier=1, performance=80.0).grade == "S"
+    assert AramAugmentInfo(id=3, name="Executioner", tier=2, performance=72.0).grade == "A"
+    assert AramAugmentInfo(id=4, name="Tickle Monster", tier=3, performance=64.0).grade == "B"
+    assert AramAugmentInfo(id=5, name="Bread And Jam", tier=4, performance=55.0).grade == "C"
+    assert AramAugmentInfo(id=6, name="Pat On The Back", tier=5, performance=45.0).grade == "D"
 
 
 def test_api_bench_editing_and_aram_mayhem_opgg_meta(tmp_path):

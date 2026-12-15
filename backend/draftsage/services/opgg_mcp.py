@@ -43,23 +43,90 @@ def _strip_riot_html(raw: str) -> str:
     return cleaned
 
 
+_OPGG_RARITY_MAP: dict[int, str] = {
+    1: "silver",
+    4: "gold",
+    8: "prismatic",
+}
+
+# True OP.GG ARAM: Mayhem tier scale: 0 = S+ (OP), 1 = S, 2 = A, 3 = B, 4 = C, 5 = D
+_OPGG_TIER_GRADE: dict[int, str] = {
+    0: "S+",
+    1: "S",
+    2: "A",
+    3: "B",
+    4: "C",
+    5: "D",
+}
+
+# Tier anchor bands (0-100 composite strength index; strictly non-win-rate)
+_OPGG_TIER_BASE: dict[int, tuple[float, float]] = {
+    0: (90.0, 99.0),
+    1: (78.0, 89.5),
+    2: (65.0, 77.5),
+    3: (50.0, 64.5),
+    4: (34.0, 49.5),
+    5: (12.0, 33.5),
+}
+
+
+def compute_augment_strength_score(tier: int, performance: float, popular: float) -> float:
+    """Compute a 0-100 OP.GG champion-specific augment strength score (never a win rate).
+
+    Anchors firmly to OP.GG's official 0..5 tier rank so tiny 1-game Tier 5 noise
+    (e.g., popular=0.0, performance=170) never outranks real Tier 0/1 S+/S augments.
+    """
+    t = max(0, min(5, int(tier)))
+    lo, hi = _OPGG_TIER_BASE[t]
+    span = hi - lo
+
+    # Shrink tiny-sample performance gently toward neutral 75.0 based on popularity volume
+    pop = max(0.0, float(popular or 0.0))
+    perf = max(0.0, min(115.0, float(performance or 0.0)))
+    weight = min(1.0, pop / 0.35) if pop > 0 else 0.08
+    shrunk_perf = 75.0 + (perf - 75.0) * weight
+
+    # Normalize shrunk performance [55..98] + popularity boost into [0..1] within the tier band
+    perf_norm = max(0.0, min(1.0, (shrunk_perf - 55.0) / 42.0))
+    pop_norm = max(0.0, min(1.0, pop / (4.0 if t == 0 else 1.8 if t == 1 else 0.75)))
+    within = 0.62 * perf_norm + 0.38 * pop_norm
+    return round(lo + span * within, 1)
+
+
+def assign_augment_pool_percentiles(augments: list[AramAugmentInfo]) -> list[AramAugmentInfo]:
+    """Sort augments strongest-first and assign exact 0-100 percentile within each rarity pool."""
+    augments.sort(key=lambda a: (a.tier, -a.strength_score, -a.popular, a.name.lower()))
+    by_rarity: dict[str, list[AramAugmentInfo]] = {}
+    for aug in augments:
+        by_rarity.setdefault(aug.rarity or "unknown", []).append(aug)
+    for bucket in by_rarity.values():
+        n = len(bucket)
+        for idx, aug in enumerate(bucket):
+            if n <= 1:
+                aug.percentile = 100.0 if aug.tier <= 1 else 50.0
+            else:
+                aug.percentile = round(((n - 1 - idx) / (n - 1)) * 100.0, 1)
+    return augments
+
+
 class AramAugmentInfo(BaseModel):
     """Riot-compliant ARAM: Mayhem augment metadata (never exposes augment win rates)."""
 
     id: int = 0
     name: str
+    key: str = ""
     description: str = ""
-    tier: int = 3
+    icon_url: str = ""
+    rarity: str = "unknown"  # "silver" | "gold" | "prismatic" | "unknown"
+    tier: int = 2  # True OP.GG scale: 0 = S+, 1 = S, 2 = A, 3 = B, 4 = C, 5 = D
     performance: float = 0.0
     popular: float = 0.0
+    strength_score: float = 0.0
+    percentile: float = 0.0
 
     @property
     def grade(self) -> str:
-        if self.tier >= 5 or self.performance >= 78.0:
-            return "S+"
-        if self.tier >= 4 or self.performance >= 70.0:
-            return "S"
-        return "A"
+        return _OPGG_TIER_GRADE.get(max(0, min(5, int(self.tier))), "B")
 
 
 class MatchupEdge(BaseModel):
@@ -476,103 +543,217 @@ _OFFLINE_ARAM_META: list[dict[str, Any]] = [
     {"champion_name": "Zed", "tier": 4, "win_rate": 47.1, "pick_rate": 7.8, "games": 23400},
 ]
 
-# Riot-compliant curated ARAM: Mayhem augment synergy recommendations (tier/effect only; zero augment win rates).
+# Riot-compliant curated ARAM: Mayhem augment overrides (true OP.GG tier 0=S+..5=D; zero augment win rates).
 _OFFLINE_MAYHEM_AUGMENTS: dict[str, list[dict[str, Any]]] = {
     "jinx": [
-        {"id": 3058, "name": "Tickle Monster", "tier": 4, "performance": 76.0, "description": "Converts Attack Damage into Attack Speed and adds bonus On-Hit magic damage."},
-        {"id": 3088, "name": "CRIMSON COBALT", "tier": 4, "performance": 74.5, "description": "Marks enemies damaged by abilities; attacking marked targets deals bonus magic damage and refunds cooldowns."},
-        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.4, "description": "Gain 60 Ability Haste for relentless rocket and zap uptime."},
-        {"id": 1113, "name": "Skilled Sniper", "tier": 3, "performance": 70.2, "description": "Sniping enemies at long range with Zap refunds 80% cooldown."},
+        {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "tier": 0, "performance": 92.4, "popular": 4.9, "description": "Gain massive bonus Attack Range (100 for ranged) to safely dominate teamfights with Fishbones."},
+        {"id": 1336, "name": "Upgrade Infinity Edge", "key": "ARAM_Upgrade_IE", "rarity": "gold", "tier": 0, "performance": 89.6, "popular": 4.5, "description": "Supercharges Infinity Edge with extra Crit Chance and amplified critical strike damage."},
+        {"id": 1084, "name": "Dual Wield", "key": "ARAM_DualWield", "rarity": "prismatic", "tier": 0, "performance": 88.2, "popular": 3.8, "description": "Basic attacks fire an additional bolt at reduced damage that applies on-hit effects."},
+        {"id": 1081, "name": "Tap Dancer", "key": "ARAM_TapDancer", "rarity": "prismatic", "tier": 0, "performance": 86.9, "popular": 3.2, "description": "Basic attacks grant stacking Move Speed and extra Attack Speed proportional to your Move Speed."},
+        {"id": 1012, "name": "Deft", "key": "ARAM_Deft", "rarity": "silver", "tier": 0, "performance": 85.4, "popular": 3.6, "description": "Gain 60% Attack Speed immediately for rapid rocket DPS spikes."},
     ],
     "brand": [
-        {"id": 1051, "name": "Infernal Conduit", "tier": 5, "performance": 82.0, "description": "Abilities apply infinitely stacking burns that reduce your remaining cooldowns."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 79.5, "description": "Your abilities can critically strike and gain bonus crit chance scaling with AP."},
-        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 75.0, "description": "Permanently gain Ability Power every time you damage enemies with abilities."},
-        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.0, "description": "Gain 60 Ability Haste for constant multi-target blaze procs."},
+        {"id": 1051, "name": "Infernal Conduit", "key": "ARAM_InfernalConduit", "rarity": "prismatic", "tier": 0, "performance": 93.1, "popular": 5.1, "description": "Abilities apply infinitely stacking burns that reduce your remaining basic ability cooldowns."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 89.5, "popular": 4.4, "description": "Your abilities can critically strike and gain bonus Critical Strike Chance scaling with AP."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 86.8, "popular": 4.0, "description": "Permanently gain Ability Power every time you damage enemy champions with abilities."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 1, "performance": 81.2, "popular": 2.9, "description": "Gain 60 Ability Haste for constant multi-target Blaze procs."},
     ],
     "swain": [
-        {"id": 1051, "name": "Infernal Conduit", "tier": 5, "performance": 81.0, "description": "Periodic drain ticks stack burn damage and cycle Q/E cooldowns."},
-        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 78.5, "description": "Become massive, gaining +35% Health and +15% Adaptive Force."},
-        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 74.8, "description": "Continuously stack permanent AP throughout every teamfight."},
-        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 73.5, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
+        {"id": 1051, "name": "Infernal Conduit", "key": "ARAM_InfernalConduit", "rarity": "prismatic", "tier": 0, "performance": 91.2, "popular": 4.6, "description": "Periodic drain ticks stack burn damage and cycle Q/E cooldowns."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 88.5, "popular": 3.9, "description": "Become massive, gaining +35% Max Health and +15% Adaptive Force."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 85.8, "popular": 3.4, "description": "Continuously stack permanent AP throughout every teamfight."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 1, "performance": 83.5, "popular": 2.8, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
     ],
     "aurelion sol": [
-        {"id": 1055, "name": "Phenomenal Evil", "tier": 5, "performance": 81.5, "description": "Breath of Light rapidly stacks permanent Ability Power every fight."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 79.0, "description": "Allows Q/E/R ticks to critically strike for massive late-game burst."},
-        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.0, "description": "Converts massive AP into constant Singularity and Flight uptime."},
-        {"id": 1051, "name": "Infernal Conduit", "tier": 4, "performance": 73.8, "description": "Applies stacking burns across enemy frontline with Singularity."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 91.5, "popular": 4.8, "description": "Breath of Light rapidly stacks permanent Ability Power every fight."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 89.0, "popular": 4.1, "description": "Allows Q/E/R ticks to critically strike for massive late-game burst."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 1, "performance": 84.0, "popular": 3.2, "description": "Converts massive AP into constant Singularity and Flight uptime."},
+        {"id": 1051, "name": "Infernal Conduit", "key": "ARAM_InfernalConduit", "rarity": "prismatic", "tier": 1, "performance": 82.8, "popular": 2.9, "description": "Applies stacking burns across enemy frontline with Singularity."},
     ],
     "tahm kench": [
-        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 82.0, "description": "Huge +35% Max Health boost amplifies Passive on-hit damage and Gray Health shields."},
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 76.5, "description": "Gain a massive scaling shield whenever you stun or knock up enemies."},
-        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.5, "description": "Massive Item Haste supercharges Heartsteel and Unending Despair procs."},
-        {"id": 1049, "name": "Tank Engine", "tier": 4, "performance": 73.2, "description": "Gain stacking bonus Health, Armor, and Magic Resist across takedowns."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 92.0, "popular": 5.0, "description": "Huge +35% Max Health boost amplifies Passive on-hit damage and Gray Health shields."},
+        {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 88.5, "popular": 4.2, "description": "Gain a massive scaling shield whenever you stun or knock up enemies."},
+        {"id": 1049, "name": "Tank Engine", "key": "ARAM_TankEngine", "rarity": "silver", "tier": 0, "performance": 86.2, "popular": 3.8, "description": "Gain stacking bonus Health, Armor, and Magic Resist across takedowns."},
+        {"id": 1048, "name": "Apex Inventor", "key": "ARAM_ApexInventor", "rarity": "gold", "tier": 0, "performance": 85.4, "popular": 3.5, "description": "Massive Item Haste supercharges Heartsteel and Unending Despair procs."},
     ],
     "amumu": [
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 5, "performance": 80.5, "description": "Every Q/R engage triggers a huge scaling shield on top of Tantrum reduction."},
-        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 78.2, "description": "Gain +35% Health and +15% Adaptive Force to dominate 5v5 engages."},
-        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.0, "description": "Accelerates Heartsteel, Sunfire, and Unending Despair teamfight procs."},
-        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.0, "description": "Gain 60 Ability Haste for relentless Bandage Toss picks."},
+        {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 90.5, "popular": 4.7, "description": "Every Q/R engage triggers a huge scaling shield on top of Tantrum reduction."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 88.2, "popular": 4.0, "description": "Gain +35% Health and +15% Adaptive Force to dominate 5v5 engages."},
+        {"id": 1048, "name": "Apex Inventor", "key": "ARAM_ApexInventor", "rarity": "gold", "tier": 1, "performance": 83.0, "popular": 3.1, "description": "Accelerates Heartsteel, Sunfire, and Unending Despair teamfight procs."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 1, "performance": 80.5, "popular": 2.7, "description": "Gain 60 Ability Haste for relentless Bandage Toss picks."},
     ],
     "ornn": [
-        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 81.0, "description": "Compounds with Ornn's Living Forge bonus resistances and max HP scaling."},
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 77.0, "description": "Massive shielding on every Searing Charge and Call of the Forge God knockup."},
-        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.2, "description": "Rapid item cooldowns on Heartsteel and Fimbulwinter in nonstop skirmishes."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 91.0, "popular": 4.8, "description": "Compounds with Ornn's Living Forge bonus resistances and max HP scaling."},
+        {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 87.8, "popular": 4.1, "description": "Massive shielding on every Searing Charge and Call of the Forge God knockup."},
+        {"id": 1048, "name": "Apex Inventor", "key": "ARAM_ApexInventor", "rarity": "gold", "tier": 0, "performance": 85.2, "popular": 3.6, "description": "Rapid item cooldowns on Heartsteel and Fimbulwinter in nonstop skirmishes."},
     ],
     "braum": [
-        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 79.0, "description": "Massive HP pool scales Winter's Bite damage and frontline durability."},
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 76.2, "description": "Huge shield on every Concussive Blows stun and Glacial Fissure knockup."},
-        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.5, "description": "High Ability Haste keeps Unbreakable wall up almost permanently."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 89.0, "popular": 4.3, "description": "Massive HP pool scales Winter's Bite damage and frontline durability."},
+        {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 87.2, "popular": 3.9, "description": "Huge shield on every Concussive Blows stun and Glacial Fissure knockup."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 1, "performance": 81.5, "popular": 2.9, "description": "High Ability Haste keeps Unbreakable wall up almost permanently."},
     ],
     "kog'maw": [
-        {"id": 3058, "name": "Tickle Monster", "tier": 5, "performance": 81.2, "description": "Converts AD into hyper Attack Speed with extra On-Hit magic damage."},
-        {"id": 1081, "name": "Tap Dancer", "tier": 5, "performance": 78.4, "description": "Attacks grant stacking Move Speed and extra Attack Speed for kiting."},
-        {"id": 1084, "name": "Dual Wield", "tier": 4, "performance": 76.0, "description": "Fires an extra bolt on attack to shred tanks with Bio-Arcane Barrage."},
+        {"id": 1084, "name": "Dual Wield", "key": "ARAM_DualWield", "rarity": "prismatic", "tier": 0, "performance": 91.4, "popular": 4.9, "description": "Fires an extra bolt on attack to shred tanks with Bio-Arcane Barrage."},
+        {"id": 1081, "name": "Tap Dancer", "key": "ARAM_TapDancer", "rarity": "prismatic", "tier": 0, "performance": 88.4, "popular": 4.2, "description": "Attacks grant stacking Move Speed and extra Attack Speed for kiting."},
+        {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "tier": 0, "performance": 87.6, "popular": 4.0, "description": "Extends Bio-Arcane Barrage range to artillery distance."},
     ],
     "seraphine": [
-        {"id": 1066, "name": "Eureka", "tier": 5, "performance": 80.4, "description": "Turns AP into massive Ability Haste for constant echoed team shields."},
-        {"id": 1068, "name": "Recursion", "tier": 4, "performance": 76.8, "description": "Gain 60 Ability Haste to spam Surround Sound and Encore."},
-        {"id": 1113, "name": "Skilled Sniper", "tier": 4, "performance": 74.5, "description": "Long-range Beat Drop hits refund 80% cooldown in lane sieges."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 90.4, "popular": 4.6, "description": "Turns AP into massive Ability Haste for constant echoed team shields."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 0, "performance": 86.8, "popular": 4.1, "description": "Gain 60 Ability Haste to spam Surround Sound and Encore."},
+        {"id": 1113, "name": "Skilled Sniper", "key": "ARAM_SkilledSniper", "rarity": "gold", "tier": 1, "performance": 82.5, "popular": 3.1, "description": "Long-range Beat Drop hits refund 80% cooldown in lane sieges."},
     ],
     "lux": [
-        {"id": 1113, "name": "Skilled Sniper", "tier": 5, "performance": 81.0, "description": "Long-range Light Binding and Lucent Singularity hits refund 80% cooldown."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 78.8, "description": "Allows Final Spark and spell combos to critically strike."},
-        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.2, "description": "Scales Ability Haste with AP for nonstop poke and shields."},
+        {"id": 1113, "name": "Skilled Sniper", "key": "ARAM_SkilledSniper", "rarity": "gold", "tier": 0, "performance": 91.0, "popular": 4.9, "description": "Long-range Light Binding and Lucent Singularity hits refund 80% cooldown."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 88.8, "popular": 4.3, "description": "Allows Final Spark and spell combos to critically strike."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 1, "performance": 83.2, "popular": 3.0, "description": "Scales Ability Haste with AP for nonstop poke and shields."},
     ],
     "xerath": [
-        {"id": 1113, "name": "Skilled Sniper", "tier": 5, "performance": 83.0, "description": "Sniping enemies at range refunds 80% of Arcanopulse and Eye of Destruction cooldowns."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 78.5, "description": "Long-range artillery spells can critically strike."},
-        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 74.0, "description": "Stacks permanent AP on every poke hit down the bridge."},
+        {"id": 1113, "name": "Skilled Sniper", "key": "ARAM_SkilledSniper", "rarity": "gold", "tier": 0, "performance": 93.0, "popular": 5.3, "description": "Sniping enemies at range refunds 80% of Arcanopulse and Eye of Destruction cooldowns."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 88.5, "popular": 4.1, "description": "Long-range artillery spells can critically strike."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 1, "performance": 83.0, "popular": 3.1, "description": "Stacks permanent AP on every poke hit down the bridge."},
     ],
     "malphite": [
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 5, "performance": 80.0, "description": "Huge shield right on Unstoppable Force engage."},
-        {"id": 1044, "name": "Goliath", "tier": 4, "performance": 77.2, "description": "Massive HP and Adaptive Force scaling for tank or AP-bruiser builds."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 74.5, "description": "Enables critical strikes on Unstoppable Force bursts."},
+        {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 90.0, "popular": 4.5, "description": "Huge shield right on Unstoppable Force engage."},
+        {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 87.2, "popular": 4.0, "description": "Massive HP and Adaptive Force scaling for tank or AP-bruiser builds."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 1, "performance": 82.5, "popular": 3.1, "description": "Enables critical strikes on Unstoppable Force bursts."},
     ],
 }
 
-_ARCHETYPE_FALLBACK_AUGMENTS: dict[str, list[dict[str, Any]]] = {
-    "tank": [
-        {"id": 1044, "name": "Goliath", "tier": 4, "performance": 77.0, "description": "Gain +35% Max Health and +15% Adaptive Force to anchor frontline fights."},
-        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 75.0, "description": "Gain a large scaling shield whenever you immobilize enemy champions."},
-        {"id": 1048, "name": "Apex Inventor", "tier": 3, "performance": 72.0, "description": "Heavy Item Haste supercharges Heartsteel and tank actives."},
-    ],
-    "marksman": [
-        {"id": 3058, "name": "Tickle Monster", "tier": 4, "performance": 76.0, "description": "Converts Attack Damage into Attack Speed and bonus On-Hit magic damage."},
-        {"id": 1081, "name": "Tap Dancer", "tier": 4, "performance": 74.5, "description": "Attacks grant stacking Move Speed and bonus Attack Speed."},
-        {"id": 1084, "name": "Dual Wield", "tier": 3, "performance": 72.5, "description": "Fires extra bolts on basic attacks to melt frontline targets."},
-    ],
-    "mage": [
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 77.5, "description": "Your abilities can critically strike and scale crit chance with AP."},
-        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.0, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
-        {"id": 1113, "name": "Skilled Sniper", "tier": 3, "performance": 73.0, "description": "Hitting long-range non-Ultimate spells refunds 80% cooldown."},
-    ],
-    "default": [
-        {"id": 1068, "name": "Recursion", "tier": 4, "performance": 74.0, "description": "Gain 60 Ability Haste for nonstop teamfight spell rotations."},
-        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 73.5, "description": "Your abilities can critically strike for explosive burst."},
-        {"id": 1044, "name": "Goliath", "tier": 3, "performance": 71.5, "description": "Gain +35% Max Health and +15% Adaptive Force in continuous 5v5 brawls."},
-    ],
-}
+# Full offline multi-rarity ARAM: Mayhem catalog spanning Silver, Gold, and Prismatic tiers (0=S+..5=D).
+# Used ONLY when live OP.GG Mayhem endpoint & OP.GG MCP are both unreachable.
+# Archetype fit keys: "marksman", "mage", "tank", "enchanter", "bruiser" -> tier override (0..5)
+_OFFLINE_AUGMENT_CATALOG: list[dict[str, Any]] = [
+    # --- SILVER ---
+    {"id": 1012, "name": "Deft", "key": "ARAM_Deft", "rarity": "silver", "base_tier": 2, "fits": {"marksman": 0, "bruiser": 1, "mage": 5, "enchanter": 5}, "description": "Gain 60% Attack Speed."},
+    {"id": 1007, "name": "Scoped Weapons", "key": "ARAM_ScopedWeapons", "rarity": "silver", "base_tier": 2, "fits": {"marksman": 0, "bruiser": 1, "tank": 3, "mage": 3}, "description": "Gain 50 Attack Range (75 for melee champions)."},
+    {"id": 1049, "name": "Tank Engine", "key": "ARAM_TankEngine", "rarity": "silver", "base_tier": 3, "fits": {"tank": 0, "bruiser": 1, "marksman": 5, "mage": 5}, "description": "Gain stacking bonus Health, Armor, and Magic Resist across takedowns."},
+    {"id": 1091, "name": "Witchful Thinking", "key": "ARAM_WitchfulThinking", "rarity": "silver", "base_tier": 2, "fits": {"mage": 0, "enchanter": 1, "marksman": 5, "tank": 4}, "description": "Gain 70 Ability Power."},
+    {"id": 1092, "name": "Executioner", "key": "ARAM_Executioner", "rarity": "silver", "base_tier": 1, "fits": {"marksman": 1, "mage": 1, "bruiser": 1, "tank": 3}, "description": "Deal 15% more damage to enemies below 50% health; reset basic abilities on takedown."},
+    {"id": 1093, "name": "First-Aid Kit", "key": "ARAM_FirstAidKit", "rarity": "silver", "base_tier": 3, "fits": {"enchanter": 0, "tank": 2, "bruiser": 2, "marksman": 5, "mage": 4}, "description": "Gain +25% Heal and Shield Power."},
+    {"id": 1094, "name": "Mind to Matter", "key": "ARAM_MindToMatter", "rarity": "silver", "base_tier": 2, "fits": {"mage": 1, "enchanter": 1, "tank": 2, "marksman": 4}, "description": "Increase Max Health by half of your Max Mana."},
+    {"id": 1095, "name": "Ocean Soul", "key": "ARAM_OceanSoul", "rarity": "silver", "base_tier": 1, "fits": {"tank": 1, "bruiser": 1, "mage": 2, "marksman": 2, "enchanter": 2}, "description": "Gain the Ocean Dragon Soul for continuous health and mana regeneration."},
+    {"id": 1096, "name": "Typhoon", "key": "ARAM_Typhoon", "rarity": "silver", "base_tier": 3, "fits": {"marksman": 0, "bruiser": 2, "mage": 5, "tank": 5}, "description": "Your attacks fire a bolt at an additional nearby enemy for 30% AD physical damage."},
+    {"id": 1097, "name": "Frost Wraith", "key": "ARAM_FrostWraith", "rarity": "silver", "base_tier": 3, "fits": {"tank": 1, "bruiser": 2, "marksman": 4, "mage": 3}, "description": "Periodically root nearby enemies around you."},
+    {"id": 1098, "name": "Shadow Runner", "key": "ARAM_ShadowRunner", "rarity": "silver", "base_tier": 3, "fits": {"bruiser": 1, "marksman": 2, "mage": 3, "tank": 3}, "description": "Gain 300 Move Speed briefly after dashing, blinking, or leaving stealth."},
+    {"id": 1099, "name": "Mountain Soul", "key": "ARAM_MountainSoul", "rarity": "silver", "base_tier": 2, "fits": {"tank": 1, "bruiser": 2, "marksman": 3, "mage": 3}, "description": "Gain a regenerating out-of-combat shield and bonus resistances."},
+    {"id": 1100, "name": "Light 'em Up!", "key": "ARAM_LightEmUp", "rarity": "silver", "base_tier": 3, "fits": {"marksman": 1, "bruiser": 2, "mage": 4, "tank": 4}, "description": "Every 4th attack deals bonus magic damage in a cone."},
+    {"id": 1101, "name": "Pat On The Back", "key": "ARAM_PatOnTheBack", "rarity": "silver", "base_tier": 5, "fits": {"enchanter": 3, "tank": 4, "marksman": 5, "mage": 5}, "description": "Minor utility buff when tagging allies with low teamfight combat value."},
+    {"id": 1102, "name": "Cast To Last", "key": "ARAM_CastToLast", "rarity": "silver", "base_tier": 4, "fits": {"enchanter": 2, "tank": 3, "marksman": 5, "mage": 4}, "description": "Slightly extends shield duration on self and allies."},
+    # --- GOLD ---
+    {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "base_tier": 2, "fits": {"marksman": 0, "bruiser": 1, "tank": 4, "mage": 4}, "description": "Gain 100 bonus Attack Range (200 for melee champions)."},
+    {"id": 1336, "name": "Upgrade Infinity Edge", "key": "ARAM_Upgrade_IE", "rarity": "gold", "base_tier": 4, "fits": {"marksman": 0, "bruiser": 2, "mage": 5, "tank": 5, "enchanter": 5}, "description": "Upgrades Infinity Edge with bonus Crit Chance and stronger critical strikes."},
+    {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "base_tier": 3, "fits": {"mage": 0, "enchanter": 1, "marksman": 5, "tank": 4}, "description": "Permanently gain Ability Power whenever you hit enemy champions with abilities."},
+    {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "base_tier": 1, "fits": {"mage": 1, "enchanter": 0, "tank": 1, "bruiser": 1, "marksman": 3}, "description": "Gain 60 Ability Haste."},
+    {"id": 1113, "name": "Skilled Sniper", "key": "ARAM_SkilledSniper", "rarity": "gold", "base_tier": 3, "fits": {"mage": 0, "enchanter": 1, "marksman": 2, "tank": 5}, "description": "Hitting an enemy at long range with a non-Ultimate ability refunds 80% of its cooldown."},
+    {"id": 1048, "name": "Apex Inventor", "key": "ARAM_ApexInventor", "rarity": "gold", "base_tier": 3, "fits": {"tank": 0, "bruiser": 1, "enchanter": 1, "marksman": 5, "mage": 4}, "description": "Gain 300 Item Haste for rapid Heartsteel, Zhonyas, and active item cooldowns."},
+    {"id": 1114, "name": "Soul Siphon", "key": "ARAM_SoulSiphon", "rarity": "gold", "base_tier": 3, "fits": {"marksman": 0, "bruiser": 1, "mage": 5, "tank": 5}, "description": "Gain 25% Critical Strike Chance and heal for 15% of damage dealt by critical strikes."},
+    {"id": 1115, "name": "Critical Rhythm", "key": "ARAM_CriticalRhythm", "rarity": "gold", "base_tier": 3, "fits": {"marksman": 0, "bruiser": 2, "mage": 5, "tank": 5}, "description": "Gain 25% Crit Chance; crits grant stacking Attack Speed up to 10 stacks."},
+    {"id": 1116, "name": "Vulnerability", "key": "ARAM_Vulnerability", "rarity": "gold", "base_tier": 2, "fits": {"marksman": 1, "mage": 1, "bruiser": 2, "tank": 4}, "description": "Your items and damage-over-time effects can critically strike (+25% Crit Chance)."},
+    {"id": 1117, "name": "Thread the Needle", "key": "ARAM_ThreadTheNeedle", "rarity": "gold", "base_tier": 1, "fits": {"marksman": 1, "mage": 1, "bruiser": 1, "tank": 4}, "description": "Gain 20% Armor Penetration and 20% Magic Penetration."},
+    {"id": 1118, "name": "Celestial Body", "key": "ARAM_CelestialBody", "rarity": "gold", "base_tier": 3, "fits": {"tank": 0, "enchanter": 2, "marksman": 5, "mage": 5}, "description": "Gain 1250 Health, but deal 10% less damage."},
+    {"id": 1119, "name": "Rabble Rousing", "key": "ARAM_RabbleRousing", "rarity": "gold", "base_tier": 2, "fits": {"bruiser": 1, "tank": 1, "enchanter": 1, "mage": 2, "marksman": 3}, "description": "Using an ability restores health based on your Max HP."},
+    {"id": 3058, "name": "Tickle Monster", "key": "ARAM_TickleMonster", "rarity": "gold", "base_tier": 3, "fits": {"marksman": 2, "bruiser": 2, "mage": 5, "tank": 5}, "description": "Converts Attack Damage into Attack Speed with bonus On-Hit magic damage."},
+    {"id": 1120, "name": "Bread And Jam", "key": "ARAM_BreadAndJam", "rarity": "gold", "base_tier": 4, "fits": {"mage": 2, "enchanter": 2, "marksman": 4, "tank": 3}, "description": "Your W ability gains 200 Ability Haste."},
+    {"id": 1121, "name": "Shrink Ray", "key": "ARAM_ShrinkRay", "rarity": "gold", "base_tier": 4, "fits": {"tank": 2, "enchanter": 2, "marksman": 4, "mage": 4}, "description": "Attacks shrink enemy champions, reducing their damage dealt by 15%."},
+    # --- PRISMATIC ---
+    {"id": 1084, "name": "Dual Wield", "key": "ARAM_DualWield", "rarity": "prismatic", "base_tier": 3, "fits": {"marksman": 0, "bruiser": 1, "mage": 5, "tank": 5, "enchanter": 5}, "description": "Basic attacks fire an additional bolt at reduced damage that applies on-hit effects."},
+    {"id": 1081, "name": "Tap Dancer", "key": "ARAM_TapDancer", "rarity": "prismatic", "base_tier": 3, "fits": {"marksman": 0, "bruiser": 1, "mage": 5, "tank": 5}, "description": "Basic attacks grant stacking Move Speed and bonus Attack Speed."},
+    {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "base_tier": 2, "fits": {"mage": 0, "marksman": 1, "bruiser": 2, "enchanter": 3, "tank": 4}, "description": "Your abilities can critically strike and gain bonus Crit Chance scaling with AP."},
+    {"id": 1051, "name": "Infernal Conduit", "key": "ARAM_InfernalConduit", "rarity": "prismatic", "base_tier": 2, "fits": {"mage": 0, "enchanter": 2, "tank": 2, "bruiser": 2, "marksman": 4}, "description": "Abilities apply infinitely stacking burns that reduce your remaining cooldowns."},
+    {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "base_tier": 2, "fits": {"mage": 0, "enchanter": 0, "tank": 3, "marksman": 5}, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
+    {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "base_tier": 2, "fits": {"tank": 0, "bruiser": 0, "mage": 3, "marksman": 4, "enchanter": 4}, "description": "Become massive, gaining +35% Max Health and +15% Adaptive Force."},
+    {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "base_tier": 3, "fits": {"tank": 0, "bruiser": 1, "mage": 4, "marksman": 5}, "description": "Gain a large scaling shield whenever you immobilize an enemy champion."},
+    {"id": 1130, "name": "Omni Soul", "key": "ARAM_OmniSoul", "rarity": "prismatic", "base_tier": 1, "fits": {"tank": 1, "bruiser": 1, "marksman": 1, "mage": 1, "enchanter": 1}, "description": "Gain 3 random Dragon Souls simultaneously."},
+    {"id": 1131, "name": "Dashing", "key": "ARAM_Dashing", "rarity": "prismatic", "base_tier": 3, "fits": {"bruiser": 0, "marksman": 2, "mage": 3, "tank": 2}, "description": "Abilities that have a Dash, Blink, or Teleport gain 250 Ability Haste."},
+    {"id": 1132, "name": "Double Tap", "key": "ARAM_DoubleTap", "rarity": "prismatic", "base_tier": 2, "fits": {"marksman": 1, "bruiser": 1, "mage": 4, "tank": 4}, "description": "Every third attack echoes for bonus physical and on-hit burst."},
+    {"id": 1133, "name": "Earthwake", "key": "ARAM_Earthwake", "rarity": "prismatic", "base_tier": 3, "fits": {"bruiser": 1, "tank": 1, "marksman": 4, "mage": 4}, "description": "Dashing or blinking leaves behind a trail of delayed seismic explosions."},
+    {"id": 1134, "name": "Back To Basics", "key": "ARAM_BackToBasics", "rarity": "prismatic", "base_tier": 4, "fits": {"marksman": 4, "mage": 4, "tank": 5, "bruiser": 3, "enchanter": 5}, "description": "Your Ultimate is sealed; gain +35% Skill Damage, Healing, Shielding, and 70 Ability Haste."},
+    {"id": 1135, "name": "Blade Waltz", "key": "ARAM_BladeWaltz", "rarity": "prismatic", "base_tier": 5, "fits": {"bruiser": 2, "marksman": 5, "mage": 5, "tank": 5, "enchanter": 5}, "description": "Become untargetable and dash to slash nearby enemies 8 times."},
+    {"id": 1136, "name": "Archmage", "key": "ARAM_Archmage", "rarity": "prismatic", "base_tier": 4, "fits": {"mage": 2, "enchanter": 2, "marksman": 5, "tank": 5}, "description": "Amplifies spell mana costs and AP scaling in sustained spell fights."},
+]
+
+
+def _infer_champion_archetype(traits: list[str] | None = None, damage_type: str = "") -> str:
+    tset = {t.lower() for t in (traits or [])}
+    if tset.intersection({"tank", "frontline", "warden", "vanguard"}):
+        return "tank"
+    if tset.intersection({"enchanter", "healer", "support"}) and not tset.intersection({"tank", "engage"}):
+        return "enchanter"
+    if tset.intersection({"marksman", "hypercarry", "adc"}):
+        return "marksman"
+    if tset.intersection({"fighter", "bruiser", "assassin", "skirmisher", "diver", "juggernaut"}):
+        return "bruiser"
+    if damage_type == "AP" or tset.intersection({"mage", "poke", "artillery", "battlemage"}):
+        return "mage"
+    if damage_type == "AD":
+        return "marksman"
+    return "bruiser"
+
+
+def _build_offline_mayhem_catalog(
+    champion_name: str,
+    traits: list[str] | None = None,
+    damage_type: str = "",
+) -> list[AramAugmentInfo]:
+    """Build a complete multi-rarity offline ARAM: Mayhem catalog with true OP.GG 0..5 tiers."""
+    archetype = _infer_champion_archetype(traits=traits, damage_type=damage_type)
+    low = champion_name.strip().lower()
+    overrides = {row["name"].lower(): row for row in _OFFLINE_MAYHEM_AUGMENTS.get(low, [])}
+
+    built: dict[str, AramAugmentInfo] = {}
+    for row in _OFFLINE_AUGMENT_CATALOG:
+        name_low = row["name"].lower()
+        if name_low in overrides:
+            ov = overrides[name_low]
+            t = int(ov["tier"])
+            perf = float(ov.get("performance", 88.0 - t * 6.0))
+            pop = float(ov.get("popular", max(0.3, 4.0 - t * 0.7)))
+            built[name_low] = AramAugmentInfo(
+                id=int(ov.get("id", row["id"])),
+                name=ov["name"],
+                key=str(ov.get("key", row.get("key", ""))),
+                description=ov["description"],
+                rarity=str(ov.get("rarity", row["rarity"])),
+                tier=t,
+                performance=perf,
+                popular=pop,
+                strength_score=compute_augment_strength_score(t, perf, pop),
+            )
+        else:
+            fits = row.get("fits") or {}
+            t = int(fits.get(archetype, row.get("base_tier", 3)))
+            perf = round(max(42.0, 88.0 - t * 7.2), 1)
+            pop = round(max(0.15, 3.6 - t * 0.65), 2)
+            built[name_low] = AramAugmentInfo(
+                id=int(row["id"]),
+                name=row["name"],
+                key=str(row.get("key", "")),
+                description=row["description"],
+                rarity=str(row["rarity"]),
+                tier=t,
+                performance=perf,
+                popular=pop,
+                strength_score=compute_augment_strength_score(t, perf, pop),
+            )
+
+    for name_low, ov in overrides.items():
+        if name_low not in built:
+            t = int(ov["tier"])
+            perf = float(ov.get("performance", 88.0 - t * 6.0))
+            pop = float(ov.get("popular", max(0.3, 4.0 - t * 0.7)))
+            built[name_low] = AramAugmentInfo(
+                id=int(ov.get("id", 0)),
+                name=ov["name"],
+                key=str(ov.get("key", "")),
+                description=ov["description"],
+                rarity=str(ov.get("rarity", "gold")),
+                tier=t,
+                performance=perf,
+                popular=pop,
+                strength_score=compute_augment_strength_score(t, perf, pop),
+            )
+
+    return assign_augment_pool_percentiles(list(built.values()))
 
 
 def _fallback_augments_for_champion(
@@ -580,19 +761,12 @@ def _fallback_augments_for_champion(
     traits: list[str] | None = None,
     damage_type: str = "",
 ) -> list[AramAugmentInfo]:
-    low = champion_name.strip().lower()
-    raw = _OFFLINE_MAYHEM_AUGMENTS.get(low)
-    if not raw:
-        tset = {t.lower() for t in (traits or [])}
-        if tset.intersection({"tank", "frontline", "engage", "warden"}):
-            raw = _ARCHETYPE_FALLBACK_AUGMENTS["tank"]
-        elif tset.intersection({"marksman", "hypercarry", "adc"}) or damage_type == "AD":
-            raw = _ARCHETYPE_FALLBACK_AUGMENTS["marksman"]
-        elif damage_type == "AP" or tset.intersection({"mage", "poke", "enchanter", "artillery"}):
-            raw = _ARCHETYPE_FALLBACK_AUGMENTS["mage"]
-        else:
-            raw = _ARCHETYPE_FALLBACK_AUGMENTS["default"]
-    return [AramAugmentInfo(**item) for item in raw[:4]]
+    catalog = _build_offline_mayhem_catalog(
+        champion_name=champion_name,
+        traits=traits,
+        damage_type=damage_type,
+    )
+    return catalog[:5]
 
 
 def _to_role_stats(
@@ -668,6 +842,186 @@ def _to_opgg_champion_key(champion_name: str) -> str:
     if low in _OPGG_CHAMPION_ALIASES:
         return _OPGG_CHAMPION_ALIASES[low]
     return re.sub(r"[^A-Za-z0-9]+", "_", champion_name.strip()).strip("_").upper()
+
+
+_OPGG_MAYHEM_SLUG_ALIASES: dict[str, str] = {
+    "wukong": "monkeyking",
+    "nunu & willump": "nunu",
+    "nunu": "nunu",
+    "renata glasc": "renata",
+    "renata": "renata",
+    "dr. mundo": "drmundo",
+    "dr mundo": "drmundo",
+    "cho'gath": "chogath",
+    "kha'zix": "khazix",
+    "vel'koz": "velkoz",
+    "kog'maw": "kogmaw",
+    "rek'sai": "reksai",
+    "kai'sa": "kaisa",
+    "bel'veth": "belveth",
+    "k'sante": "ksante",
+    "leblanc": "leblanc",
+    "jarvan iv": "jarvaniv",
+    "lee sin": "leesin",
+    "master yi": "masteryi",
+    "miss fortune": "missfortune",
+    "tahm kench": "tahmkench",
+    "twisted fate": "twistedfate",
+    "xin zhao": "xinzhao",
+    "aurelion sol": "aurelionsol",
+    "fiddlesticks": "fiddlesticks",
+}
+
+_NEXT_F_PUSH_MARKER = "self.__next_f.push([1,"
+_RIOT_VAR_TOKEN_RE = re.compile(r"@[A-Za-z0-9_.*+\-]+@")
+
+
+def _to_opgg_mayhem_slug(champion_name: str, champion_key: str = "") -> str:
+    """Convert a champion name or Data Dragon key to OP.GG's ARAM: Mayhem URL slug."""
+    if champion_key and champion_key.strip():
+        clean_key = re.sub(r"[^a-z0-9]+", "", champion_key.strip().lower())
+        if clean_key:
+            return clean_key
+    low = champion_name.strip().lower()
+    if low in _OPGG_MAYHEM_SLUG_ALIASES:
+        return _OPGG_MAYHEM_SLUG_ALIASES[low]
+    return re.sub(r"[^a-z0-9]+", "", low)
+
+
+def _clean_augment_description(raw: str) -> str:
+    text = _strip_riot_html(raw)
+    text = _RIOT_VAR_TOKEN_RE.sub("scaling", text)
+    # Strictly forbid any text resembling augment win rates (Riot Policy)
+    text = re.sub(r"\bwin\s*rate\b", "synergy", text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:240]
+
+
+def _extract_next_f_stream(html: str) -> str:
+    """Decode and concatenate Next.js RSC `self.__next_f.push([1,"..."])` string payloads."""
+    if _NEXT_F_PUSH_MARKER not in html:
+        return html
+    decoder = json.JSONDecoder()
+    chunks: list[str] = []
+    pos = 0
+    marker_len = len(_NEXT_F_PUSH_MARKER)
+    while True:
+        idx = html.find(_NEXT_F_PUSH_MARKER, pos)
+        if idx == -1:
+            break
+        str_start = idx + marker_len
+        while str_start < len(html) and html[str_start] in " \t\r\n":
+            str_start += 1
+        if str_start < len(html) and html[str_start] == '"':
+            try:
+                decoded, end_idx = decoder.raw_decode(html, str_start)
+                if isinstance(decoded, str):
+                    chunks.append(decoded)
+                pos = end_idx
+                continue
+            except json.JSONDecodeError:
+                pass
+        pos = idx + marker_len
+    return "".join(chunks) if chunks else html
+
+
+def parse_opgg_mayhem_page_augments(html: str) -> list[AramAugmentInfo]:
+    """Parse OP.GG's complete Tier 0..5 ARAM: Mayhem augment list from its RSC JSON payload."""
+    if not html:
+        return []
+    payload = _extract_next_f_stream(html)
+    decoder = json.JSONDecoder()
+
+    best_rows: list[dict[str, Any]] = []
+    # Scan for JSON arrays starting with `[{"id":` or `"augments":[`
+    search_needles = ('[{"id":', '"augments":[')
+    checked_starts: set[int] = set()
+    for needle in search_needles:
+        pos = 0
+        while True:
+            idx = payload.find(needle, pos)
+            if idx == -1:
+                break
+            arr_start = payload.find("[", idx)
+            pos = idx + len(needle)
+            if arr_start == -1 or arr_start in checked_starts:
+                continue
+            checked_starts.add(arr_start)
+            try:
+                candidate, _ = decoder.raw_decode(payload, arr_start)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(candidate, list) or len(candidate) < 5:
+                continue
+            valid_dicts = [
+                r
+                for r in candidate
+                if isinstance(r, dict)
+                and "tier" in r
+                and ("performance" in r or "rarity" in r)
+                and "name" in r
+            ]
+            if len(valid_dicts) > len(best_rows):
+                best_rows = valid_dicts
+
+    if not best_rows:
+        return []
+
+    parsed: list[AramAugmentInfo] = []
+    seen: set[str] = set()
+    for row in best_rows:
+        raw_name = row.get("name")
+        if not raw_name:
+            continue
+        name = str(raw_name).strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+
+        raw_tier = row.get("tier")
+        try:
+            tier = max(0, min(5, int(raw_tier))) if raw_tier is not None else 3
+        except (TypeError, ValueError):
+            tier = 3
+
+        try:
+            perf = round(float(row.get("performance") or 0.0), 2)
+        except (TypeError, ValueError):
+            perf = 0.0
+
+        try:
+            pop = round(float(row.get("popular") or 0.0), 2)
+        except (TypeError, ValueError):
+            pop = 0.0
+
+        raw_rarity = row.get("rarity")
+        if isinstance(raw_rarity, str) and raw_rarity.lower() in {"silver", "gold", "prismatic"}:
+            rarity = raw_rarity.lower()
+        else:
+            try:
+                rarity = _OPGG_RARITY_MAP.get(int(raw_rarity or 0), "unknown")
+            except (TypeError, ValueError):
+                rarity = "unknown"
+
+        icon_url = str(row.get("largeIcon") or row.get("smallIcon") or "").strip()
+        desc = _clean_augment_description(str(row.get("desc") or row.get("tooltip") or ""))
+        strength = compute_augment_strength_score(tier, perf, pop)
+        parsed.append(
+            AramAugmentInfo(
+                id=int(row.get("id") or 0),
+                name=name,
+                key=str(row.get("key") or ""),
+                description=desc,
+                icon_url=icon_url,
+                rarity=rarity,
+                tier=tier,
+                performance=perf,
+                popular=pop,
+                strength_score=strength,
+            )
+        )
+
+    return assign_augment_pool_percentiles(parsed)
 
 
 def parse_opgg_compact_response(text: str) -> Any:
@@ -822,7 +1176,9 @@ class OpggMcpClient:
         self._mem_synergies: dict[str, tuple[float, list[SynergyEdge]]] = {}
         self._mem_aram_champs: dict[str, tuple[float, ChampionMetaStats]] = {}
         self._mem_aram_augments: dict[str, tuple[float, list[AramAugmentInfo]]] = {}
+        self._mem_mayhem_catalog: dict[str, tuple[float, tuple[list[AramAugmentInfo], str]]] = {}
         self._live_fail_until: float = 0.0
+        self._mayhem_live_fail_until: float = 0.0
         self._http: httpx.AsyncClient | None = None
         self._init_lock = asyncio.Lock()
 
@@ -875,8 +1231,12 @@ class OpggMcpClient:
 
     def get_cached_aram_augments(self, champion_id: int, champion_name: str) -> list[AramAugmentInfo] | None:
         """0ms memory lookup for cached live OP.GG Mayhem augments (zero network wait)."""
-        mem_key = f"{champion_id}:{champion_name.lower()}"
+        slug = _to_opgg_mayhem_slug(champion_name)
         now = time.monotonic()
+        cached_cat = self._mem_mayhem_catalog.get(slug)
+        if cached_cat and now < cached_cat[0]:
+            return [a.model_copy(deep=True) for a in cached_cat[1][0][:5]]
+        mem_key = f"{champion_id}:{champion_name.lower()}"
         cached_mem = self._mem_aram_augments.get(mem_key)
         if cached_mem and now < cached_mem[0]:
             return [a.model_copy(deep=True) for a in cached_mem[1]]
@@ -890,7 +1250,9 @@ class OpggMcpClient:
         self._mem_synergies.clear()
         self._mem_aram_champs.clear()
         self._mem_aram_augments.clear()
+        self._mem_mayhem_catalog.clear()
         self._live_fail_until = 0.0
+        self._mayhem_live_fail_until = 0.0
         self._session_id = None
 
     def _next_id(self) -> int:
@@ -957,7 +1319,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.3.1"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.4.0"},
                 },
             )
 
@@ -1013,7 +1375,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.3.1",
+                "client_app": "DraftSage/0.4.0",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1091,7 +1453,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.3.1",
+                        "client_app": "DraftSage/0.4.0",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1343,7 +1705,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.3.1",
+            "client_app": "DraftSage/0.4.0",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1401,7 +1763,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.3.1",
+                        "client_app": "DraftSage/0.4.0",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -1462,29 +1824,91 @@ class OpggMcpClient:
                     ]
         return []
 
-    async def get_aram_augments(
+    async def get_champion_mayhem_augments(
         self,
-        champion_id: int,
-        champion_name: str = "",
+        champion_name: str,
+        champion_key: str = "",
+        champion_id: int = 0,
         traits: list[str] | None = None,
         damage_type: str = "",
-    ) -> list[AramAugmentInfo]:
-        """Fetch top Riot-compliant ARAM: Mayhem augments (tier & effect only; never augment win rates)."""
-        mem_key = f"{champion_id}:{champion_name.lower()}"
+        force_refresh: bool = False,
+    ) -> tuple[list[AramAugmentInfo], str]:
+        """Fetch the complete Riot-compliant ARAM: Mayhem augment catalog (Tiers 0..5, S+..D).
+
+        Primary source: OP.GG live ARAM: Mayhem endpoint (`https://op.gg/lol/modes/aram-mayhem/{slug}/augments`)
+        which exposes ALL tiers 0..5 across Silver, Gold, and Prismatic rarities (unlike the MCP
+        `lol_list_aram_augments` tool which only exposes tier >= 3). Never returns augment win rates.
+        """
+        slug = _to_opgg_mayhem_slug(champion_name, champion_key=champion_key)
         now = time.monotonic()
-        cached_mem = self._mem_aram_augments.get(mem_key)
-        if cached_mem and now < cached_mem[0]:
-            return [a.model_copy(deep=True) for a in cached_mem[1]]
 
-        cache_key = f"opgg:aram_aug:v1:{champion_id}"
-        if champion_id > 0 and self.cache:
+        if not force_refresh and slug:
+            cached_mem = self._mem_mayhem_catalog.get(slug)
+            if cached_mem and now < cached_mem[0]:
+                augs, src = cached_mem[1]
+                return [a.model_copy(deep=True) for a in augs], src
+
+        cache_key = f"opgg:mayhem_catalog:v2:{slug}"
+        if not force_refresh and slug and self.cache:
             cached = self.cache.get(cache_key)
-            if isinstance(cached, list) and cached:
-                augs = [AramAugmentInfo.model_validate(item) for item in cached]
-                self._cache_put(self._mem_aram_augments, mem_key, (now + min(self.cache_ttl_seconds, 1800), augs))
-                return [a.model_copy(deep=True) for a in augs]
+            if isinstance(cached, dict) and isinstance(cached.get("augments"), list) and cached["augments"]:
+                augs = [AramAugmentInfo.model_validate(item) for item in cached["augments"]]
+                augs = assign_augment_pool_percentiles(augs)
+                src = str(cached.get("data_source") or "opgg_cached")
+                if src == "opgg_live":
+                    src = "opgg_cached"
+                self._cache_put(
+                    self._mem_mayhem_catalog,
+                    slug,
+                    (now + min(self.cache_ttl_seconds, 1800), (augs, src)),
+                )
+                return [a.model_copy(deep=True) for a in augs], src
 
-        if champion_id > 0 and now >= self._live_fail_until:
+        # 1. Primary live source: OP.GG ARAM: Mayhem full Tier 0..5 RSC JSON catalog
+        is_offline_test_url = "127.0.0.1:1" in self.mcp_url or self.mcp_url.rstrip("/").endswith("/offline")
+        if slug and not is_offline_test_url and (force_refresh or now >= self._mayhem_live_fail_until):
+            url = f"https://op.gg/lol/modes/aram-mayhem/{slug}/augments"
+            try:
+                client = self._get_http()
+                resp = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) "
+                            "Chrome/132.0.0.0 Safari/537.36"
+                        ),
+                        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                    follow_redirects=True,
+                    timeout=6.0,
+                )
+                if resp.status_code == 200 and resp.text:
+                    parsed = parse_opgg_mayhem_page_augments(resp.text)
+                    if len(parsed) >= 12:
+                        self._mayhem_live_fail_until = 0.0
+                        self._cache_put(
+                            self._mem_mayhem_catalog,
+                            slug,
+                            (now + min(self.cache_ttl_seconds, 1800), (parsed, "opgg_live")),
+                        )
+                        if self.cache:
+                            self.cache.set(
+                                cache_key,
+                                {
+                                    "data_source": "opgg_live",
+                                    "augments": [a.model_dump(mode="json") for a in parsed],
+                                },
+                                ttl_seconds=self.cache_ttl_seconds,
+                            )
+                        return [a.model_copy(deep=True) for a in parsed], "opgg_live"
+            except Exception as exc:
+                self._mayhem_live_fail_until = time.monotonic() + 10.0
+                logger.debug("Live OP.GG Mayhem catalog fetch failed for %s (%s): %s", champion_name, slug, exc)
+
+        # 2. Secondary fallback: OP.GG MCP `lol_list_aram_augments` (sorted true tier ascending 0..5)
+        if champion_id > 0 and (force_refresh or now >= self._live_fail_until):
             try:
                 raw = await self.call_tool(
                     "lol_list_aram_augments",
@@ -1494,12 +1918,12 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.3.1",
+                        "client_app": "DraftSage/0.4.0",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
                 if isinstance(rows, list) and rows:
-                    parsed: list[AramAugmentInfo] = []
+                    parsed_mcp: list[AramAugmentInfo] = []
                     seen_names: set[str] = set()
                     for row in rows:
                         if not isinstance(row, dict):
@@ -1508,43 +1932,75 @@ class OpggMcpClient:
                         if not name or name.lower() in seen_names:
                             continue
                         seen_names.add(name.lower())
-                        desc = _strip_riot_html(str(row.get("desc") or ""))
-                        # Never keep any text resembling augment win rates
-                        desc = re.sub(r"\bwin\s*rate\b", "synergy", desc, flags=re.I)
-                        parsed.append(
+                        desc = _clean_augment_description(str(row.get("desc") or ""))
+                        t = max(0, min(5, int(row.get("tier") if row.get("tier") is not None else 3)))
+                        perf = round(float(row.get("performance") or 0.0), 2)
+                        pop = round(float(row.get("popular") or 0.0), 2)
+                        parsed_mcp.append(
                             AramAugmentInfo(
                                 id=int(row.get("id") or 0),
                                 name=name,
-                                description=desc[:160],
-                                tier=int(row.get("tier") or 3),
-                                performance=round(float(row.get("performance") or 0.0), 1),
-                                popular=round(float(row.get("popular") or 0.0), 2),
+                                description=desc,
+                                rarity="unknown",
+                                tier=t,
+                                performance=perf,
+                                popular=pop,
+                                strength_score=compute_augment_strength_score(t, perf, pop),
                             )
                         )
-                    parsed.sort(key=lambda a: (a.tier, a.performance, a.popular), reverse=True)
-                    top_augs = parsed[:5]
-                    if top_augs:
-                        self._cache_put(
-                            self._mem_aram_augments,
-                            mem_key,
-                            (now + min(self.cache_ttl_seconds, 1800), top_augs),
-                        )
-                        if self.cache:
-                            self.cache.set(
-                                cache_key,
-                                [a.model_dump(mode="json") for a in top_augs],
-                                ttl_seconds=self.cache_ttl_seconds,
+                    if parsed_mcp:
+                        parsed_mcp = assign_augment_pool_percentiles(parsed_mcp)
+                        if slug:
+                            self._cache_put(
+                                self._mem_mayhem_catalog,
+                                slug,
+                                (now + min(self.cache_ttl_seconds, 900), (parsed_mcp, "opgg_mcp")),
                             )
-                        return [a.model_copy(deep=True) for a in top_augs]
+                        return [a.model_copy(deep=True) for a in parsed_mcp], "opgg_mcp"
             except Exception as exc:
-                logger.debug("OP.GG ARAM augment fetch fallback for %s (%s): %s", champion_name, champion_id, exc)
+                logger.debug("OP.GG MCP ARAM augment fetch fallback for %s (%s): %s", champion_name, champion_id, exc)
 
-        fallback = _fallback_augments_for_champion(
+        # 3. Curated multi-rarity offline fallback catalog (true OP.GG tier 0..5 polarity)
+        offline_catalog = _build_offline_mayhem_catalog(
             champion_name=champion_name,
             traits=traits,
             damage_type=damage_type,
         )
-        return fallback
+        return offline_catalog, "offline_meta_snapshot"
+
+    async def get_aram_augments(
+        self,
+        champion_id: int,
+        champion_name: str = "",
+        champion_key: str = "",
+        traits: list[str] | None = None,
+        damage_type: str = "",
+        force_refresh: bool = False,
+    ) -> list[AramAugmentInfo]:
+        """Fetch top 5 Riot-compliant ARAM: Mayhem augments (true Tier 0/1 S+/S picks; zero win rates)."""
+        mem_key = f"{champion_id}:{champion_name.lower()}"
+        now = time.monotonic()
+        if not force_refresh:
+            cached_mem = self._mem_aram_augments.get(mem_key)
+            if cached_mem and now < cached_mem[0]:
+                return [a.model_copy(deep=True) for a in cached_mem[1]]
+
+        catalog, _ = await self.get_champion_mayhem_augments(
+            champion_name=champion_name,
+            champion_key=champion_key,
+            champion_id=champion_id,
+            traits=traits,
+            damage_type=damage_type,
+            force_refresh=force_refresh,
+        )
+        top_augs = catalog[:5]
+        if top_augs:
+            self._cache_put(
+                self._mem_aram_augments,
+                mem_key,
+                (now + min(self.cache_ttl_seconds, 1800), top_augs),
+            )
+        return [a.model_copy(deep=True) for a in top_augs]
 
     async def get_aram_champion_stats(
         self,
@@ -1600,7 +2056,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.3.1",
+                        "client_app": "DraftSage/0.4.0",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None

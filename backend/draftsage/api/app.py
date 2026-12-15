@@ -49,6 +49,8 @@ from draftsage.services.lcu_watcher import (
     build_non_draft_state,
     compute_team_comp,
 )
+from draftsage.services.live_game import LiveGameState, ReadOnlyLiveGameClient
+from draftsage.services.mayhem_advisor import evaluate_augment_offer
 from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
 
@@ -139,6 +141,7 @@ class AppStateContainer:
             poll_interval=self.config.lcu.poll_interval_seconds,
             default_role=self.config.riot.preferred_role,
         )
+        self.live_game = ReadOnlyLiveGameClient(self.ddragon)
         self.start_lcu = start_lcu
 
         self.current_profile: PlayerProfile | None = None
@@ -148,9 +151,16 @@ class AppStateContainer:
             lcu_connected=False,
             default_role=self.config.riot.preferred_role,
         )
+        self.current_live_game: LiveGameState = LiveGameState()
+        self.last_locked_champion: str = ""
+        self.last_locked_mode: str = ""
+        self.last_locked_queue_id: int = 0
+        self.last_locked_queue_name: str = ""
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
         self._bg_llm_task: asyncio.Task[None] | None = None
+        self._mayhem_prewarm_task: asyncio.Task[None] | None = None
+        self._live_sync_task: asyncio.Task[None] | None = None
         self._rec_generation: int = 0
 
     async def startup(self) -> None:
@@ -196,12 +206,100 @@ class AppStateContainer:
         except Exception as exc:
             logger.debug("Background OP.GG prewarm skipped: %s", exc)
 
+    def _schedule_mayhem_prewarm(self, champion_name: str) -> None:
+        if not champion_name:
+            return
+        info = self.ddragon.get_by_name(champion_name)
+        if not info:
+            return
+        if self._mayhem_prewarm_task and not self._mayhem_prewarm_task.done():
+            return
+
+        async def _run() -> None:
+            try:
+                await self.opgg.get_champion_mayhem_augments(
+                    champion_name=info.name,
+                    champion_key=info.key,
+                    champion_id=info.champion_id,
+                    traits=list(info.traits),
+                    damage_type=info.damage_type,
+                )
+            except Exception as exc:
+                logger.debug("Background Mayhem augment prewarm skipped for %s: %s", info.name, exc)
+
+        self._mayhem_prewarm_task = asyncio.create_task(_run(), name=f"draftsage-mayhem-prewarm-{info.key}")
+
+    def _record_champ_select_context(self, draft: DraftState) -> None:
+        self_slot = next((s for s in draft.my_team if s.is_self), None)
+        champ = (self_slot.champion_name if self_slot else "") or ""
+        if champ:
+            self.last_locked_champion = champ
+        if draft.game_mode:
+            self.last_locked_mode = draft.game_mode
+        if draft.queue_id:
+            self.last_locked_queue_id = draft.queue_id
+        q_name = str(getattr(draft, "queue_name", "") or "")
+        if q_name:
+            self.last_locked_queue_name = q_name
+        if draft.game_mode == "aram_mayhem" and champ:
+            self._schedule_mayhem_prewarm(champ)
+
+    def suggested_mayhem_champion(self) -> str:
+        """Best default champion for the In-Game Augment Advisor (live game > Champ Select > Jinx)."""
+        if self.current_live_game.in_game and self.current_live_game.champion_name:
+            return self.current_live_game.champion_name
+        self_slot = next((s for s in self.current_draft.my_team if s.is_self and s.champion_name), None)
+        if self_slot and self_slot.champion_name:
+            return self_slot.champion_name
+        if self.last_locked_champion:
+            return self.last_locked_champion
+        return "Jinx"
+
+    async def sync_live_game(self, broadcast: bool = False) -> LiveGameState:
+        """Read-only probe of Riot's Live Client Data API (127.0.0.1:2999) with Champ Select carryover."""
+        live = await self.live_game.fetch_live_game(
+            hint_mode=self.last_locked_mode or self.current_draft.game_mode,
+            hint_queue_id=self.last_locked_queue_id or self.current_draft.queue_id,
+            hint_queue_name=self.last_locked_queue_name or str(getattr(self.current_draft, "queue_name", "") or ""),
+        )
+        if not live.in_game and self.current_draft.gameflow_phase == "InProgress" and self.last_locked_champion:
+            info = self.ddragon.get_by_name(self.last_locked_champion)
+            is_mayhem = self.last_locked_mode == "aram_mayhem"
+            live = LiveGameState(
+                in_game=True,
+                source="champ_select_carryover",
+                game_mode="KIWI" if is_mayhem else ("ARAM" if self.last_locked_mode == "aram" else ""),
+                normalized_mode=self.last_locked_mode or "aram_mayhem",
+                is_mayhem=is_mayhem,
+                champion_name=info.name if info else self.last_locked_champion,
+                champion_key=info.key if info else "",
+                champion_id=info.champion_id if info else 0,
+                icon_url=info.icon_url if info else "",
+                level=3 if is_mayhem else 1,
+                unlocked_augment_slots=1 if is_mayhem else 0,
+                current_augment_milestone=3 if is_mayhem else 0,
+                next_augment_level=7 if is_mayhem else 3,
+                can_select_augment_now=is_mayhem,
+            )
+
+        self.current_live_game = live
+        if live.in_game and live.champion_name and (live.is_mayhem or live.normalized_mode == "aram"):
+            self._schedule_mayhem_prewarm(live.champion_name)
+        if broadcast:
+            await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
+        return live
+
     async def shutdown(self) -> None:
         self._cancel_background_llm()
-        prewarm = getattr(self, "_prewarm_task", None)
-        if prewarm and not prewarm.done():
-            prewarm.cancel()
+        for task in (
+            getattr(self, "_prewarm_task", None),
+            getattr(self, "_mayhem_prewarm_task", None),
+            getattr(self, "_live_sync_task", None),
+        ):
+            if task and not task.done():
+                task.cancel()
         await self.lcu_watcher.stop()
+        await self.live_game.aclose()
         await self.opgg.aclose()
         await self.riot.aclose()
 
@@ -335,7 +433,19 @@ class AppStateContainer:
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": "LiveChampSelect"})
 
         self.current_draft = draft
+        if entering_champ_select:
+            self._record_champ_select_context(draft)
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
+
+        if draft.gameflow_phase == "InProgress":
+            if not self._live_sync_task or self._live_sync_task.done():
+                self._live_sync_task = asyncio.create_task(
+                    self.sync_live_game(broadcast=True),
+                    name="draftsage-live-game-sync",
+                )
+        elif self.current_live_game.in_game:
+            self.current_live_game = LiveGameState()
+            await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
 
         if not entering_champ_select:
             return
@@ -364,6 +474,8 @@ class AppStateContainer:
         had_bg = bool(self._bg_llm_task and not self._bg_llm_task.done())
         self._cancel_background_llm()
         self.current_draft = draft
+        if draft.game_mode == "aram_mayhem":
+            self._record_champ_select_context(draft)
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
         if auto_push and self.config.notifications.auto_push_on_turn:
@@ -490,6 +602,16 @@ class RoleSwitchRequest(BaseModel):
     auto_recommend: bool = True
 
 
+class MayhemEvaluateRequest(BaseModel):
+    champion_name: str
+    offered: list[str] = Field(default_factory=list, max_length=3)
+    rarity: str = Field(default="auto", pattern="^(auto|silver|gold|prismatic)$")
+    refreshes_available: list[bool] | None = None
+    already_seen: list[str] = Field(default_factory=list)
+    command_line_headliner: bool = False
+    force_refresh: bool = False
+
+
 def create_app(
     config: AppConfig | None = None,
     secrets: SecretStore | None = None,
@@ -563,6 +685,8 @@ def create_app(
             "failover_history": [f.model_dump(mode="json") for f in state.router.recent_failovers],
             "player_profile": state.current_profile.model_dump(mode="json") if state.current_profile else None,
             "draft_state": state.current_draft.model_dump(mode="json"),
+            "live_game": state.current_live_game.model_dump(mode="json"),
+            "suggested_mayhem_champion": state.suggested_mayhem_champion(),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
             if state.latest_recommendation
             else None,
@@ -1146,6 +1270,98 @@ def create_app(
             "champions": [state.ddragon.serialize_champion(c) for c in champs],
         }
 
+    @app.get("/api/mayhem/live-game")
+    async def get_mayhem_live_game() -> dict[str, Any]:
+        """Read-only probe of Riot's local Live Client Data API (127.0.0.1:2999)."""
+        live = await state.sync_live_game(broadcast=True)
+        return {
+            "live_game": live.model_dump(mode="json"),
+            "suggested_champion": state.suggested_mayhem_champion(),
+        }
+
+    @app.get("/api/mayhem/augments")
+    async def get_mayhem_augments(
+        champion: str,
+        rarity: str = "all",
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return full live OP.GG ARAM: Mayhem augment strength catalog for a champion (0 LLM calls)."""
+        info = state.ddragon.get_by_name(champion)
+        if not info:
+            raise HTTPException(status_code=404, detail=f"Unknown champion: {champion}")
+
+        catalog, data_source = await state.opgg.get_champion_mayhem_augments(
+            champion_name=info.name,
+            champion_key=info.key,
+            champion_id=info.champion_id,
+            traits=list(info.traits),
+            damage_type=info.damage_type,
+            force_refresh=force_refresh,
+        )
+
+        norm_rarity = (rarity or "all").strip().lower()
+        counts_by_rarity: dict[str, int] = {"silver": 0, "gold": 0, "prismatic": 0, "unknown": 0}
+        counts_by_grade: dict[str, int] = {"S+": 0, "S": 0, "A": 0, "B": 0, "C": 0, "D": 0}
+        for aug in catalog:
+            r_key = aug.rarity if aug.rarity in counts_by_rarity else "unknown"
+            counts_by_rarity[r_key] += 1
+            if aug.grade in counts_by_grade:
+                counts_by_grade[aug.grade] += 1
+
+        filtered = (
+            [a for a in catalog if a.rarity == norm_rarity]
+            if norm_rarity in {"silver", "gold", "prismatic"}
+            else catalog
+        )
+        serialized = [
+            {
+                **a.model_dump(mode="json"),
+                "grade": a.grade,
+            }
+            for a in filtered
+        ]
+        return {
+            "champion_name": info.name,
+            "champion_key": info.key,
+            "champion_id": info.champion_id,
+            "icon_url": info.icon_url,
+            "data_source": data_source,
+            "uses_llm": False,
+            "rarity_filter": norm_rarity,
+            "total_count": len(catalog),
+            "filtered_count": len(serialized),
+            "counts_by_rarity": counts_by_rarity,
+            "counts_by_grade": counts_by_grade,
+            "augments": serialized,
+        }
+
+    @app.post("/api/mayhem/evaluate")
+    async def evaluate_mayhem_augments(req: MayhemEvaluateRequest) -> dict[str, Any]:
+        """Deterministic non-LLM ARAM: Mayhem augment pick & refresh recommendation (<5ms, 0 AI tokens)."""
+        info = state.ddragon.get_by_name(req.champion_name)
+        if not info:
+            raise HTTPException(status_code=404, detail=f"Unknown champion: {req.champion_name}")
+
+        catalog, data_source = await state.opgg.get_champion_mayhem_augments(
+            champion_name=info.name,
+            champion_key=info.key,
+            champion_id=info.champion_id,
+            traits=list(info.traits),
+            damage_type=info.damage_type,
+            force_refresh=req.force_refresh,
+        )
+        evaluation = evaluate_augment_offer(
+            champion_name=info.name,
+            catalog=catalog,
+            offered=req.offered,
+            data_source=data_source,
+            rarity=req.rarity,
+            refreshes_available=req.refreshes_available,
+            already_seen=req.already_seen,
+            command_line_headliner=req.command_line_headliner,
+        )
+        return evaluation.model_dump(mode="json")
+
     @app.get("/api/compliance/report")
     async def compliance_report() -> dict[str, Any]:
         return run_compliance_audit().to_dict()
@@ -1158,6 +1374,10 @@ def create_app(
             await websocket.send_json(
                 {"type": "draft_state", "payload": state.current_draft.model_dump(mode="json")}
             )
+            if state.current_live_game.in_game:
+                await websocket.send_json(
+                    {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                )
             if state.latest_recommendation:
                 await websocket.send_json(
                     {
