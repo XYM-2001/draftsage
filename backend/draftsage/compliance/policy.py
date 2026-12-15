@@ -160,12 +160,18 @@ def anonymize_champ_select_session(
     Enforces Riot's Champion Select Anonymity policy so teammates and opponents
     cannot be de-anonymized or scouted during Ranked Solo/Duo draft.
     """
+    if not isinstance(raw_session, dict):
+        raw_session = {}
     local_cell_id = raw_session.get("localPlayerCellId")
 
-    def _scrub_team(members: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
+    def _scrub_team(members: Any, prefix: str) -> list[dict[str, Any]]:
+        if not isinstance(members, list):
+            return []
         scrubbed: list[dict[str, Any]] = []
         ally_counter = 0
         for idx, member in enumerate(members, start=1):
+            if not isinstance(member, dict):
+                continue
             cell_id = member.get("cellId")
             is_self = local_cell_id is not None and cell_id == local_cell_id
             if is_self:
@@ -184,35 +190,48 @@ def anonymize_champ_select_session(
             scrubbed.append(clean_member)
         return scrubbed
 
-    my_team = _scrub_team(raw_session.get("myTeam", []), "Ally")
-    their_team = _scrub_team(raw_session.get("theirTeam", []), "Enemy")
+    my_team = _scrub_team(raw_session.get("myTeam"), "Ally")
+    their_team = _scrub_team(raw_session.get("theirTeam"), "Enemy")
 
     # Preserve ONLY non-identifying ARAM bench & reroll metadata alongside scrubbed teams
-    raw_bench = raw_session.get("benchChampions") or []
+    raw_bench = raw_session.get("benchChampions")
     clean_bench: list[int] = []
-    for entry in raw_bench:
-        if isinstance(entry, dict):
-            cid = entry.get("championId", 0)
-        else:
-            cid = entry
-        try:
-            cid_int = int(cid)
-            if cid_int > 0:
-                clean_bench.append(cid_int)
-        except (TypeError, ValueError):
-            continue
+    if isinstance(raw_bench, list):
+        for entry in raw_bench:
+            if isinstance(entry, dict):
+                cid = entry.get("championId", 0)
+            else:
+                cid = entry
+            if isinstance(cid, bool):
+                continue
+            try:
+                cid_int = int(cid)
+                if cid_int > 0:
+                    clean_bench.append(cid_int)
+            except (TypeError, ValueError):
+                continue
+
+    raw_rerolls = raw_session.get("rerollsRemaining", 0)
+    try:
+        rerolls_int = int(raw_rerolls) if raw_rerolls is not None and not isinstance(raw_rerolls, bool) else 0
+    except (TypeError, ValueError):
+        rerolls_int = 0
+
+    raw_actions = raw_session.get("actions")
+    raw_bans = raw_session.get("bans")
+    raw_timer = raw_session.get("timer")
 
     # Strip any chat details or lobby metadata that could expose hidden Riot IDs
     return {
         "localPlayerCellId": local_cell_id,
         "myTeam": my_team,
         "theirTeam": their_team,
-        "actions": raw_session.get("actions", []),
-        "bans": raw_session.get("bans", {}),
-        "timer": raw_session.get("timer", {}),
+        "actions": raw_actions if isinstance(raw_actions, list) else [],
+        "bans": raw_bans if isinstance(raw_bans, dict) else {},
+        "timer": raw_timer if isinstance(raw_timer, dict) else {},
         "benchEnabled": bool(raw_session.get("benchEnabled", False)),
         "benchChampions": clean_bench,
-        "rerollsRemaining": int(raw_session.get("rerollsRemaining", 0) or 0),
+        "rerollsRemaining": rerolls_int,
         "queueId": raw_session.get("queueId", 0),
         "gameMode": raw_session.get("gameMode", ""),
         "isCustomGame": bool(raw_session.get("isCustomGame", False)),

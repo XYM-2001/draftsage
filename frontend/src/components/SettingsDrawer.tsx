@@ -406,7 +406,11 @@ export function SettingsDrawer({
                           step={10000}
                           value={pcfg.soft_token_budget}
                           onChange={(e) =>
-                            updateProviderField(pid, "soft_token_budget", Number(e.target.value) || 0)
+                            updateProviderField(
+                              pid,
+                              "soft_token_budget",
+                              Math.max(0, Math.floor(Number(e.target.value) || 0))
+                            )
                           }
                         />
                       </div>
@@ -454,7 +458,10 @@ export function SettingsDrawer({
                   max={10}
                   step={0.5}
                   value={opggMinPickRate}
-                  onChange={(e) => setOpggMinPickRate(Number(e.target.value) || 0)}
+                  onChange={(e) => {
+                    const num = Number(e.target.value);
+                    setOpggMinPickRate(Number.isFinite(num) ? Math.max(0, Math.min(10, num)) : 0);
+                  }}
                 />
               </div>
               <div className="field">

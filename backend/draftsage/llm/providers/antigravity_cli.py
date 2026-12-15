@@ -86,7 +86,8 @@ class AntigravityCliProvider(LLMProvider):
             except asyncio.TimeoutError:
                 try:
                     proc.kill()
-                except ProcessLookupError:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
                     pass
                 self._quota_cache_ts = now
                 self._quota_cache_pct = None
@@ -203,7 +204,8 @@ class AntigravityCliProvider(LLMProvider):
             except asyncio.TimeoutError as exc:
                 try:
                     proc.kill()
-                except ProcessLookupError:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
                     pass
                 raise ProviderUnavailableError(
                     f"Antigravity CLI timed out after {int(effective_timeout)}s."

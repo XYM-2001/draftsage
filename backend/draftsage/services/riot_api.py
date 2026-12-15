@@ -120,10 +120,16 @@ class RiotApiClient:
 
         client = self._get_http()
         for attempt in range(3):
-            resp = await client.get(url, headers=headers, params=params)
+            try:
+                resp = await client.get(url, headers=headers, params=params)
+            except httpx.HTTPError as exc:
+                raise RiotApiError(f"Riot API network error: {exc}") from exc
             if resp.status_code == 429:
-                retry_after = float(resp.headers.get("Retry-After", "2"))
-                wait = min(retry_after, 10.0) * (attempt + 1)
+                try:
+                    retry_after = float(resp.headers.get("Retry-After", "2"))
+                except (TypeError, ValueError):
+                    retry_after = 2.0
+                wait = min(max(retry_after, 0.5), 10.0) * (attempt + 1)
                 logger.warning("Riot API rate-limited (429); backing off %.1fs.", wait)
                 await asyncio.sleep(wait)
                 continue
@@ -134,8 +140,14 @@ class RiotApiClient:
                 )
             if resp.status_code == 404:
                 raise RiotApiError(f"Riot API resource not found: {path}")
-            resp.raise_for_status()
-            return resp.json()
+            if resp.status_code >= 400:
+                raise RiotApiError(
+                    f"Riot API error (HTTP {resp.status_code}) on {path}."
+                )
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise RiotApiError(f"Riot API returned invalid JSON on {path}.") from exc
         raise RiotApiError("Riot API rate limit persisted after retries.")
 
     async def get_player_profile(
@@ -179,7 +191,9 @@ class RiotApiClient:
             account_host,
             f"/riot/account/v1/accounts/by-riot-id/{quote(game_name)}/{quote(tag_line)}",
         )
-        puuid = account["puuid"]
+        if not isinstance(account, dict) or not account.get("puuid"):
+            raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
+        puuid = str(account["puuid"])
 
         # 2. CHAMPION-MASTERY-V4: Top 20 masteries by PUUID
         raw_masteries = await self._get(
@@ -188,7 +202,9 @@ class RiotApiClient:
             params={"count": 20},
         )
         masteries: list[ChampionMasterySummary] = []
-        for entry in raw_masteries:
+        for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
+            if not isinstance(entry, dict) or entry.get("championId") is None:
+                continue
             cid = int(entry["championId"])
             info = self.ddragon.get_by_id(cid)
             masteries.append(
@@ -197,18 +213,19 @@ class RiotApiClient:
                     champion_name=info.name if info else f"Champion {cid}",
                     champion_key=info.key if info else str(cid),
                     icon_url=info.icon_url if info else "",
-                    mastery_level=int(entry.get("championLevel", 0)),
-                    mastery_points=int(entry.get("championPoints", 0)),
-                    last_play_time=int(entry.get("lastPlayTime", 0)),
+                    mastery_level=int(entry.get("championLevel", 0) or 0),
+                    mastery_points=int(entry.get("championPoints", 0) or 0),
+                    last_play_time=int(entry.get("lastPlayTime", 0) or 0),
                 )
             )
 
         # 3. MATCH-V5: Recent match IDs (Ranked Solo/Duo + Draft; exclude Custom/Arena/Brawl)
-        match_ids = await self._get(
+        raw_match_ids = await self._get(
             account_host,
             f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
             params={"start": 0, "count": min(match_count, 25)},
         )
+        match_ids = raw_match_ids if isinstance(raw_match_ids, list) else []
 
         champ_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
         role_counts: dict[str, int] = defaultdict(int)
@@ -223,24 +240,31 @@ class RiotApiClient:
                     match_data = await self._get(
                         account_host, f"/lol/match/v5/matches/{match_id}"
                     )
-                    if self.cache:
+                    if self.cache and isinstance(match_data, dict):
                         self.cache.set(match_cache_key, match_data, ttl_seconds=86400 * 7)
                 except Exception as exc:
                     logger.debug("Skipping match %s due to fetch error: %s", match_id, exc)
                     continue
 
-            info_block = match_data.get("info", {})
-            queue_id = int(info_block.get("queueId", 0))
+            if not isinstance(match_data, dict):
+                continue
+            info_block = match_data.get("info")
+            if not isinstance(info_block, dict):
+                continue
+            queue_id = int(info_block.get("queueId", 0) or 0)
             if queue_id in EXCLUDED_QUEUE_IDS:
                 continue
 
-            duration_min = max(info_block.get("gameDuration", 1800) / 60.0, 1.0)
-            participants = info_block.get("participants", [])
-            me = next((p for p in participants if p.get("puuid") == puuid), None)
+            raw_duration = info_block.get("gameDuration")
+            duration_min = max((float(raw_duration) if raw_duration is not None else 1800.0) / 60.0, 1.0)
+            participants = info_block.get("participants")
+            if not isinstance(participants, list):
+                continue
+            me = next((p for p in participants if isinstance(p, dict) and p.get("puuid") == puuid), None)
             if not me:
                 continue
 
-            cid = int(me.get("championId", 0))
+            cid = int(me.get("championId", 0) or 0)
             won = bool(me.get("win", False))
             role = (me.get("teamPosition") or me.get("individualPosition") or preferred_role).upper()
             if role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:

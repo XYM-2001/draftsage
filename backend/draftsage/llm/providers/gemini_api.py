@@ -106,10 +106,23 @@ class GeminiApiProvider(LLMProvider):
             raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
 
         output_text = getattr(interaction, "output_text", None)
-        if not output_text:
+        if not output_text or not str(output_text).strip():
             raise ProviderUnavailableError("Gemini API returned empty output_text.")
 
-        payload = DraftRecommendationPayload.model_validate_json(output_text)
+        cleaned = str(output_text).strip()
+        if cleaned.startswith("```"):
+            import re
+
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+        try:
+            payload = DraftRecommendationPayload.model_validate_json(cleaned)
+        except Exception as exc:
+            raise ProviderUnavailableError(
+                f"Gemini API output failed schema validation: {exc}"
+            ) from exc
+
         raw_usage = getattr(interaction, "usage", None)
         usage = TokenUsage(
             input_tokens=int(getattr(raw_usage, "total_input_tokens", 0) or getattr(raw_usage, "input_tokens", 0) or 0),

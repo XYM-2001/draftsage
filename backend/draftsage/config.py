@@ -165,11 +165,16 @@ class ProviderConfig(BaseModel):
 
 
 def default_providers() -> dict[str, ProviderConfig]:
+    raw_agy_budget = os.getenv("DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET", "150000").strip()
+    try:
+        agy_budget = max(0, int(raw_agy_budget)) if raw_agy_budget else 150000
+    except ValueError:
+        agy_budget = 150000
     return {
         "antigravity_cli": ProviderConfig(
             enabled=True,
             model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-4-hydrogen-medium"),
-            soft_token_budget=int(os.getenv("DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET", "150000")),
+            soft_token_budget=agy_budget,
             timeout_seconds=35.0,
             cli_binary="agy",
         ),
@@ -263,16 +268,42 @@ class SecretStore:
         }
 
 
+def _safe_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _safe_env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     """Load AppConfig from YAML file overlaid with environment variables."""
     raw: dict[str, Any] = {}
     path = config_path or default_config_path()
     if path.exists():
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            raw = loaded
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except (OSError, yaml.YAMLError):
+            raw = {}
 
-    cfg = AppConfig.model_validate(raw)
+    try:
+        cfg = AppConfig.model_validate(raw)
+    except Exception:
+        cfg = AppConfig()
 
     # Apply environment variable overrides
     if game_name := os.getenv("DRAFTSAGE_RIOT_GAME_NAME"):
@@ -298,14 +329,17 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     if priority := os.getenv("DRAFTSAGE_OPGG_RANKING_PRIORITY"):
         if priority.lower() in {"win_rate", "tier"}:
             cfg.opgg.ranking_priority = priority.lower()  # type: ignore[assignment]
-    if min_pr := os.getenv("DRAFTSAGE_OPGG_MIN_PICK_RATE"):
-        cfg.opgg.min_pick_rate = float(min_pr)
+    if os.getenv("DRAFTSAGE_OPGG_MIN_PICK_RATE"):
+        min_pr = _safe_env_float("DRAFTSAGE_OPGG_MIN_PICK_RATE", cfg.opgg.min_pick_rate)
+        cfg.opgg.min_pick_rate = max(0.0, min(10.0, min_pr))
     if lockfile := os.getenv("DRAFTSAGE_LCU_LOCKFILE_PATH"):
         cfg.lcu.lockfile_path = lockfile
     if host := os.getenv("DRAFTSAGE_HOST"):
         cfg.host = host
-    if port := os.getenv("DRAFTSAGE_PORT"):
-        cfg.port = int(port)
+    if os.getenv("DRAFTSAGE_PORT"):
+        port_val = _safe_env_int("DRAFTSAGE_PORT", cfg.port)
+        if 1 <= port_val <= 65535:
+            cfg.port = port_val
 
     return cfg
 
@@ -313,6 +347,7 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 def save_config(cfg: AppConfig, config_path: Path | None = None) -> None:
     """Persist non-secret configuration to local gitignored `config.yaml`."""
     path = config_path or default_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload = cfg.model_dump(mode="json")
     path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
 
@@ -334,6 +369,7 @@ def save_secrets_to_env(
     if not filtered:
         return path
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         lines = path.read_text(encoding="utf-8").splitlines()
     else:

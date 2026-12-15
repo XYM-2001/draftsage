@@ -92,14 +92,35 @@ class OpenAICompatibleProvider(LLMProvider):
                 f"OpenAI-compatible HTTP {resp.status_code}: {resp.text[:300]}"
             )
 
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        payload = DraftRecommendationPayload.model_validate_json(content)
+        try:
+            data = resp.json()
+            choices = data.get("choices") if isinstance(data, dict) else None
+            content = (
+                choices[0].get("message", {}).get("content", "")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                else ""
+            )
+            cleaned = str(content or "").strip()
+            if cleaned.startswith("```"):
+                import re
+
+                cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+            if not cleaned:
+                raise ProviderUnavailableError("OpenAI-compatible endpoint returned empty message content.")
+            payload = DraftRecommendationPayload.model_validate_json(cleaned)
+        except ProviderUnavailableError:
+            raise
+        except Exception as exc:
+            raise ProviderUnavailableError(
+                f"OpenAI-compatible output failed schema validation: {exc}"
+            ) from exc
+
         raw_usage = data.get("usage") or {}
         usage = TokenUsage(
-            input_tokens=int(raw_usage.get("prompt_tokens", 0)),
-            output_tokens=int(raw_usage.get("completion_tokens", 0)),
-            total_tokens=int(raw_usage.get("total_tokens", 0)),
+            input_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
+            output_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
+            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
         )
         return LLMCallResult(
             payload=payload,

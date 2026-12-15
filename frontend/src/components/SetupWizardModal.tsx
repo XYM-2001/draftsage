@@ -256,7 +256,9 @@ export function SetupWizardModal({
                   min={0}
                   step={10000}
                   value={antigravityBudget}
-                  onChange={(e) => setAntigravityBudget(Number(e.target.value) || 0)}
+                  onChange={(e) =>
+                    setAntigravityBudget(Math.max(0, Math.floor(Number(e.target.value) || 0)))
+                  }
                 />
               </div>
 

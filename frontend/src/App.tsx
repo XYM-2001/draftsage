@@ -223,6 +223,7 @@ export default function App() {
   const lastAiNotifiedAtRef = useRef<number>(0);
   const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
+  const navReqIdRef = useRef<number>(0);
 
   useEffect(() => {
     soundRef.current = soundEnabled;
@@ -396,6 +397,7 @@ export default function App() {
     if (centerTab !== "opgg_meta") return;
     let cancelled = false;
     (async () => {
+      setOpggMeta(null);
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(draft?.local_role, false, draft?.game_mode);
@@ -575,60 +577,73 @@ export default function App() {
 
   const handleRefreshAdvice = useCallback(
     async (turnOverride?: "ban" | "pick") => {
+      const reqId = ++navReqIdRef.current;
       setLoadingRec(true);
       setErrorMsg("");
       try {
         const rec = await api.recommend(turnOverride);
+        if (reqId !== navReqIdRef.current) return;
         applyRestRecommendation(rec);
       } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
         const msg = err instanceof Error ? err.message : "Failed to generate recommendations.";
         setErrorMsg(msg);
         pushToast(msg, "warn");
       } finally {
-        setLoadingRec(false);
+        if (reqId === navReqIdRef.current) setLoadingRec(false);
       }
     },
     [applyRestRecommendation, pushToast]
   );
 
   const handleScenarioChange = async (scenarioId: string) => {
+    const reqId = ++navReqIdRef.current;
     setActiveScenario(scenarioId);
+    setRecFilter("all");
     setLoadingRec(true);
     setErrorMsg("");
     try {
       const res = await api.selectScenario(scenarioId, 0, true);
+      if (reqId !== navReqIdRef.current) return;
       setDraft(res.draft_state);
       if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
     } catch (err) {
+      if (reqId !== navReqIdRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to load simulator scenario.";
       setErrorMsg(msg);
       pushToast(msg, "warn");
     } finally {
-      setLoadingRec(false);
+      if (reqId === navReqIdRef.current) setLoadingRec(false);
     }
   };
 
   const handleNextTurn = useCallback(async () => {
+    const reqId = ++navReqIdRef.current;
     setLoadingRec(true);
     setErrorMsg("");
     try {
       const res = await api.stepSimulator("next");
+      if (reqId !== navReqIdRef.current) return;
       setDraft(res.draft_state);
       if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
     } catch (err) {
+      if (reqId !== navReqIdRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to advance simulator turn.";
       setErrorMsg(msg);
       pushToast(msg, "warn");
     } finally {
-      setLoadingRec(false);
+      if (reqId === navReqIdRef.current) setLoadingRec(false);
     }
   }, [applyRestRecommendation, pushToast]);
 
   const handleReturnToLive = useCallback(async () => {
+    const reqId = ++navReqIdRef.current;
+    setRecFilter("all");
     setLoadingRec(true);
     setErrorMsg("");
     try {
       const res = await api.returnToLive();
+      if (reqId !== navReqIdRef.current) return;
       setDraft(res.draft_state);
       applyRestRecommendation(res.latest_recommendation);
       pushToast(
@@ -638,28 +653,32 @@ export default function App() {
         "info"
       );
     } catch (err) {
+      if (reqId !== navReqIdRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to sync League Client status.";
       setErrorMsg(msg);
       pushToast(msg, "warn");
     } finally {
-      setLoadingRec(false);
+      if (reqId === navReqIdRef.current) setLoadingRec(false);
     }
   }, [applyRestRecommendation, pushToast]);
 
   const handleQuickRoleSwitch = async (role: RoleName) => {
+    const reqId = ++navReqIdRef.current;
     setLoadingRec(true);
     setErrorMsg("");
     try {
       const res = await api.switchRole(role, true);
+      if (reqId !== navReqIdRef.current) return;
       setDraft(res.draft_state);
       if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
       pushToast(`Switched lane to ${role}`, "info");
     } catch (err) {
+      if (reqId !== navReqIdRef.current) return;
       const msg = err instanceof Error ? err.message : "Failed to switch lane.";
       setErrorMsg(msg);
       pushToast(msg, "warn");
     } finally {
-      setLoadingRec(false);
+      if (reqId === navReqIdRef.current) setLoadingRec(false);
     }
   };
 
@@ -815,7 +834,22 @@ export default function App() {
       }
     }
     setDesktopNotifsEnabled(nextVal);
+    setConfig((prev) =>
+      prev
+        ? { ...prev, notifications: { ...prev.notifications, browser_notifications: nextVal } }
+        : prev
+    );
+    void api.updateConfig({ notifications: { browser_notifications: nextVal } }).catch(() => {});
     pushToast(nextVal ? "Desktop turn alerts enabled" : "Desktop turn alerts muted", "info");
+  };
+
+  const handleToggleSoundAlerts = () => {
+    const nextVal = !soundEnabled;
+    setSoundEnabled(nextVal);
+    setConfig((prev) =>
+      prev ? { ...prev, notifications: { ...prev.notifications, sound_alerts: nextVal } } : prev
+    );
+    void api.updateConfig({ notifications: { sound_alerts: nextVal } }).catch(() => {});
   };
 
   const openCompliance = async () => {
@@ -887,6 +921,27 @@ export default function App() {
   const modeLabel = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM" : "Draft";
   const benchChampions = useMemo(() => draft?.bench_champions ?? [], [draft?.bench_champions]);
 
+  const filteredRecommendations = useMemo(() => {
+    const recs = recommendation?.recommendations ?? [];
+    if (recFilter === "all") return recs;
+    if (recFilter === "winrate") {
+      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate);
+    }
+    if (recFilter === "comfort") {
+      const m = recs.filter((r) => r.personal_games > 0 || r.tag.toLowerCase().includes("comfort"));
+      return m.length ? m : recs;
+    }
+    if (recFilter === "counter") {
+      const m = recs.filter((r) => r.matchup_delta > 0 || r.tag.toLowerCase().includes("counter"));
+      return m.length ? m : recs;
+    }
+    if (recFilter === "synergy") {
+      const m = recs.filter((r) => r.tag.toLowerCase().includes("synergy") || r.synergy_notes.length > 0);
+      return m.length ? m : recs;
+    }
+    return recs;
+  }, [recommendation, recFilter]);
+
   // Global keyboard shortcuts for zero-friction 30-second draft execution
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -922,9 +977,9 @@ export default function App() {
       } else if (e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
-      } else if (["1", "2", "3", "4"].includes(e.key) && recommendation) {
+      } else if (["1", "2", "3", "4"].includes(e.key) && filteredRecommendations.length > 0) {
         const idx = Number(e.key) - 1;
-        const targetRec = recommendation.recommendations[idx];
+        const targetRec = filteredRecommendations[idx];
         if (targetRec) {
           e.preventDefault();
           copyChampionName(targetRec.champion_name);
@@ -933,7 +988,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [inActiveDraft, inSimulator, isAramMode, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
+  }, [inActiveDraft, inSimulator, isAramMode, filteredRecommendations, handleRefreshAdvice, handleNextTurn, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>
@@ -963,27 +1018,6 @@ export default function App() {
     benchChampions.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
     return set;
   }, [unavailableNames, draft, benchChampions]);
-
-  const filteredRecommendations = useMemo(() => {
-    const recs = recommendation?.recommendations ?? [];
-    if (recFilter === "all") return recs;
-    if (recFilter === "winrate") {
-      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate);
-    }
-    if (recFilter === "comfort") {
-      const m = recs.filter((r) => r.personal_games > 0 || r.tag.toLowerCase().includes("comfort"));
-      return m.length ? m : recs;
-    }
-    if (recFilter === "counter") {
-      const m = recs.filter((r) => r.matchup_delta > 0 || r.tag.toLowerCase().includes("counter"));
-      return m.length ? m : recs;
-    }
-    if (recFilter === "synergy") {
-      const m = recs.filter((r) => r.tag.toLowerCase().includes("synergy") || r.synergy_notes.length > 0);
-      return m.length ? m : recs;
-    }
-    return recs;
-  }, [recommendation, recFilter]);
 
   const turnBannerClass = draft?.is_my_turn
     ? draft.turn_action_type === "ban"
@@ -1112,7 +1146,7 @@ export default function App() {
             <button
               id="toggle-sound-btn"
               className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
-              onClick={() => setSoundEnabled((s) => !s)}
+              onClick={handleToggleSoundAlerts}
               title={
                 soundEnabled
                   ? "Mute turn & AI Agent ready chimes"
@@ -1341,7 +1375,11 @@ export default function App() {
                     <button
                       id="launch-simulator-btn"
                       className="btn btn--primary"
-                      onClick={() => handleScenarioChange(activeScenario)}
+                      onClick={() =>
+                        handleScenarioChange(
+                          activeScenario.startsWith("aram") ? "mid_ranked_draft" : activeScenario
+                        )
+                      }
                       disabled={loadingRec}
                       title="Open interactive Draft Simulator to practice Ban/Pick or test LLM failover"
                     >

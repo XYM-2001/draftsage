@@ -172,7 +172,10 @@ def launch_desktop_app(
 
     connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
     url = f"http://{connect_host}:{actual_port}"
-    _wait_for_server(host, actual_port, timeout_seconds=15.0)
+    server_ready = _wait_for_server(host, actual_port, timeout_seconds=15.0)
+    if not server_ready and not server_thread.is_alive():
+        logger.error("DraftSage local backend failed to start on %s:%s.", host, actual_port)
+        return
 
     if not prefer_browser:
         try:
@@ -197,6 +200,12 @@ def launch_desktop_app(
                     window.show()
                 except Exception:
                     pass
+                if sys.platform.startswith("win"):
+                    try:
+                        window.on_top = True
+                        window.on_top = False
+                    except Exception:
+                        pass
                 return True
 
             fastapi_app.state.focus_window = _focus_native_window
@@ -214,6 +223,7 @@ def launch_desktop_app(
             server_thread.join(timeout=3.5)
             return
         except Exception as exc:
+            fastapi_app.state.focus_window = None
             logger.warning("Native WebView unavailable (%s); falling back to default browser.", exc)
 
     # Graceful fallback: open default browser and keep server alive until interrupted

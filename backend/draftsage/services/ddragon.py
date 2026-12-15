@@ -140,6 +140,7 @@ _CORE_CHAMPIONS: tuple[tuple[int, str, str, tuple[str, ...], str, tuple[str, ...
     (161, "Velkoz", "Vel'Koz", ("UTILITY", "MIDDLE"), "AP", ("poke", "artillery", "anti_tank")),
     (143, "Zyra", "Zyra", ("UTILITY", "JUNGLE"), "AP", ("poke", "anti_engage", "teamfight")),
     (26, "Zilean", "Zilean", ("UTILITY", "MIDDLE"), "AP", ("enchanter", "peel", "utility")),
+    (223, "TahmKench", "Tahm Kench", ("TOP", "UTILITY"), "AP", ("tank", "peel", "frontline")),
     (11, "MasterYi", "Master Yi", ("JUNGLE",), "AD", ("skirmisher", "reset", "hypercarry")),
 )
 

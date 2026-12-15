@@ -943,13 +943,26 @@ class DraftAdvisorAgent:
                 system_instruction, user_prompt, context
             )
             allowed_pool = set(pool_status_map.keys()) if (game_mode in {"aram", "aram_mayhem"} and pool_status_map) else None
-            clean_recs = [
-                r
-                for r in payload.recommendations
-                if r.champion_name.lower() not in {u.lower() for u in unavailable}
-                and (allowed_pool is None or r.champion_name.lower() in allowed_pool)
-            ]
-            seen = {r.champion_name.lower() for r in clean_recs}
+            unavailable_low_set = {u.lower() for u in unavailable}
+            clean_recs = []
+            seen: set[str] = set()
+            for r in payload.recommendations:
+                cname = (r.champion_name or "").strip()
+                low = cname.lower()
+                if not cname or low in unavailable_low_set or low in seen:
+                    continue
+                if allowed_pool is not None and low not in allowed_pool:
+                    continue
+                # Drop individual recs whose text violates forbidden Riot policy patterns
+                rec_violations = validate_recommendation_bundle(
+                    recommendations=[r.model_dump(), {"champion_name": "__pad1__"}, {"champion_name": "__pad2__"}],
+                    unavailable_champion_names=set(),
+                    narrative_text="",
+                )
+                if rec_violations:
+                    continue
+                clean_recs.append(r)
+                seen.add(low)
             for fb_rec in fallback.payload.recommendations:
                 if len(clean_recs) >= 4:
                     break
@@ -959,6 +972,16 @@ class DraftAdvisorAgent:
             for i, rec in enumerate(clean_recs[:5], start=1):
                 rec.rank = i
             payload.recommendations = clean_recs[:5]
+
+            # If the LLM narrative itself contained prohibited policy text, replace it with the compliant engine summary
+            narrative_violations = validate_recommendation_bundle(
+                recommendations=[{"champion_name": "__p1__"}, {"champion_name": "__p2__"}, {"champion_name": "__p3__"}],
+                unavailable_champion_names=set(),
+                narrative_text=f"{payload.strategic_summary} {payload.team_comp_gap}",
+            )
+            if narrative_violations:
+                payload.strategic_summary = fallback.payload.strategic_summary
+                payload.team_comp_gap = fallback.payload.team_comp_gap
 
         # Enrich recommendations with Data Dragon portraits, verified OP.GG stats, pool status & Mayhem augments
         recent_lookup = {c.champion_name.lower(): c for c in profile.recent_champions}

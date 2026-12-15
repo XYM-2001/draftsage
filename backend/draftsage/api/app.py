@@ -10,6 +10,8 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -51,6 +53,27 @@ from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
 
 logger = logging.getLogger(__name__)
+
+
+def _refresh_manual_fingerprint(draft: DraftState) -> None:
+    """Recompute draft_fingerprint after manual board, ban, bench, or role edits."""
+    raw = json.dumps(
+        {
+            "source": draft.source,
+            "game_mode": draft.game_mode,
+            "local_role": draft.local_role,
+            "phase": draft.phase,
+            "is_my_turn": draft.is_my_turn,
+            "turn_action_type": draft.turn_action_type,
+            "my_team": [(s.cell_id, s.champion_id, s.intent_champion_name, s.assigned_role) for s in draft.my_team],
+            "their_team": [(s.cell_id, s.champion_id, s.intent_champion_name, s.assigned_role) for s in draft.their_team],
+            "my_bans": [b.champion_id for b in draft.my_bans],
+            "their_bans": [b.champion_id for b in draft.their_bans],
+            "bench": [b.champion_id for b in draft.bench_champions],
+        },
+        sort_keys=True,
+    )
+    draft.draft_fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class ConnectionManager:
@@ -338,6 +361,8 @@ class AppStateContainer:
         draft: DraftState,
         auto_push: bool,
     ) -> None:
+        had_bg = bool(self._bg_llm_task and not self._bg_llm_task.done())
+        self._cancel_background_llm()
         self.current_draft = draft
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
@@ -350,6 +375,8 @@ class AppStateContainer:
                 )
             except Exception as exc:
                 logger.exception("Auto-pushed recommendation failed: %s", exc)
+        elif had_bg:
+            await self.ws_manager.broadcast("ai_refinement_stopped", {"reason": "superseded"})
 
     async def trigger_recommendation(
         self,
@@ -552,6 +579,10 @@ def create_app(
 
     @app.put("/api/config")
     async def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
+        prev_order = list(state.config.llm.provider_order)
+        prev_openai = state.config.llm.providers.get("openai_compatible")
+        prev_openai_sig = (prev_openai.base_url, prev_openai.model) if prev_openai else ("", "")
+
         merged = state.config.model_dump(mode="json")
         for section in ("riot", "opgg", "lcu", "llm", "notifications"):
             patch = getattr(req, section)
@@ -591,6 +622,19 @@ def create_app(
         state.lcu_watcher.default_role = state.config.riot.preferred_role
         state.router.config = state.config
         state.router.rebuild_providers()
+
+        # Immediately clear prior cooldowns whenever the user enters a new API key or changes provider setup
+        if "GEMINI_API_KEY" in saved_secrets:
+            state.router.reset_exhaustion("gemini_api")
+            state.router.reset_exhaustion("antigravity_sdk")
+        new_openai = state.config.llm.providers.get("openai_compatible")
+        new_openai_sig = (new_openai.base_url, new_openai.model) if new_openai else ("", "")
+        if "OPENAI_API_KEY" in saved_secrets or new_openai_sig != prev_openai_sig:
+            state.router.reset_exhaustion("openai_compatible")
+        if state.config.llm.provider_order != prev_order:
+            for pid in state.config.llm.provider_order:
+                state.router._exhausted_until.pop(pid, None)
+                state.router._exhausted_reason.pop(pid, None)
 
         if req.persist:
             try:
@@ -693,11 +737,11 @@ def create_app(
     @app.post("/api/draft/live")
     async def return_to_live_sync() -> dict[str, Any]:
         """Exit Simulator practice mode and immediately resync with the actual League Client."""
+        state._cancel_background_llm()
         live_state = await state.lcu_watcher.poll_once(emit=False)
         state.lcu_watcher._last_fingerprint = live_state.draft_fingerprint
         state.current_draft = live_state
         if live_state.gameflow_phase != "ChampSelect":
-            state._cancel_background_llm()
             state.latest_recommendation = None
             await state.ws_manager.broadcast("recommendation_cleared", {"reason": live_state.gameflow_phase})
         await state.ws_manager.broadcast("draft_state", live_state.model_dump(mode="json"))
@@ -733,10 +777,12 @@ def create_app(
         if draft.source != "lcu" or draft.gameflow_phase != "ChampSelect":
             draft.game_mode = "draft"
             draft.bench_enabled = False
+            draft.bench_champions = []
         state.lcu_watcher.default_role = norm
         for slot in draft.my_team:
             if slot.is_self:
                 slot.assigned_role = norm
+        _refresh_manual_fingerprint(draft)
         if state.current_profile and state.current_profile.data_source == "demo_profile":
             state.current_profile = await state.riot.get_player_profile(
                 game_name=state.current_profile.game_name,
@@ -805,6 +851,7 @@ def create_app(
 
         draft.team_comp = compute_team_comp(draft.my_team, state.ddragon, is_enemy=False)
         draft.enemy_comp = compute_team_comp(draft.their_team, state.ddragon, is_enemy=True)
+        _refresh_manual_fingerprint(draft)
         await state._handle_draft_update(draft, auto_push=req.auto_recommend)
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
@@ -849,6 +896,7 @@ def create_app(
                     )
                 )
 
+        _refresh_manual_fingerprint(draft)
         await state._handle_draft_update(draft, auto_push=req.auto_recommend)
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
@@ -886,6 +934,14 @@ def create_app(
                 b for b in draft.bench_champions if b.champion_name.lower() != info.name.lower()
             ]
         elif req.action == "swap_self":
+            teammate_names = {
+                s.champion_name.lower() for s in draft.my_team if not s.is_self and s.champion_name
+            }
+            if info.name.lower() in teammate_names:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot swap to {info.name}: already held by an allied teammate.",
+                )
             self_slot = next((s for s in draft.my_team if s.is_self), None)
             if self_slot:
                 old_id = self_slot.champion_id
@@ -893,7 +949,9 @@ def create_app(
                 old_key = self_slot.champion_key
                 old_icon = self_slot.icon_url
                 draft.bench_champions = [
-                    b for b in draft.bench_champions if b.champion_name.lower() != info.name.lower()
+                    b
+                    for b in draft.bench_champions
+                    if b.champion_name.lower() not in {info.name.lower(), old_name.lower()}
                 ]
                 if old_name and old_name.lower() != info.name.lower():
                     draft.bench_champions.insert(
@@ -926,6 +984,7 @@ def create_app(
                 )
 
         draft.team_comp = compute_team_comp(draft.my_team, state.ddragon, is_enemy=False)
+        _refresh_manual_fingerprint(draft)
         await state._handle_draft_update(draft, auto_push=req.auto_recommend)
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
@@ -942,7 +1001,7 @@ def create_app(
     ) -> dict[str, Any]:
         """Return OP.GG role or ARAM/Mayhem champion statistics sorted by win rate first (WR > Tier)."""
         eff_mode = (game_mode or state.current_draft.game_mode or "draft").strip().lower()
-        target_role = (role or state.current_draft.local_role or state.config.riot.preferred_role).upper()
+        target_role = (role or state.current_draft.local_role or state.config.riot.preferred_role).strip().upper()
         if eff_mode in {"aram", "aram_mayhem"} or target_role == "ARAM":
             is_mayhem = eff_mode == "aram_mayhem"
             target_role = "ARAM"
@@ -977,6 +1036,8 @@ def create_app(
             eff_mode = "aram_mayhem" if is_mayhem else "aram"
         else:
             eff_mode = "draft"
+            if target_role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                target_role = "MIDDLE"
             stats = await state.opgg.get_lane_meta(target_role, force_refresh=force_refresh)
 
         recent_map = (
@@ -1117,16 +1178,21 @@ def create_app(
     if not dist_dir.is_dir():
         dist_dir = Path(__file__).resolve().parents[3] / "frontend" / "dist"
     if dist_dir.is_dir():
+        dist_resolved = dist_dir.resolve()
         assets_dir = dist_dir / "assets"
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
-            candidate = dist_dir / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(dist_dir / "index.html"))
+            if full_path:
+                try:
+                    candidate = (dist_resolved / full_path).resolve()
+                    if candidate.is_relative_to(dist_resolved) and candidate.is_file():
+                        return FileResponse(str(candidate))
+                except (OSError, ValueError):
+                    pass
+            return FileResponse(str(dist_resolved / "index.html"))
 
     return app
 

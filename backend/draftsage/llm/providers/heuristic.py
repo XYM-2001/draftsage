@@ -567,6 +567,41 @@ class StatisticalFallbackProvider(LLMProvider):
 
         scored.sort(key=lambda x: (x["score"], x["meta_wr"]), reverse=True)
 
+        # Extreme late-draft safeguard: if nearly all lane_meta champions are banned/picked (< 3 left),
+        # supplement with highest-WR unpicked/unbanned flex picks from all_roles_meta to preserve >= 3 choices.
+        if len(scored) < 3:
+            seen_scored = {item["name"].lower() for item in scored}
+            all_roles_meta: dict[str, list[dict[str, Any]]] = context.get("all_roles_meta", {})
+            flex_extras: list[dict[str, Any]] = []
+            for r_stats in all_roles_meta.values():
+                for st in r_stats:
+                    cname = st.get("champion_name", "")
+                    low = cname.lower()
+                    if not cname or low in unavailable or low in seen_scored:
+                        continue
+                    seen_scored.add(low)
+                    wr = float(st.get("win_rate", 50.0))
+                    flex_extras.append(
+                        {
+                            "name": cname,
+                            "tag": "Blind-Safe Flex",
+                            "score": 45.0 + (wr - 49.0) * 6.0,
+                            "meta_wr": wr,
+                            "wr_rank": int(st.get("win_rate_rank", 0) or 0),
+                            "tier": int(st.get("tier", 3) or 3),
+                            "counter_delta": 0.0,
+                            "synergy_delta": 0.0,
+                            "personal_wr": None,
+                            "personal_games": 0,
+                            "mastery_pts": 0,
+                            "counter_notes": [f"Cross-role flex option ({wr:.1f}% OP.GG WR)"],
+                            "synergy_notes": [],
+                            "traits": set(champ_traits.get(low, {}).get("traits", [])),
+                        }
+                    )
+            flex_extras.sort(key=lambda x: x["meta_wr"], reverse=True)
+            scored.extend(flex_extras[: max(0, 4 - len(scored))])
+
         chosen: list[dict[str, Any]] = []
         used_tags: set[str] = set()
         if scored:

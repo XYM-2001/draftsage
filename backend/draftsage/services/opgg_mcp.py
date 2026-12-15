@@ -824,6 +824,7 @@ class OpggMcpClient:
         self._mem_aram_augments: dict[str, tuple[float, list[AramAugmentInfo]]] = {}
         self._live_fail_until: float = 0.0
         self._http: httpx.AsyncClient | None = None
+        self._init_lock = asyncio.Lock()
 
     @staticmethod
     def _cache_put(store: dict[str, Any], key: str, value: Any, max_entries: int = 96) -> None:
@@ -934,29 +935,63 @@ class OpggMcpClient:
                 raw = line[5:].strip()
                 if not raw:
                     continue
-                parsed = json.loads(raw)
-                if "result" in parsed:
-                    return parsed["result"]
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict):
+                    if "error" in parsed:
+                        raise RuntimeError(f"OP.GG MCP SSE error: {parsed['error']}")
+                    if "result" in parsed:
+                        return parsed["result"]
         return None
 
     async def _ensure_initialized(self) -> None:
         if self._session_id:
             return
-        await self._rpc_call(
-            "initialize",
-            {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "DraftSage", "version": "0.2.0"},
-            },
-        )
+        async with self._init_lock:
+            if self._session_id:
+                return
+            await self._rpc_call(
+                "initialize",
+                {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "DraftSage", "version": "0.3.1"},
+                },
+            )
+
+    @staticmethod
+    def _is_expired_session_error(exc: Exception) -> bool:
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            return exc.response.status_code in {400, 404}
+        msg = str(exc).lower()
+        return "session" in msg and any(tok in msg for tok in ("expired", "not found", "invalid", "unknown"))
 
     async def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         await self._ensure_initialized()
-        result = await self._rpc_call(
-            "tools/call",
-            {"name": tool_name, "arguments": arguments},
-        )
+        used_session = self._session_id
+        try:
+            result = await self._rpc_call(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments},
+            )
+        except Exception as exc:
+            if used_session and self._is_expired_session_error(exc):
+                logger.info(
+                    "OP.GG MCP session expired during '%s'; re-initializing session and retrying once.",
+                    tool_name,
+                )
+                async with self._init_lock:
+                    if self._session_id == used_session:
+                        self._session_id = None
+                await self._ensure_initialized()
+                result = await self._rpc_call(
+                    "tools/call",
+                    {"name": tool_name, "arguments": arguments},
+                )
+            else:
+                raise
         if not result:
             return None
         if isinstance(result, dict) and result.get("isError"):
@@ -978,7 +1013,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.2.0",
+                "client_app": "DraftSage/0.3.1",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1056,7 +1091,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.2.0",
+                        "client_app": "DraftSage/0.3.1",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1308,7 +1343,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.3.0",
+            "client_app": "DraftSage/0.3.1",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1366,7 +1401,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.3.0",
+                        "client_app": "DraftSage/0.3.1",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -1459,7 +1494,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.3.0",
+                        "client_app": "DraftSage/0.3.1",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -1565,7 +1600,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.3.0",
+                        "client_app": "DraftSage/0.3.1",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None

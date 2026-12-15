@@ -646,9 +646,15 @@ def parse_champ_select_session(
     their_slots = _to_slots(their_team_raw)
     bench_entries = [_to_bench(cid) for cid in dict.fromkeys(bench_ids)]
 
-    timer = clean.get("timer") or {}
+    raw_timer = clean.get("timer")
+    timer = raw_timer if isinstance(raw_timer, dict) else {}
     phase = str(timer.get("phase", "FINALIZATION" if is_aram_mode else "BAN_PICK") or "BAN_PICK")
-    time_left = int(timer.get("adjustedTimeLeftInPhase", timer.get("timeLeftInPhase", 0)) or 0)
+    time_left = _safe_int(
+        timer.get("adjustedTimeLeftInPhase")
+        if timer.get("adjustedTimeLeftInPhase") is not None
+        else timer.get("timeLeftInPhase"),
+        0,
+    )
     my_side: Literal["blue", "red"] = "blue" if local_cell_id < 5 else "red"
 
     # In ARAM & ARAM: Mayhem there are no turn-by-turn actions; you can swap freely from the bench throughout Champ Select
