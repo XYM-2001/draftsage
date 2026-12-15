@@ -17,6 +17,7 @@ import {
   TrendingUp,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -27,7 +28,15 @@ import { OpggMetaView } from "./components/OpggMetaView";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { SetupWizardModal } from "./components/SetupWizardModal";
 import { TeamRail } from "./components/TeamRail";
-import { api, buildWsUrl, playTurnChime, sendDesktopTurnNotification } from "./lib/api";
+import {
+  api,
+  buildWsUrl,
+  formatProviderLabel,
+  playAiReadyChime,
+  playTurnChime,
+  sendDesktopAiReadyNotification,
+  sendDesktopTurnNotification,
+} from "./lib/api";
 import type {
   AppConfig,
   BootstrapPayload,
@@ -61,6 +70,20 @@ interface ToastItem {
   id: number;
   message: string;
   tone: "info" | "success" | "warn";
+}
+
+interface AiPushNotice {
+  providerLabel: string;
+  model: string;
+  turnType: "ban" | "pick";
+  role: string;
+  topPicks: string[];
+  latencyMs: number;
+}
+
+function isAgenticRecommendation(rec: DraftRecommendationResponse | null | undefined): boolean {
+  if (!rec || rec.is_preliminary) return false;
+  return rec.provider_used !== "instant_opgg_engine" && rec.provider_used !== "statistical_fallback";
 }
 
 function formatMastery(points: number): string {
@@ -177,6 +200,8 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
   const [refiningAi, setRefiningAi] = useState(false);
+  const [aiPushNotice, setAiPushNotice] = useState<AiPushNotice | null>(null);
+  const [aiFlashActive, setAiFlashActive] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [desktopNotifsEnabled, setDesktopNotifsEnabled] = useState(false);
@@ -191,6 +216,9 @@ export default function App() {
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
   const lastChimeKeyRef = useRef<string>("");
+  const lastAiNotifiedAtRef = useRef<number>(0);
+  const aiNoticeTimerRef = useRef<number | null>(null);
+  const aiFlashTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     soundRef.current = soundEnabled;
@@ -200,13 +228,66 @@ export default function App() {
     desktopNotifsRef.current = desktopNotifsEnabled;
   }, [desktopNotifsEnabled]);
 
+  useEffect(() => {
+    return () => {
+      if (aiNoticeTimerRef.current) window.clearTimeout(aiNoticeTimerRef.current);
+      if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
+    };
+  }, []);
+
   const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 2800);
+    }, 3200);
   }, []);
+
+  const clearAiPushNotice = useCallback(() => {
+    if (aiNoticeTimerRef.current) {
+      window.clearTimeout(aiNoticeTimerRef.current);
+      aiNoticeTimerRef.current = null;
+    }
+    setAiPushNotice(null);
+  }, []);
+
+  const triggerAgenticAiNotice = useCallback(
+    (rec: DraftRecommendationResponse) => {
+      const providerLabel = formatProviderLabel(rec.provider_used);
+      const topPicks = rec.recommendations.slice(0, 3).map((r) => r.champion_name);
+      const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
+
+      setAiPushNotice({
+        providerLabel,
+        model: rec.model_used,
+        turnType: rec.turn_type,
+        role: rec.role,
+        topPicks,
+        latencyMs: rec.latency_ms,
+      });
+
+      if (aiNoticeTimerRef.current) window.clearTimeout(aiNoticeTimerRef.current);
+      aiNoticeTimerRef.current = window.setTimeout(() => {
+        setAiPushNotice(null);
+        aiNoticeTimerRef.current = null;
+      }, 7500);
+
+      setAiFlashActive(true);
+      if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
+      aiFlashTimerRef.current = window.setTimeout(() => {
+        setAiFlashActive(false);
+        aiFlashTimerRef.current = null;
+      }, 1800);
+
+      pushToast(
+        `AI Agent pushed ${actionLabel} (${providerLabel}): ${topPicks.join(" · ") || rec.role}`,
+        "success"
+      );
+      if (soundRef.current) playAiReadyChime();
+      if (desktopNotifsRef.current) sendDesktopAiReadyNotification(rec);
+    },
+    [pushToast]
+  );
 
   const copyChampionName = useCallback(
     async (name: string) => {
@@ -260,6 +341,9 @@ export default function App() {
         if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
 
         if (data.latest_recommendation) {
+          if (isAgenticRecommendation(data.latest_recommendation)) {
+            lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
+          }
           setRecommendation(data.latest_recommendation);
         } else if (data.draft_state.is_my_turn) {
           setLoadingRec(true);
@@ -357,6 +441,7 @@ export default function App() {
               setRecommendation(null);
               setLoadingRec(false);
               setRefiningAi(false);
+              clearAiPushNotice();
               lastChimeKeyRef.current = "";
               break;
             case "recommendation_error": {
@@ -374,24 +459,22 @@ export default function App() {
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
               const isPrelim = Boolean(rec.is_preliminary);
-              setRecommendation((prev) => {
-                if (
-                  !isPrelim &&
-                  prev?.is_preliminary &&
-                  rec.provider_used !== "instant_opgg_engine" &&
-                  rec.provider_used !== "statistical_fallback"
-                ) {
-                  pushToast(`AI draft answer ready (${rec.provider_used})`, "success");
-                }
-                return rec;
-              });
+              const isAgenticAi = isAgenticRecommendation(rec);
+              setRecommendation(rec);
               setLoadingRec(false);
               setRefiningAi(isPrelim);
               setErrorMsg("");
-              if (!isPrelim) {
+              if (isPrelim) {
+                clearAiPushNotice();
+              } else {
                 setExpandedCards({});
               }
-              if (rec.auto_pushed) {
+              if (isAgenticAi) {
+                if (rec.generated_at !== lastAiNotifiedAtRef.current) {
+                  lastAiNotifiedAtRef.current = rec.generated_at;
+                  triggerAgenticAiNotice(rec);
+                }
+              } else if (rec.auto_pushed) {
                 const chimeKey = `${rec.turn_type}:${rec.role}:${rec.board_picks_considered?.enemies_revealed?.join(",") || ""}:${rec.board_picks_considered?.bans?.join(",") || ""}`;
                 if (lastChimeKeyRef.current !== chimeKey) {
                   lastChimeKeyRef.current = chimeKey;
@@ -433,28 +516,38 @@ export default function App() {
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
     };
-  }, [pushToast]);
+  }, [clearAiPushNotice, pushToast, triggerAgenticAiNotice]);
 
-  const applyRestRecommendation = useCallback((rec: DraftRecommendationResponse | null) => {
-    if (!rec) {
-      setRecommendation(null);
-      setRefiningAi(false);
-      return;
-    }
-    setRecommendation((prev) => {
-      // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
-      if (
-        prev &&
-        !prev.is_preliminary &&
-        rec.is_preliminary &&
-        prev.generated_at >= rec.generated_at
-      ) {
-        return prev;
+  const applyRestRecommendation = useCallback(
+    (rec: DraftRecommendationResponse | null) => {
+      if (!rec) {
+        clearAiPushNotice();
+        setRecommendation(null);
+        setRefiningAi(false);
+        return;
       }
-      setRefiningAi(Boolean(rec.is_preliminary));
-      return rec;
-    });
-  }, []);
+      if (rec.is_preliminary) {
+        clearAiPushNotice();
+      } else if (isAgenticRecommendation(rec) && rec.generated_at !== lastAiNotifiedAtRef.current) {
+        lastAiNotifiedAtRef.current = rec.generated_at;
+        triggerAgenticAiNotice(rec);
+      }
+      setRecommendation((prev) => {
+        // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
+        if (
+          prev &&
+          !prev.is_preliminary &&
+          rec.is_preliminary &&
+          prev.generated_at >= rec.generated_at
+        ) {
+          return prev;
+        }
+        setRefiningAi(Boolean(rec.is_preliminary));
+        return rec;
+      });
+    },
+    [clearAiPushNotice, triggerAgenticAiNotice]
+  );
 
   const handleRefreshAdvice = useCallback(
     async (turnOverride?: "ban" | "pick") => {
@@ -535,7 +628,7 @@ export default function App() {
     try {
       const res = await api.switchRole(role, true);
       setDraft(res.draft_state);
-      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
       pushToast(`Switched lane to ${role}`, "info");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to switch lane.";
@@ -562,7 +655,7 @@ export default function App() {
           auto_recommend: true,
         });
         setDraft(res.draft_state);
-        if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+        if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
         pushToast(
           championName
             ? `Locked ${championName} on ${target.slot.display_label} — recalculated all picks`
@@ -577,7 +670,7 @@ export default function App() {
           auto_recommend: true,
         });
         setDraft(res.draft_state);
-        if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+        if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
         pushToast(`Added ban: ${championName}`, "info");
       }
     } catch (err) {
@@ -600,7 +693,7 @@ export default function App() {
         auto_recommend: true,
       });
       setDraft(res.draft_state);
-      if (res.latest_recommendation) setRecommendation(res.latest_recommendation);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
       pushToast(`Removed ban: ${championName}`, "info");
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to remove ban.";
@@ -885,8 +978,12 @@ export default function App() {
             id="toggle-desktop-notifs-btn"
             className={`btn btn--ghost btn--icon ${desktopNotifsEnabled ? "btn--icon-active" : ""}`}
             onClick={handleToggleDesktopAlerts}
-            title={desktopNotifsEnabled ? "Mute desktop turn push alerts" : "Enable OS desktop turn push alerts"}
-            aria-label="Toggle desktop turn notifications"
+            title={
+              desktopNotifsEnabled
+                ? "Mute OS desktop turn & AI Agent push alerts"
+                : "Enable OS desktop turn & AI Agent push alerts"
+            }
+            aria-label="Toggle desktop notifications"
           >
             {desktopNotifsEnabled ? <Bell size={15} /> : <BellOff size={15} />}
           </button>
@@ -895,7 +992,11 @@ export default function App() {
             id="toggle-sound-btn"
             className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
             onClick={() => setSoundEnabled((s) => !s)}
-            title={soundEnabled ? "Mute turn alert chime" : "Enable turn alert chime"}
+            title={
+              soundEnabled
+                ? "Mute turn & AI Agent ready chimes"
+                : "Enable turn & AI Agent ready chimes"
+            }
             aria-label="Toggle audio alerts"
           >
             {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
@@ -1212,7 +1313,7 @@ export default function App() {
                       <span className="meta-pill meta-pill--gold">
                         {recommendation.provider_used === "instant_opgg_engine"
                           ? "Instant (Non-LLM)"
-                          : recommendation.provider_used}
+                          : formatProviderLabel(recommendation.provider_used)}
                       </span>
                       <span className="meta-pill">{recommendation.latency_ms}ms</span>
                     </>
@@ -1220,6 +1321,53 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {aiPushNotice && (
+              <div id="ai-push-banner" className="ai-push-banner" role="status" aria-live="polite">
+                <div className="ai-push-banner-left">
+                  <span className="ai-push-icon">
+                    <Sparkles size={14} />
+                  </span>
+                  <div className="ai-push-text">
+                    <div className="ai-push-title">
+                      <span>
+                        AI Agent Pushed {aiPushNotice.turnType === "ban" ? "Bans" : "Picks"} (
+                        {aiPushNotice.role})
+                      </span>
+                      <span className="ai-push-provider">{aiPushNotice.providerLabel}</span>
+                      {aiPushNotice.latencyMs > 0 && (
+                        <span className="field-hint mono">{aiPushNotice.latencyMs}ms</span>
+                      )}
+                    </div>
+                    <div className="ai-push-sub">
+                      {aiPushNotice.topPicks.length > 0
+                        ? `Top AI recommendations: ${aiPushNotice.topPicks.join(" · ")}`
+                        : "Recommendations upgraded with full AI draft analysis."}
+                    </div>
+                  </div>
+                </div>
+                <div className="ai-push-actions">
+                  {centerTab !== "advice" && (
+                    <button
+                      className="btn btn--emerald"
+                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      onClick={() => setCenterTab("advice")}
+                    >
+                      View AI {aiPushNotice.turnType === "ban" ? "Bans" : "Picks"}
+                    </button>
+                  )}
+                  <button
+                    id="dismiss-ai-push-banner-btn"
+                    className="btn btn--ghost btn--icon"
+                    onClick={clearAiPushNotice}
+                    title="Dismiss AI push notification"
+                    aria-label="Dismiss AI notification"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
 
             {centerTab === "opgg_meta" ? (
               <OpggMetaView
@@ -1277,7 +1425,7 @@ export default function App() {
                     <span>Evaluating all candidates by OP.GG win rate against all 10 draft slots...</span>
                   </div>
                 ) : recommendation ? (
-                  <div className="rec-list">
+                  <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
                     {filteredRecommendations.map((rec) => {
                       const isBan = recommendation.turn_type === "ban";
                       const isComfort = rec.tag.toLowerCase().includes("comfort");

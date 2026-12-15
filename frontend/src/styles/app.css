@@ -1780,3 +1780,104 @@
   background: rgba(10, 15, 23, 0.6);
 }
 
+/* --- Agentic AI Push Notification Banner & Card Upgrade Flash --- */
+.ai-push-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.16), rgba(201, 162, 75, 0.12));
+  border-bottom: 1px solid rgba(52, 211, 153, 0.36);
+  animation: aiBannerSlideIn 220ms ease-out;
+}
+
+.ai-push-banner-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ai-push-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 185, 129, 0.2);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: var(--emerald);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.ai-push-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ai-push-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 700;
+  color: #ecfdf5;
+}
+
+.ai-push-provider {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(201, 162, 75, 0.18);
+  border: 1px solid rgba(201, 162, 75, 0.4);
+  color: var(--gold-bright);
+}
+
+.ai-push-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-push-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@keyframes aiBannerSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.rec-list--ai-flash .rec-card {
+  animation: aiCardFlash 1.7s ease-out;
+}
+
+@keyframes aiCardFlash {
+  0% {
+    border-color: rgba(52, 211, 153, 0.85);
+    box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.45), 0 0 22px rgba(16, 185, 129, 0.24);
+  }
+  100% {
+    border-color: var(--border-subtle);
+    box-shadow: none;
+  }
+}

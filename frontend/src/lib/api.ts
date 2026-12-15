@@ -210,6 +210,38 @@ export function playTurnChime(kind: "ban" | "pick") {
   }
 }
 
+export function playAiReadyChime() {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    // Distinct crystalline ascending E5 -> B5 -> E6 bell chime so AI push is unmistakable by ear
+    const freqs = [659.25, 987.77, 1318.51];
+
+    freqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(f, now + idx * 0.08);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.08);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + idx * 0.08 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.08 + 0.3);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.08);
+      osc.stop(now + idx * 0.08 + 0.32);
+    });
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 750);
+  } catch {
+    // Audio playback blocked before user gesture
+  }
+}
+
 export function sendDesktopTurnNotification(rec: DraftRecommendationResponse) {
   try {
     if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
@@ -217,12 +249,53 @@ export function sendDesktopTurnNotification(rec: DraftRecommendationResponse) {
       .slice(0, 3)
       .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
       .join(" · ");
+    const prefix = rec.is_preliminary ? "DraftSage Instant" : "DraftSage";
     const title =
       rec.turn_type === "ban"
-        ? `DraftSage — Your Turn to Ban (${rec.role})`
-        : `DraftSage — Your Turn to Pick (${rec.role})`;
+        ? `${prefix} — Your Turn to Ban (${rec.role})`
+        : `${prefix} — Your Turn to Pick (${rec.role})`;
     new Notification(title, {
       body: topNames || rec.strategic_summary,
+      tag: "draftsage-turn",
+      silent: false,
+    });
+  } catch {
+    // Desktop notifications unsupported in this context
+  }
+}
+
+export function formatProviderLabel(providerId: string): string {
+  switch (providerId) {
+    case "antigravity_cli":
+      return "Antigravity CLI";
+    case "antigravity_sdk":
+      return "Antigravity SDK";
+    case "gemini_api":
+      return "Gemini API";
+    case "openai_compatible":
+      return "OpenAI-Compatible";
+    case "instant_opgg_engine":
+      return "Instant OP.GG Engine";
+    case "statistical_fallback":
+      return "Statistical Engine";
+    default:
+      return providerId;
+  }
+}
+
+export function sendDesktopAiReadyNotification(rec: DraftRecommendationResponse) {
+  try {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const topNames = rec.recommendations
+      .slice(0, 3)
+      .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
+      .join(" · ");
+    const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
+    const providerLabel = formatProviderLabel(rec.provider_used);
+    const title = `DraftSage AI Agent Ready — ${actionLabel} (${rec.role})`;
+    new Notification(title, {
+      body: `${topNames || rec.strategic_summary} · via ${providerLabel}`,
+      tag: "draftsage-ai-ready",
       silent: false,
     });
   } catch {
