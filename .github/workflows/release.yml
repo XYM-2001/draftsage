@@ -40,7 +40,7 @@ jobs:
           - os: windows-latest
             artifact_name: DraftSage-windows-x64
             smoke_binary: dist/DraftSage/DraftSage.exe
-          - os: macos-latest
+          - os: macos-14
             artifact_name: DraftSage-macos-arm64
             smoke_binary: dist/DraftSage.app/Contents/MacOS/DraftSage
           - os: ubuntu-latest
@@ -72,7 +72,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          if [[ "${{ matrix.os }}" == "windows-latest" || "${{ matrix.os }}" == "macos-latest" ]]; then
+          if [[ "${{ matrix.os }}" == windows-* || "${{ matrix.os }}" == macos-* ]]; then
             pip install -e ".[desktop]"
           else
             pip install -e .
@@ -170,7 +170,7 @@ jobs:
           Compress-Archive -Path "dist\DraftSage\*" -DestinationPath "release_assets\DraftSage-windows-x64-portable.zip" -Force
 
       - name: Sign/Notarize macOS .app & build .dmg installer
-        if: matrix.os == 'macos-latest'
+        if: startsWith(matrix.os, 'macos-')
         shell: bash
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -226,8 +226,8 @@ jobs:
           path: release_assets/*
 
   publish-release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    needs: [verify, build]
+    if: always() && needs.verify.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -241,10 +241,17 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
+          shopt -s nullglob
+          files=(artifacts/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release artifacts were built; aborting publish."
+            exit 1
+          fi
+          ls -lh "${files[@]}"
           if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* -R "$REPO" --clobber
+            gh release upload "$TAG" "${files[@]}" -R "$REPO" --clobber
           else
-            gh release create "$TAG" artifacts/* -R "$REPO" \
+            gh release create "$TAG" "${files[@]}" -R "$REPO" \
               --title "DraftSage $TAG — Native Desktop App" \
               --notes "## Native Desktop App (Zero Terminal · Zero Virtual Environment)
 
