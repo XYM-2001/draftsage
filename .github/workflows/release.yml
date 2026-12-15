@@ -40,7 +40,7 @@ jobs:
           - os: windows-latest
             artifact_name: DraftSage-windows-x64
             smoke_binary: dist/DraftSage/DraftSage.exe
-          - os: macos-14
+          - os: macos-latest
             artifact_name: DraftSage-macos-arm64
             smoke_binary: dist/DraftSage.app/Contents/MacOS/DraftSage
           - os: ubuntu-latest
