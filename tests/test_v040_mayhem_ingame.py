@@ -392,3 +392,127 @@ def test_api_mayhem_endpoints_zero_llm_and_edge_cases(tmp_path):
             json={"champion_name": "NoSuchChamp999", "offered": ["Deft"]},
         )
         assert ev_bad.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_v041_sparse_slots_typos_kiwi_jade_and_live_monitor(tmp_path):
+    """Regression suite for v0.4.1 deep sanity audit fixes."""
+    catalog = _build_offline_mayhem_catalog("Jinx", traits=["marksman", "hypercarry"], damage_type="AD")
+
+    # 1. Sparse slots (Slot 1 empty after 'I Refreshed This', Slot 2 = S, Slot 3 = C)
+    # Must preserve real 0..2 slot indices so Slot 2 stays Slot 2 and Slot 3 stays Slot 3!
+    sparse = evaluate_augment_offer(
+        champion_name="Jinx",
+        catalog=catalog,
+        offered=["", "Vulnerability", "Bread And Jam"],
+        rarity="gold",
+        refreshes_available=[False, True, True],
+    )
+    assert sparse.recommended_pick == "Vulnerability"
+    assert sparse.recommended_pick_slot == 1
+    assert sparse.slots_to_refresh == [2]
+    assert "Slot 3" in sparse.headline
+    assert "Keep Slot 2 untouched" in sparse.detail
+    assert "Slot 1" not in sparse.headline
+
+    # 2. All-unmatched typo input returns helpful guidance instead of bogus REFRESH math
+    typo = evaluate_augment_offer(
+        champion_name="Jinx",
+        catalog=catalog,
+        offered=["zzznonexistent1", "zzznonexistent2", ""],
+        rarity="gold",
+        refreshes_available=[True, True, True],
+    )
+    assert typo.should_refresh is False
+    assert typo.verdict == "PICK_BEST_NO_REFRESH"
+    assert typo.recommended_pick == ""
+    assert "autocomplete" in typo.headline.lower() or "matching" in typo.headline.lower()
+
+    # 3. Live Client Data API detects KIWI_JADE and queue_id=3270 as ARAM: Mayhem
+    ddragon = DataDragonService()
+    jade = parse_live_client_payload(
+        {
+            "activePlayer": {"level": 11, "riotId": "Hero#NA1"},
+            "allPlayers": [
+                {
+                    "championName": "Jinx",
+                    "rawChampionName": "game_character_displayname_Jinx",
+                    "riotId": "Hero#NA1",
+                    "isDead": False,
+                    "level": 11,
+                }
+            ],
+            "gameData": {"gameMode": "KIWI_JADE", "gameTime": 612.0, "mapNumber": 12},
+        },
+        ddragon=ddragon,
+    )
+    assert jade.is_mayhem is True
+    assert jade.unlocked_augment_slots == 3
+    assert jade.current_augment_milestone == 11
+    assert jade.next_augment_level == 15
+
+    q3270 = parse_live_client_payload(
+        {
+            "activePlayer": {"level": 3, "riotId": "Hero#NA1"},
+            "allPlayers": [
+                {"championName": "Jinx", "riotId": "Hero#NA1", "isDead": False, "level": 3}
+            ],
+            "gameData": {"gameMode": "ARAM", "gameTime": 20.0, "mapNumber": 12},
+        },
+        ddragon=ddragon,
+        hint_queue_id=3270,
+    )
+    assert q3270.is_mayhem is True
+    assert q3270.can_select_augment_now is True
+
+    # 4. Continuous InProgress live-game monitor starts on InProgress, pushes level changes, stops on Lobby
+    import asyncio
+    from draftsage.api.app import AppStateContainer
+    from draftsage.services.lcu_watcher import build_non_draft_state
+    from draftsage.services.live_game import LiveGameState
+
+    cfg = AppConfig()
+    cfg.opgg.mcp_url = "http://127.0.0.1:1/offline"
+    state = AppStateContainer(config=cfg, secrets=SecretStore(), cache_path=tmp_path / "mon.db", start_lcu=False)
+    broadcasts: list[tuple[str, dict]] = []
+
+    async def fake_broadcast(ev: str, payload):
+        broadcasts.append((ev, payload))
+
+    state.ws_manager.broadcast = fake_broadcast  # type: ignore[method-assign]
+
+    levels = iter([3, 7, 7])
+
+    async def fake_fetch_live_game(**_kwargs):
+        lvl = next(levels, 7)
+        return LiveGameState(
+            in_game=True,
+            source="live_client_api",
+            game_mode="KIWI",
+            normalized_mode="aram_mayhem",
+            is_mayhem=True,
+            champion_name="Jinx",
+            champion_key="Jinx",
+            level=lvl,
+            unlocked_augment_slots=1 if lvl == 3 else 2,
+            current_augment_milestone=lvl,
+            next_augment_level=7 if lvl == 3 else 11,
+            can_select_augment_now=True,
+        )
+
+    state.live_game.fetch_live_game = fake_fetch_live_game  # type: ignore[method-assign]
+    state.current_draft = build_non_draft_state(gameflow_phase="InProgress", lcu_connected=True)
+    state._start_live_game_monitor(poll_seconds=0.05)
+    await asyncio.sleep(0.18)
+
+    live_events = [p for ev, p in broadcasts if ev == "live_game_state"]
+    # Broadcasted on initial Lvl 3 AND on Lvl 7 level-up, NOT duplicated when Lvl 7 stayed unchanged!
+    assert [e["level"] for e in live_events] == [3, 7]
+
+    # Exiting InProgress -> Lobby cancels monitor cleanly and clears in_game
+    lobby_draft = build_non_draft_state(gameflow_phase="Lobby", lcu_connected=True)
+    await state._handle_lcu_update(lobby_draft, auto_push=False)
+    assert state._live_sync_task is None
+    assert state.current_live_game.in_game is False
+    await state.shutdown()
+

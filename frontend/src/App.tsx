@@ -226,6 +226,8 @@ export default function App() {
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
   const lastChimeKeyRef = useRef<string>("");
   const lastAiNotifiedAtRef = useRef<number>(0);
+  const lastAutoOpenedMatchRef = useRef<string>("");
+  const lastUnlockedSlotsRef = useRef<number>(0);
   const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
   const navReqIdRef = useRef<number>(0);
@@ -481,12 +483,30 @@ export default function App() {
               if (nextLive.in_game && nextLive.champion_name) {
                 setSuggestedMayhemChamp(nextLive.champion_name);
                 if (nextLive.is_mayhem) {
-                  setAppView("mayhem_ingame");
-                  pushToast(
-                    `Live ARAM: Mayhem detected (${nextLive.champion_name}) — In-Game Augment Advisor ready`,
-                    "success"
-                  );
+                  const matchKey = `${nextLive.champion_name}:${nextLive.normalized_mode}`;
+                  if (lastAutoOpenedMatchRef.current !== matchKey) {
+                    lastAutoOpenedMatchRef.current = matchKey;
+                    lastUnlockedSlotsRef.current = nextLive.unlocked_augment_slots;
+                    setAppView("mayhem_ingame");
+                    pushToast(
+                      `Live ARAM: Mayhem detected (${nextLive.champion_name}) — In-Game Augment Advisor ready`,
+                      "success"
+                    );
+                  } else if (
+                    nextLive.unlocked_augment_slots > lastUnlockedSlotsRef.current &&
+                    nextLive.current_augment_milestone > 0
+                  ) {
+                    lastUnlockedSlotsRef.current = nextLive.unlocked_augment_slots;
+                    pushToast(
+                      `Level ${nextLive.current_augment_milestone} Augment Unlocked (${nextLive.champion_name}) — Ready to choose!`,
+                      "success"
+                    );
+                    if (soundRef.current) playTurnChime("pick");
+                  }
                 }
+              } else if (!nextLive.in_game) {
+                lastAutoOpenedMatchRef.current = "";
+                lastUnlockedSlotsRef.current = 0;
               }
               break;
             }
@@ -1006,6 +1026,11 @@ export default function App() {
         setSettingsOpen(false);
         setWizardOpen(false);
         setComplianceOpen(false);
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen(true);
+      } else if (appView !== "draft") {
+        return;
       } else if ((e.key === "r" || e.key === "R") && inActiveDraft) {
         e.preventDefault();
         handleRefreshAdvice();
@@ -1018,9 +1043,6 @@ export default function App() {
       } else if ((e.key === "n" || e.key === "N") && inSimulator && !isAramMode) {
         e.preventDefault();
         handleNextTurn();
-      } else if (e.key === ",") {
-        e.preventDefault();
-        setSettingsOpen(true);
       } else if (["1", "2", "3", "4"].includes(e.key) && filteredRecommendations.length > 0) {
         const idx = Number(e.key) - 1;
         const targetRec = filteredRecommendations[idx];
@@ -1032,7 +1054,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [inActiveDraft, inSimulator, isAramMode, filteredRecommendations, handleRefreshAdvice, handleNextTurn, copyChampionName]);
+  }, [appView, inActiveDraft, inSimulator, isAramMode, filteredRecommendations, handleRefreshAdvice, handleNextTurn, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>

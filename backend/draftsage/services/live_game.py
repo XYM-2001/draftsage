@@ -178,12 +178,12 @@ def parse_live_client_payload(
                 if iname and iname not in items:
                     items.append(iname)
 
-    # Determine whether this active match is ARAM: Mayhem (KIWI) / ARAM
+    # Determine whether this active match is ARAM: Mayhem (KIWI / KIWI_JADE) / ARAM
     is_mayhem = (
-        raw_mode in {"KIWI", "ARAM_MAYHEM"}
+        raw_mode in {"KIWI", "KIWI_JADE", "ARAM_MAYHEM", "ARAM: MAYHEM"}
         or "MAYHEM" in raw_mode
         or hint_mode == "aram_mayhem"
-        or hint_queue_id in {2400, 2401, 2402}
+        or hint_queue_id in {2400, 2401, 2402, 3270}
         or "mayhem" in (hint_queue_name or "").lower()
     )
     if is_mayhem:

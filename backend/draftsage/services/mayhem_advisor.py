@@ -238,8 +238,14 @@ def evaluate_augment_offer(
     command_line_headliner: bool = False,
 ) -> MayhemAugmentEvaluation:
     """Evaluate 1-3 offered ARAM: Mayhem augments and give an exact non-LLM pick + refresh plan."""
-    clean_offered = [str(o or "").strip() for o in offered[:3] if str(o or "").strip()]
-    if not clean_offered:
+    # Preserve real 0..2 screen slot positions even when a slot is temporarily empty
+    # (e.g. ["", "Vulnerability", "Bread And Jam"] -> slots 1 & 2 = "Slot 2" & "Slot 3").
+    indexed_offered: list[tuple[int, str]] = [
+        (idx, str(o or "").strip())
+        for idx, o in enumerate(offered[:3])
+        if str(o or "").strip()
+    ]
+    if not indexed_offered:
         return MayhemAugmentEvaluation(
             champion_name=champion_name,
             data_source=data_source,
@@ -252,17 +258,19 @@ def evaluate_augment_offer(
             detail="Enter the 3 augments shown on your screen for instant OP.GG tier ranking and refresh math.",
         )
 
-    # Normalize per-slot refresh flags matching offered list length
-    slot_refreshes: list[bool] = []
-    for idx in range(len(clean_offered)):
-        if refreshes_available is not None and idx < len(refreshes_available):
-            slot_refreshes.append(bool(refreshes_available[idx]))
+    # Normalize per-slot refresh flags matching original screen slot positions
+    slot_refresh_map: dict[int, bool] = {}
+    for pos_in_list, (screen_idx, _) in enumerate(indexed_offered):
+        if refreshes_available is not None and screen_idx < len(refreshes_available):
+            slot_refresh_map[screen_idx] = bool(refreshes_available[screen_idx])
+        elif refreshes_available is not None and pos_in_list < len(refreshes_available):
+            slot_refresh_map[screen_idx] = bool(refreshes_available[pos_in_list])
         else:
-            slot_refreshes.append(True)
+            slot_refresh_map[screen_idx] = True
 
     # Match offered cards against catalog
     matched_list: list[AramAugmentInfo | None] = [
-        match_augment_in_catalog(q, catalog, preferred_rarity=rarity) for q in clean_offered
+        match_augment_in_catalog(q, catalog, preferred_rarity=rarity) for _, q in indexed_offered
     ]
     active_rarity = _infer_active_rarity(matched_list, rarity)
 
@@ -307,8 +315,8 @@ def evaluate_augment_offer(
 
     # Build evaluated options and sort strongest-first
     raw_options: list[EvaluatedAugmentOption] = []
-    for slot_idx, (query, aug) in enumerate(zip(clean_offered, matched_list)):
-        can_refresh = slot_refreshes[slot_idx]
+    for (slot_idx, query), aug in zip(indexed_offered, matched_list):
+        can_refresh = slot_refresh_map.get(slot_idx, True)
         if aug is not None:
             p_rank = pool_rank_map.get(aug.name.lower(), 0)
             p_total = pool_total if p_rank > 0 else len(catalog)
@@ -356,7 +364,7 @@ def evaluate_augment_offer(
                     percentile=45.0,
                     pool_rank=0,
                     pool_total=pool_total,
-                    description="Not listed in this champion's live OP.GG sample yet — treated as neutral B-tier.",
+                    description="Not listed in this champion's live OP.GG sample yet — pick from autocomplete or verify spelling.",
                     refresh_available=can_refresh,
                 )
             )
@@ -367,6 +375,51 @@ def evaluate_augment_offer(
     )
     for idx, opt in enumerate(ranked, start=1):
         opt.rank = idx
+
+    # If none of the typed inputs matched any augment in the catalog, guide the user cleanly
+    if not any(opt.matched for opt in ranked):
+        for opt in ranked:
+            opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
+            opt.reason = "No matching OP.GG augment found yet — keep typing or click a suggestion from the dropdown."
+        chase_candidates = [a for a in remaining_pool if a.tier <= 1] or remaining_pool
+        return MayhemAugmentEvaluation(
+            champion_name=champion_name,
+            data_source=data_source,
+            uses_llm=False,
+            engine="opgg_augment_math",
+            active_rarity=active_rarity,
+            refresh_target_rarity=refresh_target_rarity,
+            command_line_headliner=command_line_headliner,
+            verdict="PICK_BEST_NO_REFRESH",
+            should_refresh=False,
+            recommended_pick="",
+            recommended_pick_grade="",
+            recommended_pick_slot=ranked[0].slot_index,
+            slots_to_refresh=[],
+            headline="Pick matching augments from autocomplete or tier list",
+            detail=(
+                f"None of the entered names matched {champion_name}'s live OP.GG augment catalog yet. "
+                "Select from the autocomplete dropdown or click '+ Slot' below."
+            ),
+            pool_total=pool_total,
+            pool_remaining=pool_remaining,
+            ranked_options=ranked,
+            top_chase_targets=[
+                ChaseTargetAugment(
+                    id=a.id,
+                    name=a.name,
+                    rarity=a.rarity,
+                    tier=a.tier,
+                    grade=a.grade,
+                    strength_score=a.strength_score,
+                    percentile=a.percentile,
+                    icon_url=a.icon_url,
+                    description=_scrub_compliance_text(a.description),
+                )
+                for a in chase_candidates[:5]
+            ],
+            compliance_verified=True,
+        )
 
     best = ranked[0]
     best_tier = best.tier
@@ -525,8 +578,13 @@ def evaluate_augment_offer(
                 opt.reason = f"Solid {opt.grade} safety net ({rank_note}). Keep safe while refreshing weaker slots first."
             elif verdict == "REFRESH_ALL":
                 opt.reason = f"Best of current weak hand ({opt.grade}). Refresh the weaker slots first, then refresh this if they miss."
+            elif verdict == "LOCK_IN":
+                if opt.tier <= 1:
+                    opt.reason = f"Runner-up {opt.grade} ({rank_note}) — solid alternative, though {best.name} ranks higher."
+                else:
+                    opt.reason = f"Outranked by Slot {best.slot_index + 1} ({best.name}, {best.grade}) — skip and lock in #1."
             else:
-                opt.reason = f"Strong {opt.grade} option ({rank_note})."
+                opt.reason = f"OP.GG {opt.grade} option ({rank_note})."
         elif opt.slot_action == "FREE_ROLL":
             opt.reason = f"Weaker than #{1} ({opt.grade} vs {best.grade}). Per-slot refresh is free upside without risking {best.name}."
         elif opt.slot_action == "REFRESH":
@@ -564,7 +622,8 @@ def evaluate_augment_offer(
     elif verdict == "REFRESH_WEAK_SLOTS":
         headline = f"REFRESH {slot_labels} · HOLD {best.name} ({best.grade}) AS BACKUP"
         detail = (
-            f"Only {best.grade}-tier offered ({best.name}). Refresh {slot_labels} first for a {upgrade_prob_pct:.0f}% upgrade chance "
+            f"Hold Slot {best.slot_index + 1} ({best.name}, {best.grade}) as backup and refresh {slot_labels} first "
+            f"for a {upgrade_prob_pct:.0f}% upgrade chance "
             f"({top_tier_hit_pct:.0f}% S+/S hit across {len(s_or_better_remaining)} top targets left in {rarity_label})."
         )
     elif verdict == "REFRESH_ALL":
@@ -578,7 +637,7 @@ def evaluate_augment_offer(
         headline = f"PICK {best.name} ({best.grade}) · NO REFRESHES LEFT"
         detail = (
             f"All slot refreshes are spent. {best.name} ({best.grade}, strength {best.strength_score:.0f}/100) is the highest-value "
-            f"choice for {champion_name} out of the 3 offered augments."
+            f"choice for {champion_name} out of the {len(ranked)} offered augment{'s' if len(ranked) != 1 else ''}."
         )
 
     # Top chase targets remaining in the refresh pool

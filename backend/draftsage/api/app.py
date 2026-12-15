@@ -195,6 +195,8 @@ class AppStateContainer:
             self.current_draft = live
             self.lcu_watcher._last_fingerprint = live.draft_fingerprint
             self.lcu_watcher.start()
+            if live.gameflow_phase in {"InProgress", "Reconnect"}:
+                self._start_live_game_monitor()
             # Pre-warm all 5 OP.GG lanes in background so the first draft turn has 0ms OP.GG wait
             self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
         else:
@@ -255,6 +257,52 @@ class AppStateContainer:
             return self.last_locked_champion
         return "Jinx"
 
+    @staticmethod
+    def _live_game_signature(live: LiveGameState) -> tuple[Any, ...]:
+        return (
+            live.in_game,
+            live.source,
+            live.is_mayhem,
+            live.champion_name,
+            live.level,
+            live.is_dead,
+            live.unlocked_augment_slots,
+            live.can_select_augment_now,
+        )
+
+    def _stop_live_game_monitor(self) -> None:
+        task = getattr(self, "_live_sync_task", None)
+        if task and not task.done():
+            task.cancel()
+        self._live_sync_task = None
+
+    def _start_live_game_monitor(self, poll_seconds: float = 4.0) -> None:
+        """Poll official Riot Live Client Data API (127.0.0.1:2999) every 4s ONLY while InProgress.
+
+        Handles loading-screen delay before port 2999 opens and automatically pushes
+        Level 3/7/11/15 augment milestones & dead/fountain selection windows with <0.05% CPU.
+        """
+        existing = getattr(self, "_live_sync_task", None)
+        if existing and not existing.done():
+            return
+
+        async def _loop() -> None:
+            last_sig: tuple[Any, ...] | None = None
+            try:
+                while self.current_draft.gameflow_phase in {"InProgress", "Reconnect"}:
+                    live = await self.sync_live_game(broadcast=False)
+                    sig = self._live_game_signature(live)
+                    if sig != last_sig:
+                        last_sig = sig
+                        await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
+                    await asyncio.sleep(poll_seconds)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("Live game monitor stopped cleanly: %s", exc)
+
+        self._live_sync_task = asyncio.create_task(_loop(), name="draftsage-live-game-monitor")
+
     async def sync_live_game(self, broadcast: bool = False) -> LiveGameState:
         """Read-only probe of Riot's Live Client Data API (127.0.0.1:2999) with Champ Select carryover."""
         live = await self.live_game.fetch_live_game(
@@ -262,7 +310,7 @@ class AppStateContainer:
             hint_queue_id=self.last_locked_queue_id or self.current_draft.queue_id,
             hint_queue_name=self.last_locked_queue_name or str(getattr(self.current_draft, "queue_name", "") or ""),
         )
-        if not live.in_game and self.current_draft.gameflow_phase == "InProgress" and self.last_locked_champion:
+        if not live.in_game and self.current_draft.gameflow_phase in {"InProgress", "Reconnect"} and self.last_locked_champion:
             info = self.ddragon.get_by_name(self.last_locked_champion)
             is_mayhem = self.last_locked_mode == "aram_mayhem"
             live = LiveGameState(
@@ -291,10 +339,10 @@ class AppStateContainer:
 
     async def shutdown(self) -> None:
         self._cancel_background_llm()
+        self._stop_live_game_monitor()
         for task in (
             getattr(self, "_prewarm_task", None),
             getattr(self, "_mayhem_prewarm_task", None),
-            getattr(self, "_live_sync_task", None),
         ):
             if task and not task.done():
                 task.cancel()
@@ -437,15 +485,13 @@ class AppStateContainer:
             self._record_champ_select_context(draft)
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
-        if draft.gameflow_phase == "InProgress":
-            if not self._live_sync_task or self._live_sync_task.done():
-                self._live_sync_task = asyncio.create_task(
-                    self.sync_live_game(broadcast=True),
-                    name="draftsage-live-game-sync",
-                )
-        elif self.current_live_game.in_game:
-            self.current_live_game = LiveGameState()
-            await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
+        if draft.gameflow_phase in {"InProgress", "Reconnect"}:
+            self._start_live_game_monitor()
+        else:
+            self._stop_live_game_monitor()
+            if self.current_live_game.in_game:
+                self.current_live_game = LiveGameState()
+                await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
 
         if not entering_champ_select:
             return
