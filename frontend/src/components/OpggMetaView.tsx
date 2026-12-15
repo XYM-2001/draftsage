@@ -37,6 +37,9 @@ export function OpggMetaView({
 
   const dataSource = meta.data_source || meta.champions[0]?.data_source || "offline_meta_snapshot";
   const isLiveOpgg = dataSource === "opgg_mcp" || dataSource === "opgg_cached";
+  const isAramMode = meta.game_mode === "aram" || meta.game_mode === "aram_mayhem" || meta.role === "ARAM";
+  const isMayhemMode = meta.game_mode === "aram_mayhem";
+  const modeHeading = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM (Howling Abyss)" : meta.role;
   const sourceLabel =
     dataSource === "opgg_mcp"
       ? "OP.GG Live"
@@ -50,7 +53,7 @@ export function OpggMetaView({
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <TrendingUp size={15} color="var(--emerald)" />
           <span style={{ fontWeight: 600, fontSize: 13 }}>
-            {meta.role} Meta — Sorted by{" "}
+            {modeHeading} Meta — Sorted by{" "}
             <span style={{ color: "var(--gold-bright)" }}>
               {meta.ranking_priority === "win_rate" ? "OP.GG Win Rate (WR > Tier)" : "OP.GG Tier"}
             </span>
@@ -66,7 +69,7 @@ export function OpggMetaView({
             {sourceLabel}
           </span>
           <span className="meta-pill">{meta.count} champions</span>
-          <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>
+          {!isAramMode && <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>}
         </div>
         <button className="btn btn--ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={onRefresh}>
           <RefreshCw size={12} /> Refresh OP.GG
@@ -81,10 +84,10 @@ export function OpggMetaView({
               <th>Champion</th>
               <th>Win Rate</th>
               <th>Pick %</th>
-              <th>Ban %</th>
+              {!isAramMode && <th>Ban %</th>}
               <th>Tier</th>
               <th>Your Form</th>
-              <th>Top Counters</th>
+              <th>{isMayhemMode ? "Top Mayhem Augments" : isAramMode ? "Mode Notes" : "Top Counters"}</th>
               <th />
             </tr>
           </thead>
@@ -105,7 +108,7 @@ export function OpggMetaView({
                       <div>
                         <div style={{ fontWeight: 600, fontSize: 13 }}>
                           {row.champion_name}
-                          {taken && <span className="taken-tag">Taken/Banned</span>}
+                          {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
                         </div>
                         <div className="field-hint">
                           {row.damage_type || row.role}
@@ -134,7 +137,7 @@ export function OpggMetaView({
                     </div>
                   </td>
                   <td className="mono">{row.pick_rate.toFixed(1)}%</td>
-                  <td className="mono">{row.ban_rate.toFixed(1)}%</td>
+                  {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
                   <td>
                     <span className="tier-muted-pill">T{row.tier}</span>
                   </td>
@@ -147,8 +150,12 @@ export function OpggMetaView({
                       <span style={{ color: "var(--text-muted)" }}>—</span>
                     )}
                   </td>
-                  <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 180 }}>
-                    {row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
+                  <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
+                    {isMayhemMode
+                      ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
+                      : isAramMode
+                      ? "Howling Abyss 5v5"
+                      : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
                   </td>
                   <td>
                     <button

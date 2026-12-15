@@ -1,4 +1,5 @@
 export type RoleName = "TOP" | "JUNGLE" | "MIDDLE" | "BOTTOM" | "UTILITY";
+export type GameModeType = "draft" | "aram" | "aram_mayhem";
 
 export interface DraftSlot {
   cell_id: number;
@@ -16,6 +17,13 @@ export interface DraftSlot {
 }
 
 export interface BanEntry {
+  champion_id: number;
+  champion_name: string;
+  champion_key: string;
+  icon_url: string;
+}
+
+export interface BenchChampion {
   champion_id: number;
   champion_name: string;
   champion_key: string;
@@ -42,6 +50,8 @@ export interface DraftState {
   source: "lcu" | "simulator" | "idle";
   lcu_connected: boolean;
   gameflow_phase: string;
+  game_mode?: GameModeType;
+  queue_id?: number;
   phase: string;
   my_side: "blue" | "red";
   local_cell_id: number;
@@ -54,11 +64,22 @@ export interface DraftState {
   their_team: DraftSlot[];
   my_bans: BanEntry[];
   their_bans: BanEntry[];
+  bench_enabled?: boolean;
+  bench_champions?: BenchChampion[];
+  rerolls_remaining?: number;
   team_comp: TeamCompSummary;
   enemy_comp: TeamCompSummary;
   anonymized: boolean;
   draft_fingerprint: string;
   scenario_name: string;
+}
+
+export interface AramAugmentRecommendation {
+  id: number;
+  name: string;
+  tier: number;
+  grade: string;
+  description: string;
 }
 
 export interface ChampionRecommendation {
@@ -67,6 +88,7 @@ export interface ChampionRecommendation {
   champion_key: string;
   icon_url: string;
   tag: string;
+  pool_status?: string;
   confidence_score: number;
   meta_win_rate: number;
   win_rate_rank: number;
@@ -78,6 +100,7 @@ export interface ChampionRecommendation {
   rationale: string;
   synergy_notes: string[];
   counter_notes: string[];
+  recommended_augments?: AramAugmentRecommendation[];
   tradeoff: string;
 }
 
@@ -96,12 +119,40 @@ export interface TokenUsage {
   total_tokens: number;
 }
 
+export interface PredictedOpponent {
+  champion: string;
+  role: string;
+  win_rate: number;
+  pick_rate: number;
+  reason: string;
+}
+
+export interface LaneMatchupRead {
+  game_mode?: GameModeType | string;
+  mode_label?: string;
+  my_role?: string;
+  partner_role?: string;
+  is_bot_duo?: boolean;
+  ally_lane_partner?: string;
+  enemy_lane_partner?: string;
+  enemy_lane_opponent?: string;
+  enemy_lane_status?: "revealed_assigned" | "revealed_inferred" | "predicted" | "none" | string;
+  enemy_lane_reason?: string;
+  predicted_lane_opponents?: PredictedOpponent[];
+  enemy_role_assignments?: Record<string, string>;
+  current_champion?: string;
+  bench_count?: number;
+  bench_champions?: string[];
+  ally_comp_gap?: string;
+}
+
 export interface DraftRecommendationResponse {
   turn_type: "ban" | "pick";
   strategic_summary: string;
   team_comp_gap: string;
   recommendations: ChampionRecommendation[];
   role: string;
+  game_mode?: GameModeType | string;
   provider_used: string;
   model_used: string;
   usage: TokenUsage;
@@ -114,7 +165,9 @@ export interface DraftRecommendationResponse {
     allies_hovered?: string[];
     enemies_revealed?: string[];
     bans?: string[];
+    bench?: string[];
   };
+  lane_matchup_read?: LaneMatchupRead;
   compliance_verified: boolean;
   compliance_notes: string[];
   latency_ms: number;
@@ -138,6 +191,7 @@ export interface OpggMetaEntry {
   strong_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   weak_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   synergies: { ally: string; win_rate: number; synergy_delta: number }[];
+  top_augments?: { id: number; name: string; description: string; tier: number; performance?: number }[];
   personal_win_rate: number | null;
   personal_games: number;
   mastery_points: number;
@@ -146,6 +200,7 @@ export interface OpggMetaEntry {
 
 export interface OpggMetaResponse {
   role: string;
+  game_mode?: GameModeType | string;
   ranking_priority: "win_rate" | "tier" | string;
   min_pick_rate: number;
   tier_filter: string;
@@ -226,6 +281,7 @@ export interface SimulatorScenario {
   scenario_id: string;
   title: string;
   role: string;
+  game_mode?: GameModeType;
   description: string;
   step_count: number;
 }

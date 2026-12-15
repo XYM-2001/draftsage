@@ -18,17 +18,17 @@ flowchart TB
     end
 
     subgraph Compliance["Riot Compliance Guardrail Layer"]
-        Allowlist["GET-Only LCU Allowlist<br/>(3 endpoints max)"]
+        Allowlist["GET-Only LCU Allowlist<br/>(4 endpoints max)"]
         Anonymizer["Champ Select Anonymizer<br/>(Ally 1-4 / Enemy 1-5)"]
         BundleVal["Diversity & Legality Validator<br/>(3-5 distinct choices)"]
     end
 
     subgraph Backend["FastAPI + WebSocket Backend (Python 3.11+)"]
-        Watcher["LcuWatcher & DraftSimulator<br/>(Turn Transition Detector)"]
+        Watcher["LcuWatcher & DraftSimulator<br/>(Draft · ARAM · Mayhem Detector)"]
         CompEngine["Team & Enemy Comp Analyzer<br/>(AD/AP, Frontline, Threats)"]
         Cache["Local SQLite TTL Cache<br/>(data/cache.db)"]
-        Agent["DraftAdvisorAgent<br/>(Full 10-Pick Context Builder)"]
-        Router["LLMRouter<br/>(Quota & Budget Failover Chain)"]
+        Agent["DraftAdvisorAgent<br/>(Lane Prediction · Counters · ARAM)"]
+        Router["Instant Engine + LLMRouter<br/>(Background AI & Auto Failover)"]
         WS["ConnectionManager<br/>(REST + /ws/draft)"]
     end
 
@@ -37,12 +37,12 @@ flowchart TB
         AgySDK["2. Antigravity Python SDK"]
         Gemini["3. Gemini Developer API<br/>(Interactions API)"]
         OpenAI["4. OpenAI-Compatible / Ollama"]
-        Heuristic["5. Statistical Fallback Engine<br/>(Zero-Token Local Scorer)"]
+        Heuristic["5. Instant Statistical Engine<br/>(Zero-Token Local Scorer)"]
     end
 
     subgraph Frontend["React 19 + TypeScript War-Room UI"]
-        WarRoom["Draft Board + Advice Cards<br/>+ OP.GG Meta Leaderboard"]
-        Alerts["Live Countdown · Audio Chime<br/>OS Notifications · Hotkeys"]
+        WarRoom["Draft / ARAM Bench + Advice Cards<br/>+ OP.GG Meta Leaderboard"]
+        Alerts["Live Countdown · AI Ready Chime<br/>OS Notifications · Hotkeys"]
     end
 
     LCU -->|"GET allowlist"| Allowlist --> Anonymizer --> Watcher
@@ -70,12 +70,12 @@ flowchart TB
 
 | Principle | Implementation |
 | :--- | :--- |
-| **Strict Read-Only LCU Access** | `ReadOnlyLcuClient` enforces a hard `GET`-only allowlist of 3 paths (`gameflow-phase`, `champ-select/v1/session`, `current-summoner`). Any write or lobby-revealer endpoint immediately raises `RiotComplianceViolationError`. |
-| **Zero-Identity Leak Anonymization** | Every raw LCU session payload passes through `anonymize_champ_select_session()` *before* parsing, stripping all non-self player identifiers (`summonerName`, `riotId`, `puuid`, `summonerId`, `accountId`). |
-| **Win-Rate-First Meta Retrieval** | `OpggMcpClient` preserves all role champions (never truncating lower tiers), computes `win_rate_rank` across the full role pool, and defaults to `ranking_priority="win_rate"` over tier labels. |
-| **Full 10-Pick Context** | `DraftAdvisorAgent` evaluates every available candidate against **all locked & hovered allies**, **all 5 revealed enemies across all roles**, **all 10 bans**, allied team-comp gaps, and the enemy threat profile. |
-| **Zero-Interruption AI Failover** | `LLMRouter` automatically fails over on hard quota errors (`429` / `RESOURCE_EXHAUSTED`), CLI quota depletion, or soft session token caps — down to a deterministic zero-token statistical scorer so advice never stalls during a 30-second draft clock. |
-| **Local-First & Offline-Resilient** | Riot API profiles, match records, Data Dragon manifests, and OP.GG meta snapshots are cached in local SQLite (`data/cache.db`) with built-in offline snapshots and a full Ranked Draft Simulator. |
+| **Strict Read-Only LCU Access** | `ReadOnlyLcuClient` enforces a hard `GET`-only allowlist of 4 paths (`gameflow-phase`, `gameflow/v1/session`, `champ-select/v1/session`, `current-summoner`). Any write or lobby-revealer endpoint immediately raises `RiotComplianceViolationError`. |
+| **Zero-Identity Leak Anonymization** | Every raw LCU session payload passes through `anonymize_champ_select_session()` (preserving only non-identifying ARAM bench IDs) and `/lol-gameflow/v1/session` passes through `extract_gameflow_queue_metadata()` *before* parsing, stripping all non-self player identifiers. |
+| **Win-Rate-First Meta + Live Counters & Duo Synergy** | `OpggMcpClient` preserves all role & ARAM champions without truncation, defaults to `ranking_priority="win_rate"` over tier, and enriches revealed/predicted lane opponents and duo partners with live OP.GG counters, duo synergies, and Riot-compliant ARAM: Mayhem augments (grade/description only, zero augment win rates). |
+| **Full 10-Pick Context & Lane Opponent Prediction** | `DraftAdvisorAgent` infers enemy roles even when live LCU hides enemy `assignedPosition`, guesses unrevealed lane opponents (e.g., predicting enemy BOT from enemy Support + meta), and evaluates every candidate against all allies, all enemies, all bans, allied comp gaps, and enemy threats — or Keep Current vs Shared Bench in ARAM / ARAM: Mayhem. |
+| **Two-Stage Instant + Background AI Failover** | Pushes an instant `<50ms` statistical recommendation immediately on every turn or swap while running your LLM chain (`Antigravity → Gemini API → OpenAI/Ollama`) in the background and firing multi-channel AI Ready push alerts when the upgraded analysis arrives. |
+| **Local-First & Offline-Resilient** | Riot API profiles, match records, Data Dragon manifests, and OP.GG meta snapshots are cached in local SQLite (`data/cache.db`) with built-in offline snapshots and 6 interactive Draft/ARAM/Mayhem simulator scenarios. |
 
 ---
 

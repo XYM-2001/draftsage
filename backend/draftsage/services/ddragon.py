@@ -109,7 +109,12 @@ _CORE_CHAMPIONS: tuple[tuple[int, str, str, tuple[str, ...], str, tuple[str, ...
     (67, "Vayne", "Vayne", ("BOTTOM", "TOP"), "AD", ("anti_tank", "hypercarry", "duelist")),
     (119, "Draven", "Draven", ("BOTTOM",), "AD", ("lane_bully", "snowball", "early")),
     (901, "Smolder", "Smolder", ("BOTTOM", "MIDDLE"), "MIXED", ("scaling", "poke", "waveclear")),
-    # UTILITY (SUPPORT)
+    (360, "Samira", "Samira", ("BOTTOM",), "AD", ("diver", "reset", "snowball")),
+    (96, "KogMaw", "Kog'Maw", ("BOTTOM",), "MIXED", ("hypercarry", "anti_tank", "scaling")),
+    (15, "Sivir", "Sivir", ("BOTTOM",), "AD", ("waveclear", "teamfight", "scaling")),
+    (110, "Varus", "Varus", ("BOTTOM",), "MIXED", ("poke", "engage", "anti_tank")),
+    (235, "Senna", "Senna", ("UTILITY", "BOTTOM"), "AD", ("poke", "sustain", "scaling")),
+    # UTILITY (SUPPORT) & ICONIC ARAM CHAMPIONS
     (412, "Thresh", "Thresh", ("UTILITY",), "UTILITY", ("playmaker", "engage", "peel")),
     (111, "Nautilus", "Nautilus", ("UTILITY",), "UTILITY", ("tank", "engage", "pick")),
     (89, "Leona", "Leona", ("UTILITY",), "UTILITY", ("tank", "engage", "frontline")),
@@ -125,6 +130,17 @@ _CORE_CHAMPIONS: tuple[tuple[int, str, str, tuple[str, ...], str, tuple[str, ...
     (53, "Blitzcrank", "Blitzcrank", ("UTILITY",), "UTILITY", ("pick", "engage", "tank")),
     (99, "Lux", "Lux", ("UTILITY", "MIDDLE"), "AP", ("poke", "pick", "burst_mage")),
     (16, "Soraka", "Soraka", ("UTILITY",), "UTILITY", ("enchanter", "sustain", "peel")),
+    (37, "Sona", "Sona", ("UTILITY",), "AP", ("enchanter", "sustain", "teamfight")),
+    (147, "Seraphine", "Seraphine", ("UTILITY", "MIDDLE", "BOTTOM"), "AP", ("enchanter", "teamfight", "waveclear")),
+    (57, "Maokai", "Maokai", ("UTILITY", "TOP", "JUNGLE"), "AP", ("tank", "engage", "frontline")),
+    (115, "Ziggs", "Ziggs", ("MIDDLE", "BOTTOM"), "AP", ("poke", "siege", "waveclear")),
+    (63, "Brand", "Brand", ("UTILITY", "MIDDLE", "JUNGLE"), "AP", ("burst_mage", "anti_tank", "teamfight")),
+    (50, "Swain", "Swain", ("UTILITY", "MIDDLE", "TOP"), "AP", ("bruiser", "frontline", "teamfight")),
+    (25, "Morgana", "Morgana", ("UTILITY", "MIDDLE"), "AP", ("peel", "pick", "anti_engage")),
+    (161, "Velkoz", "Vel'Koz", ("UTILITY", "MIDDLE"), "AP", ("poke", "artillery", "anti_tank")),
+    (143, "Zyra", "Zyra", ("UTILITY", "JUNGLE"), "AP", ("poke", "anti_engage", "teamfight")),
+    (26, "Zilean", "Zilean", ("UTILITY", "MIDDLE"), "AP", ("enchanter", "peel", "utility")),
+    (11, "MasterYi", "Master Yi", ("JUNGLE",), "AD", ("skirmisher", "reset", "hypercarry")),
 )
 
 

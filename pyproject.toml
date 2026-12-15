@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "draftsage"
-version = "0.1.0"
+version = "0.2.0"
 description = "Riot-compliant AI Ban/Pick Draft Assistant powered by Riot API, OP.GG MCP, and configurable Antigravity -> Gemini API failover"
 readme = "README.md"
 license = { text = "MIT" }

@@ -16,6 +16,7 @@ meta snapshot when the network is unavailable so draft analysis never blocks.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -28,6 +29,37 @@ from pydantic import BaseModel, Field
 from draftsage.services.cache import SqliteCache
 
 logger = logging.getLogger(__name__)
+
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _strip_riot_html(raw: str) -> str:
+    """Strip Riot tooltip markup (<scaleAD>, <br>, <font>, etc.) into crisp plain text."""
+    if not raw:
+        return ""
+    cleaned = re.sub(r"<br\s*/?>", " ", raw, flags=re.I)
+    cleaned = _TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+class AramAugmentInfo(BaseModel):
+    """Riot-compliant ARAM: Mayhem augment metadata (never exposes augment win rates)."""
+
+    id: int = 0
+    name: str
+    description: str = ""
+    tier: int = 3
+    performance: float = 0.0
+    popular: float = 0.0
+
+    @property
+    def grade(self) -> str:
+        if self.tier >= 5 or self.performance >= 78.0:
+            return "S+"
+        if self.tier >= 4 or self.performance >= 70.0:
+            return "S"
+        return "A"
 
 
 class MatchupEdge(BaseModel):
@@ -55,6 +87,7 @@ class ChampionMetaStats(BaseModel):
     strong_against: list[MatchupEdge] = Field(default_factory=list)
     weak_against: list[MatchupEdge] = Field(default_factory=list)
     synergies: list[SynergyEdge] = Field(default_factory=list)
+    top_augments: list[AramAugmentInfo] = Field(default_factory=list)
     data_source: str = "opgg_mcp"  # "opgg_mcp" | "opgg_cached" | "offline_meta_snapshot"
 
 
@@ -402,6 +435,165 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
+# Offline Howling Abyss ARAM / ARAM: Mayhem fallback snapshot used when live OP.GG MCP is unreachable.
+# Includes diverse archetypes (poke/artillery, engage frontline, hypercarry ADC, enchanter, battlemage, assassin).
+_OFFLINE_ARAM_META: list[dict[str, Any]] = [
+    {"champion_name": "Seraphine", "tier": 1, "win_rate": 54.6, "pick_rate": 8.4, "games": 28400},
+    {"champion_name": "Sona", "tier": 1, "win_rate": 54.2, "pick_rate": 6.8, "games": 22900},
+    {"champion_name": "Jinx", "tier": 1, "win_rate": 53.8, "pick_rate": 13.1, "games": 37021},
+    {"champion_name": "Brand", "tier": 1, "win_rate": 53.7, "pick_rate": 11.2, "games": 33400},
+    {"champion_name": "Swain", "tier": 1, "win_rate": 53.6, "pick_rate": 8.9, "games": 26500},
+    {"champion_name": "Kog'Maw", "tier": 1, "win_rate": 53.5, "pick_rate": 6.4, "games": 19800},
+    {"champion_name": "Aurelion Sol", "tier": 1, "win_rate": 53.4, "pick_rate": 7.6, "games": 24100},
+    {"champion_name": "Amumu", "tier": 1, "win_rate": 53.2, "pick_rate": 7.9, "games": 25200},
+    {"champion_name": "Ornn", "tier": 1, "win_rate": 53.0, "pick_rate": 6.2, "games": 19200},
+    {"champion_name": "Zyra", "tier": 1, "win_rate": 52.9, "pick_rate": 7.5, "games": 23800},
+    {"champion_name": "Ziggs", "tier": 1, "win_rate": 52.8, "pick_rate": 9.8, "games": 29700},
+    {"champion_name": "Milio", "tier": 1, "win_rate": 52.7, "pick_rate": 6.1, "games": 18500},
+    {"champion_name": "Braum", "tier": 2, "win_rate": 52.6, "pick_rate": 5.8, "games": 17600},
+    {"champion_name": "Maokai", "tier": 2, "win_rate": 52.5, "pick_rate": 6.7, "games": 20300},
+    {"champion_name": "Ashe", "tier": 1, "win_rate": 52.4, "pick_rate": 10.6, "games": 31800},
+    {"champion_name": "Malphite", "tier": 1, "win_rate": 52.3, "pick_rate": 11.5, "games": 34600},
+    {"champion_name": "Tahm Kench", "tier": 2, "win_rate": 52.2, "pick_rate": 5.9, "games": 18100},
+    {"champion_name": "Lux", "tier": 1, "win_rate": 52.1, "pick_rate": 14.2, "games": 42100},
+    {"champion_name": "Varus", "tier": 1, "win_rate": 52.0, "pick_rate": 11.0, "games": 33200},
+    {"champion_name": "Miss Fortune", "tier": 1, "win_rate": 51.9, "pick_rate": 12.1, "games": 36400},
+    {"champion_name": "Xerath", "tier": 1, "win_rate": 51.8, "pick_rate": 10.4, "games": 31200},
+    {"champion_name": "Nautilus", "tier": 2, "win_rate": 51.7, "pick_rate": 8.8, "games": 26700},
+    {"champion_name": "Viktor", "tier": 2, "win_rate": 51.6, "pick_rate": 7.4, "games": 22300},
+    {"champion_name": "Galio", "tier": 2, "win_rate": 51.5, "pick_rate": 6.3, "games": 19100},
+    {"champion_name": "Jhin", "tier": 1, "win_rate": 51.4, "pick_rate": 13.8, "games": 41000},
+    {"champion_name": "Lulu", "tier": 2, "win_rate": 51.3, "pick_rate": 7.1, "games": 21400},
+    {"champion_name": "Leona", "tier": 2, "win_rate": 51.2, "pick_rate": 6.9, "games": 20900},
+    {"champion_name": "Orianna", "tier": 2, "win_rate": 51.1, "pick_rate": 7.2, "games": 21800},
+    {"champion_name": "Thresh", "tier": 2, "win_rate": 50.9, "pick_rate": 9.5, "games": 28600},
+    {"champion_name": "Kai'Sa", "tier": 2, "win_rate": 50.6, "pick_rate": 14.5, "games": 43200},
+    {"champion_name": "Ahri", "tier": 2, "win_rate": 50.5, "pick_rate": 9.2, "games": 27600},
+    {"champion_name": "Caitlyn", "tier": 2, "win_rate": 50.3, "pick_rate": 12.4, "games": 37100},
+    {"champion_name": "Ezreal", "tier": 3, "win_rate": 49.4, "pick_rate": 13.5, "games": 40500},
+    {"champion_name": "Sylas", "tier": 3, "win_rate": 49.2, "pick_rate": 8.1, "games": 24400},
+    {"champion_name": "Lee Sin", "tier": 4, "win_rate": 47.4, "pick_rate": 6.5, "games": 19500},
+    {"champion_name": "Zed", "tier": 4, "win_rate": 47.1, "pick_rate": 7.8, "games": 23400},
+]
+
+# Riot-compliant curated ARAM: Mayhem augment synergy recommendations (tier/effect only; zero augment win rates).
+_OFFLINE_MAYHEM_AUGMENTS: dict[str, list[dict[str, Any]]] = {
+    "jinx": [
+        {"id": 3058, "name": "Tickle Monster", "tier": 4, "performance": 76.0, "description": "Converts Attack Damage into Attack Speed and adds bonus On-Hit magic damage."},
+        {"id": 3088, "name": "CRIMSON COBALT", "tier": 4, "performance": 74.5, "description": "Marks enemies damaged by abilities; attacking marked targets deals bonus magic damage and refunds cooldowns."},
+        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.4, "description": "Gain 60 Ability Haste for relentless rocket and zap uptime."},
+        {"id": 1113, "name": "Skilled Sniper", "tier": 3, "performance": 70.2, "description": "Sniping enemies at long range with Zap refunds 80% cooldown."},
+    ],
+    "brand": [
+        {"id": 1051, "name": "Infernal Conduit", "tier": 5, "performance": 82.0, "description": "Abilities apply infinitely stacking burns that reduce your remaining cooldowns."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 79.5, "description": "Your abilities can critically strike and gain bonus crit chance scaling with AP."},
+        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 75.0, "description": "Permanently gain Ability Power every time you damage enemies with abilities."},
+        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.0, "description": "Gain 60 Ability Haste for constant multi-target blaze procs."},
+    ],
+    "swain": [
+        {"id": 1051, "name": "Infernal Conduit", "tier": 5, "performance": 81.0, "description": "Periodic drain ticks stack burn damage and cycle Q/E cooldowns."},
+        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 78.5, "description": "Become massive, gaining +35% Health and +15% Adaptive Force."},
+        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 74.8, "description": "Continuously stack permanent AP throughout every teamfight."},
+        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 73.5, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
+    ],
+    "aurelion sol": [
+        {"id": 1055, "name": "Phenomenal Evil", "tier": 5, "performance": 81.5, "description": "Breath of Light rapidly stacks permanent Ability Power every fight."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 79.0, "description": "Allows Q/E/R ticks to critically strike for massive late-game burst."},
+        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.0, "description": "Converts massive AP into constant Singularity and Flight uptime."},
+        {"id": 1051, "name": "Infernal Conduit", "tier": 4, "performance": 73.8, "description": "Applies stacking burns across enemy frontline with Singularity."},
+    ],
+    "tahm kench": [
+        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 82.0, "description": "Huge +35% Max Health boost amplifies Passive on-hit damage and Gray Health shields."},
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 76.5, "description": "Gain a massive scaling shield whenever you stun or knock up enemies."},
+        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.5, "description": "Massive Item Haste supercharges Heartsteel and Unending Despair procs."},
+        {"id": 1049, "name": "Tank Engine", "tier": 4, "performance": 73.2, "description": "Gain stacking bonus Health, Armor, and Magic Resist across takedowns."},
+    ],
+    "amumu": [
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 5, "performance": 80.5, "description": "Every Q/R engage triggers a huge scaling shield on top of Tantrum reduction."},
+        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 78.2, "description": "Gain +35% Health and +15% Adaptive Force to dominate 5v5 engages."},
+        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.0, "description": "Accelerates Heartsteel, Sunfire, and Unending Despair teamfight procs."},
+        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.0, "description": "Gain 60 Ability Haste for relentless Bandage Toss picks."},
+    ],
+    "ornn": [
+        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 81.0, "description": "Compounds with Ornn's Living Forge bonus resistances and max HP scaling."},
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 77.0, "description": "Massive shielding on every Searing Charge and Call of the Forge God knockup."},
+        {"id": 1048, "name": "Apex Inventor", "tier": 4, "performance": 74.2, "description": "Rapid item cooldowns on Heartsteel and Fimbulwinter in nonstop skirmishes."},
+    ],
+    "braum": [
+        {"id": 1044, "name": "Goliath", "tier": 5, "performance": 79.0, "description": "Massive HP pool scales Winter's Bite damage and frontline durability."},
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 76.2, "description": "Huge shield on every Concussive Blows stun and Glacial Fissure knockup."},
+        {"id": 1068, "name": "Recursion", "tier": 3, "performance": 71.5, "description": "High Ability Haste keeps Unbreakable wall up almost permanently."},
+    ],
+    "kog'maw": [
+        {"id": 3058, "name": "Tickle Monster", "tier": 5, "performance": 81.2, "description": "Converts AD into hyper Attack Speed with extra On-Hit magic damage."},
+        {"id": 1081, "name": "Tap Dancer", "tier": 5, "performance": 78.4, "description": "Attacks grant stacking Move Speed and extra Attack Speed for kiting."},
+        {"id": 1084, "name": "Dual Wield", "tier": 4, "performance": 76.0, "description": "Fires an extra bolt on attack to shred tanks with Bio-Arcane Barrage."},
+    ],
+    "seraphine": [
+        {"id": 1066, "name": "Eureka", "tier": 5, "performance": 80.4, "description": "Turns AP into massive Ability Haste for constant echoed team shields."},
+        {"id": 1068, "name": "Recursion", "tier": 4, "performance": 76.8, "description": "Gain 60 Ability Haste to spam Surround Sound and Encore."},
+        {"id": 1113, "name": "Skilled Sniper", "tier": 4, "performance": 74.5, "description": "Long-range Beat Drop hits refund 80% cooldown in lane sieges."},
+    ],
+    "lux": [
+        {"id": 1113, "name": "Skilled Sniper", "tier": 5, "performance": 81.0, "description": "Long-range Light Binding and Lucent Singularity hits refund 80% cooldown."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 78.8, "description": "Allows Final Spark and spell combos to critically strike."},
+        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.2, "description": "Scales Ability Haste with AP for nonstop poke and shields."},
+    ],
+    "xerath": [
+        {"id": 1113, "name": "Skilled Sniper", "tier": 5, "performance": 83.0, "description": "Sniping enemies at range refunds 80% of Arcanopulse and Eye of Destruction cooldowns."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 5, "performance": 78.5, "description": "Long-range artillery spells can critically strike."},
+        {"id": 1055, "name": "Phenomenal Evil", "tier": 4, "performance": 74.0, "description": "Stacks permanent AP on every poke hit down the bridge."},
+    ],
+    "malphite": [
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 5, "performance": 80.0, "description": "Huge shield right on Unstoppable Force engage."},
+        {"id": 1044, "name": "Goliath", "tier": 4, "performance": 77.2, "description": "Massive HP and Adaptive Force scaling for tank or AP-bruiser builds."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 74.5, "description": "Enables critical strikes on Unstoppable Force bursts."},
+    ],
+}
+
+_ARCHETYPE_FALLBACK_AUGMENTS: dict[str, list[dict[str, Any]]] = {
+    "tank": [
+        {"id": 1044, "name": "Goliath", "tier": 4, "performance": 77.0, "description": "Gain +35% Max Health and +15% Adaptive Force to anchor frontline fights."},
+        {"id": 1046, "name": "Courage of the Colossus", "tier": 4, "performance": 75.0, "description": "Gain a large scaling shield whenever you immobilize enemy champions."},
+        {"id": 1048, "name": "Apex Inventor", "tier": 3, "performance": 72.0, "description": "Heavy Item Haste supercharges Heartsteel and tank actives."},
+    ],
+    "marksman": [
+        {"id": 3058, "name": "Tickle Monster", "tier": 4, "performance": 76.0, "description": "Converts Attack Damage into Attack Speed and bonus On-Hit magic damage."},
+        {"id": 1081, "name": "Tap Dancer", "tier": 4, "performance": 74.5, "description": "Attacks grant stacking Move Speed and bonus Attack Speed."},
+        {"id": 1084, "name": "Dual Wield", "tier": 3, "performance": 72.5, "description": "Fires extra bolts on basic attacks to melt frontline targets."},
+    ],
+    "mage": [
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 77.5, "description": "Your abilities can critically strike and scale crit chance with AP."},
+        {"id": 1066, "name": "Eureka", "tier": 4, "performance": 75.0, "description": "Gain Ability Haste equal to 25% of your Ability Power."},
+        {"id": 1113, "name": "Skilled Sniper", "tier": 3, "performance": 73.0, "description": "Hitting long-range non-Ultimate spells refunds 80% cooldown."},
+    ],
+    "default": [
+        {"id": 1068, "name": "Recursion", "tier": 4, "performance": 74.0, "description": "Gain 60 Ability Haste for nonstop teamfight spell rotations."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "tier": 4, "performance": 73.5, "description": "Your abilities can critically strike for explosive burst."},
+        {"id": 1044, "name": "Goliath", "tier": 3, "performance": 71.5, "description": "Gain +35% Max Health and +15% Adaptive Force in continuous 5v5 brawls."},
+    ],
+}
+
+
+def _fallback_augments_for_champion(
+    champion_name: str,
+    traits: list[str] | None = None,
+    damage_type: str = "",
+) -> list[AramAugmentInfo]:
+    low = champion_name.strip().lower()
+    raw = _OFFLINE_MAYHEM_AUGMENTS.get(low)
+    if not raw:
+        tset = {t.lower() for t in (traits or [])}
+        if tset.intersection({"tank", "frontline", "engage", "warden"}):
+            raw = _ARCHETYPE_FALLBACK_AUGMENTS["tank"]
+        elif tset.intersection({"marksman", "hypercarry", "adc"}) or damage_type == "AD":
+            raw = _ARCHETYPE_FALLBACK_AUGMENTS["marksman"]
+        elif damage_type == "AP" or tset.intersection({"mage", "poke", "enchanter", "artillery"}):
+            raw = _ARCHETYPE_FALLBACK_AUGMENTS["mage"]
+        else:
+            raw = _ARCHETYPE_FALLBACK_AUGMENTS["default"]
+    return [AramAugmentInfo(**item) for item in raw[:4]]
+
 
 def _to_role_stats(
     role: str,
@@ -420,6 +612,7 @@ def _to_role_stats(
                 win_rate=float(item.get("win_rate", 50.0)),
                 pick_rate=float(item.get("pick_rate", 5.0)),
                 ban_rate=float(item.get("ban_rate", 5.0)),
+                games=int(item.get("games", 0)),
                 strong_against=[
                     MatchupEdge(opponent=o, win_rate=w, delta=d)
                     for o, w, d in item.get("strong_against", [])
@@ -625,12 +818,20 @@ class OpggMcpClient:
         self._req_id = 0
         self._mem_lanes: dict[str, list[ChampionMetaStats]] = {}
         self._mem_lanes_expires_at: float = 0.0
+        self._mem_champ_analysis: dict[str, tuple[float, ChampionMetaStats]] = {}
+        self._mem_synergies: dict[str, tuple[float, list[SynergyEdge]]] = {}
+        self._mem_aram_champs: dict[str, tuple[float, ChampionMetaStats]] = {}
+        self._mem_aram_augments: dict[str, tuple[float, list[AramAugmentInfo]]] = {}
         self._live_fail_until: float = 0.0
 
     def invalidate_memory_cache(self) -> None:
-        """Clear in-memory OP.GG lanes cache and outage backoff (called when Settings change)."""
+        """Clear in-memory OP.GG caches and outage backoff (called when Settings change)."""
         self._mem_lanes.clear()
         self._mem_lanes_expires_at = 0.0
+        self._mem_champ_analysis.clear()
+        self._mem_synergies.clear()
+        self._mem_aram_champs.clear()
+        self._mem_aram_augments.clear()
         self._live_fail_until = 0.0
         self._session_id = None
 
@@ -689,7 +890,7 @@ class OpggMcpClient:
             {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "DraftSage", "version": "0.1.0"},
+                "clientInfo": {"name": "DraftSage", "version": "0.2.0"},
             },
         )
 
@@ -720,7 +921,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.1.0",
+                "client_app": "DraftSage/0.2.0",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -798,7 +999,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.1.0",
+                        "client_app": "DraftSage/0.2.0",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1006,21 +1207,32 @@ class OpggMcpClient:
         self, champion_name: str, role: str
     ) -> ChampionMetaStats | None:
         """Fetch live counter matchups & synergies for one champion via OP.GG MCP or snapshot."""
-        lane_stats = await self.get_lane_meta(role)
+        norm_role = role.upper()
+        mem_key = f"{champion_name.lower()}:{norm_role}:{self.tier}"
+        now = time.monotonic()
+        cached_mem = self._mem_champ_analysis.get(mem_key)
+        if cached_mem and now < cached_mem[0]:
+            return cached_mem[1].model_copy(deep=True)
+
+        lane_stats = await self.get_lane_meta(norm_role)
         base = next(
             (c for c in lane_stats if c.champion_name.lower() == champion_name.lower()),
             None,
         )
 
-        cache_key = f"opgg:champ:v3:{champion_name.lower()}:{role.upper()}:{self.tier}"
+        cache_key = f"opgg:champ:v3:{champion_name.lower()}:{norm_role}:{self.tier}"
         if self.cache:
             cached = self.cache.get(cache_key)
             if cached:
                 obj = ChampionMetaStats.model_validate(cached)
                 obj.data_source = "opgg_cached"
-                return obj
+                self._mem_champ_analysis[mem_key] = (now + min(self.cache_ttl_seconds, 1800), obj)
+                return obj.model_copy(deep=True)
 
-        opgg_pos = _ROLE_TO_OPGG_POS.get(role.upper(), "mid")
+        if now < self._live_fail_until:
+            return base
+
+        opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role, "mid")
         opgg_champ = _to_opgg_champion_key(champion_name)
         synergy_lanes = [p for p in ("adc", "jungle", "mid", "support") if p != opgg_pos]
         desired_fields = [
@@ -1039,7 +1251,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.1.0",
+            "client_app": "DraftSage/0.2.0",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1047,14 +1259,362 @@ class OpggMcpClient:
         try:
             raw = await self.call_tool("lol_get_champion_analysis", args)
             if isinstance(raw, dict) and raw.get("data"):
-                merged = self._parse_champion_analysis(champion_name, role.upper(), raw["data"], base)
+                merged = self._parse_champion_analysis(champion_name, norm_role, raw["data"], base)
+                self._mem_champ_analysis[mem_key] = (now + min(self.cache_ttl_seconds, 1800), merged)
                 if self.cache:
                     self.cache.set(cache_key, merged.model_dump(mode="json"), ttl_seconds=self.cache_ttl_seconds)
-                return merged
+                return merged.model_copy(deep=True)
         except Exception as exc:
             logger.debug("OP.GG champion analysis fallback for %s: %s", champion_name, exc)
 
         return base
+
+    async def get_champion_synergies(
+        self,
+        champion_name: str,
+        my_role: str,
+        target_role: str,
+    ) -> list[SynergyEdge]:
+        """Fetch live OP.GG cross-role duo/team synergies (e.g., ally Support -> your Bot ADC)."""
+        norm_my = my_role.upper()
+        norm_target = target_role.upper()
+        if norm_my == norm_target:
+            return []
+
+        mem_key = f"{champion_name.lower()}:{norm_my}:{norm_target}"
+        now = time.monotonic()
+        cached_mem = self._mem_synergies.get(mem_key)
+        if cached_mem and now < cached_mem[0]:
+            return [s.model_copy(deep=True) for s in cached_mem[1]]
+
+        cache_key = f"opgg:syn:v1:{mem_key}"
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if isinstance(cached, list) and cached:
+                edges = [SynergyEdge.model_validate(item) for item in cached]
+                self._mem_synergies[mem_key] = (now + min(self.cache_ttl_seconds, 1800), edges)
+                return [s.model_copy(deep=True) for s in edges]
+
+        opgg_my = _ROLE_TO_OPGG_POS.get(norm_my)
+        opgg_target = _ROLE_TO_OPGG_POS.get(norm_target)
+        if opgg_my and opgg_target and now >= self._live_fail_until:
+            try:
+                raw = await self.call_tool(
+                    "lol_get_champion_synergies",
+                    {
+                        "champion": _to_opgg_champion_key(champion_name),
+                        "my_position": opgg_my,
+                        "synergy_position": opgg_target,
+                        "lang": "en_US",
+                        "desired_output_fields": [
+                            "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
+                        ],
+                        "client_app": "DraftSage/0.2.0",
+                    },
+                )
+                rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
+                if isinstance(rows, list) and rows:
+                    edges: list[SynergyEdge] = []
+                    seen: set[str] = set()
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        ally = str(row.get("synergy_champion_name") or "").strip()
+                        if not ally or ally.lower() in seen or ally.lower() == champion_name.lower():
+                            continue
+                        seen.add(ally.lower())
+                        play = int(row.get("play") or 0)
+                        win = row.get("win")
+                        if play > 0 and win is not None:
+                            s_wr = (float(win) / float(play)) * 100.0
+                        else:
+                            s_wr = float(row.get("win_rate", 50.0))
+                            if s_wr <= 1.0:
+                                s_wr *= 100.0
+                        # Shrink tiny samples gently toward 50% so 4-game outliers don't hijack duo rankings
+                        if 0 < play < 120:
+                            shrink = play / 120.0
+                            s_wr = 50.0 + (s_wr - 50.0) * shrink
+                        edges.append(
+                            SynergyEdge(
+                                ally=ally,
+                                win_rate=round(s_wr, 1),
+                                synergy_delta=round(s_wr - 50.0, 1),
+                            )
+                        )
+                    edges.sort(key=lambda e: (e.win_rate, e.synergy_delta), reverse=True)
+                    top_edges = edges[:20]
+                    if top_edges:
+                        self._mem_synergies[mem_key] = (
+                            now + min(self.cache_ttl_seconds, 1800),
+                            top_edges,
+                        )
+                        if self.cache:
+                            self.cache.set(
+                                cache_key,
+                                [e.model_dump(mode="json") for e in top_edges],
+                                ttl_seconds=self.cache_ttl_seconds,
+                            )
+                        return [s.model_copy(deep=True) for s in top_edges]
+            except Exception as exc:
+                logger.debug("OP.GG synergy fetch fallback for %s (%s->%s): %s", champion_name, norm_my, norm_target, exc)
+
+        # Fallback to curated offline synergy edges for this champion
+        for r_list in _OFFLINE_META.values():
+            for row in r_list:
+                if row["champion_name"].lower() == champion_name.lower():
+                    return [
+                        SynergyEdge(ally=a, win_rate=w, synergy_delta=d)
+                        for a, w, d in row.get("synergies", [])
+                    ]
+        return []
+
+    async def get_aram_augments(
+        self,
+        champion_id: int,
+        champion_name: str = "",
+        traits: list[str] | None = None,
+        damage_type: str = "",
+    ) -> list[AramAugmentInfo]:
+        """Fetch top Riot-compliant ARAM: Mayhem augments (tier & effect only; never augment win rates)."""
+        mem_key = f"{champion_id}:{champion_name.lower()}"
+        now = time.monotonic()
+        cached_mem = self._mem_aram_augments.get(mem_key)
+        if cached_mem and now < cached_mem[0]:
+            return [a.model_copy(deep=True) for a in cached_mem[1]]
+
+        cache_key = f"opgg:aram_aug:v1:{champion_id}"
+        if champion_id > 0 and self.cache:
+            cached = self.cache.get(cache_key)
+            if isinstance(cached, list) and cached:
+                augs = [AramAugmentInfo.model_validate(item) for item in cached]
+                self._mem_aram_augments[mem_key] = (now + min(self.cache_ttl_seconds, 1800), augs)
+                return [a.model_copy(deep=True) for a in augs]
+
+        if champion_id > 0 and now >= self._live_fail_until:
+            try:
+                raw = await self.call_tool(
+                    "lol_list_aram_augments",
+                    {
+                        "champion_id": champion_id,
+                        "lang": "en_US",
+                        "desired_output_fields": [
+                            "data.augments[].{desc,id,name,performance,popular,tier}"
+                        ],
+                        "client_app": "DraftSage/0.2.0",
+                    },
+                )
+                rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
+                if isinstance(rows, list) and rows:
+                    parsed: list[AramAugmentInfo] = []
+                    seen_names: set[str] = set()
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        name = str(row.get("name") or "").strip()
+                        if not name or name.lower() in seen_names:
+                            continue
+                        seen_names.add(name.lower())
+                        desc = _strip_riot_html(str(row.get("desc") or ""))
+                        # Never keep any text resembling augment win rates
+                        desc = re.sub(r"\bwin\s*rate\b", "synergy", desc, flags=re.I)
+                        parsed.append(
+                            AramAugmentInfo(
+                                id=int(row.get("id") or 0),
+                                name=name,
+                                description=desc[:160],
+                                tier=int(row.get("tier") or 3),
+                                performance=round(float(row.get("performance") or 0.0), 1),
+                                popular=round(float(row.get("popular") or 0.0), 2),
+                            )
+                        )
+                    parsed.sort(key=lambda a: (a.tier, a.performance, a.popular), reverse=True)
+                    top_augs = parsed[:5]
+                    if top_augs:
+                        self._mem_aram_augments[mem_key] = (
+                            now + min(self.cache_ttl_seconds, 1800),
+                            top_augs,
+                        )
+                        if self.cache:
+                            self.cache.set(
+                                cache_key,
+                                [a.model_dump(mode="json") for a in top_augs],
+                                ttl_seconds=self.cache_ttl_seconds,
+                            )
+                        return [a.model_copy(deep=True) for a in top_augs]
+            except Exception as exc:
+                logger.debug("OP.GG ARAM augment fetch fallback for %s (%s): %s", champion_name, champion_id, exc)
+
+        fallback = _fallback_augments_for_champion(
+            champion_name=champion_name,
+            traits=traits,
+            damage_type=damage_type,
+        )
+        return fallback
+
+    async def get_aram_champion_stats(
+        self,
+        champion_name: str,
+        champion_id: int = 0,
+        include_augments: bool = False,
+        traits: list[str] | None = None,
+        damage_type: str = "",
+        force_refresh: bool = False,
+    ) -> ChampionMetaStats:
+        """Fetch live OP.GG ARAM stats for a single champion (+ optional Mayhem augments)."""
+        low = champion_name.strip().lower()
+        now = time.monotonic()
+
+        offline_row = next(
+            (r for r in _OFFLINE_ARAM_META if r["champion_name"].lower() == low),
+            None,
+        )
+        base = ChampionMetaStats(
+            champion_name=offline_row["champion_name"] if offline_row else champion_name,
+            role="ARAM",
+            tier=int(offline_row["tier"]) if offline_row else 3,
+            win_rate=float(offline_row["win_rate"]) if offline_row else 50.0,
+            pick_rate=float(offline_row["pick_rate"]) if offline_row else 4.0,
+            ban_rate=0.0,
+            games=int(offline_row.get("games", 0)) if offline_row else 0,
+            data_source="offline_meta_snapshot",
+        )
+
+        stat: ChampionMetaStats | None = None
+        if not force_refresh:
+            cached_mem = self._mem_aram_champs.get(low)
+            if cached_mem and now < cached_mem[0]:
+                stat = cached_mem[1].model_copy(deep=True)
+
+        cache_key = f"opgg:aram_champ:v1:{low}"
+        if stat is None and not force_refresh and self.cache:
+            cached = self.cache.get(cache_key)
+            if isinstance(cached, dict):
+                stat = ChampionMetaStats.model_validate(cached)
+                stat.data_source = "opgg_cached"
+                self._mem_aram_champs[low] = (now + min(self.cache_ttl_seconds, 1800), stat)
+
+        if stat is None and (force_refresh or now >= self._live_fail_until):
+            try:
+                raw = await self.call_tool(
+                    "lol_get_champion_analysis",
+                    {
+                        "game_mode": "aram",
+                        "champion": _to_opgg_champion_key(champion_name),
+                        "position": "mid",
+                        "lang": "en_US",
+                        "desired_output_fields": [
+                            "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
+                        ],
+                        "client_app": "DraftSage/0.2.0",
+                    },
+                )
+                avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
+                if isinstance(avg, dict) and avg.get("win_rate") is not None:
+                    wr = float(avg.get("win_rate", base.win_rate))
+                    if wr <= 1.0:
+                        wr *= 100.0
+                    pr = float(avg.get("pick_rate", base.pick_rate))
+                    if pr <= 1.0:
+                        pr *= 100.0
+                    stat = ChampionMetaStats(
+                        champion_name=base.champion_name,
+                        role="ARAM",
+                        tier=int(avg.get("tier") or base.tier),
+                        win_rate=round(wr, 2),
+                        pick_rate=round(pr, 2),
+                        ban_rate=0.0,
+                        games=int(avg.get("play") or base.games),
+                        data_source="opgg_mcp",
+                    )
+                    self._mem_aram_champs[low] = (now + min(self.cache_ttl_seconds, 1800), stat)
+                    if self.cache:
+                        self.cache.set(cache_key, stat.model_dump(mode="json"), ttl_seconds=self.cache_ttl_seconds)
+            except Exception as exc:
+                logger.debug("OP.GG ARAM stats fallback for %s: %s", champion_name, exc)
+
+        if stat is None:
+            stat = base
+
+        if include_augments:
+            stat.top_augments = await self.get_aram_augments(
+                champion_id=champion_id,
+                champion_name=stat.champion_name,
+                traits=traits,
+                damage_type=damage_type,
+            )
+        return stat
+
+    async def get_aram_meta(
+        self,
+        mayhem: bool = False,
+        extra_champions: list[tuple[str, int, list[str], str]] | None = None,
+        force_refresh: bool = False,
+    ) -> list[ChampionMetaStats]:
+        """Return win-rate-sorted ARAM / ARAM: Mayhem champion meta stats.
+
+        Concurrently fetches live OP.GG ARAM stats (+ Mayhem augments when `mayhem=True`)
+        for any active lobby pool champions (`extra_champions`) so bench swaps use real patch data.
+        """
+        stats_map: dict[str, ChampionMetaStats] = {
+            row["champion_name"].lower(): ChampionMetaStats(
+                champion_name=row["champion_name"],
+                role="ARAM",
+                tier=int(row["tier"]),
+                win_rate=float(row["win_rate"]),
+                pick_rate=float(row["pick_rate"]),
+                ban_rate=0.0,
+                games=int(row.get("games", 0)),
+                top_augments=(
+                    _fallback_augments_for_champion(row["champion_name"]) if mayhem else []
+                ),
+                data_source="offline_meta_snapshot",
+            )
+            for row in _OFFLINE_ARAM_META
+        }
+
+        # Overlay any already-cached live OP.GG ARAM champion stats
+        now = time.monotonic()
+        for low, (exp, cached_stat) in list(self._mem_aram_champs.items()):
+            if now < exp:
+                copy_stat = cached_stat.model_copy(deep=True)
+                if mayhem and not copy_stat.top_augments:
+                    copy_stat.top_augments = _fallback_augments_for_champion(copy_stat.champion_name)
+                stats_map[low] = copy_stat
+
+        # Live-fetch active pool champions (typically 3-12 champs in an ARAM lobby) concurrently with fast cap
+        if extra_champions:
+            async def _fetch_one(cname: str, cid: int, traits: list[str], dmg: str) -> ChampionMetaStats:
+                return await self.get_aram_champion_stats(
+                    champion_name=cname,
+                    champion_id=cid,
+                    include_augments=mayhem,
+                    traits=traits,
+                    damage_type=dmg,
+                    force_refresh=force_refresh,
+                )
+
+            tasks = [
+                _fetch_one(cname, cid, traits, dmg)
+                for cname, cid, traits, dmg in extra_champions
+                if cname
+            ]
+            try:
+                fetched = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=2.2,
+                )
+                for res in fetched:
+                    if isinstance(res, ChampionMetaStats):
+                        stats_map[res.champion_name.lower()] = res
+            except asyncio.TimeoutError:
+                logger.debug("OP.GG ARAM pool batch fetch timed out; using cached/offline ARAM stats.")
+
+        return sort_meta_stats(
+            list(stats_map.values()),
+            ranking_priority=self.ranking_priority,
+            min_pick_rate=0.0,
+        )
 
     @staticmethod
     def _parse_champion_analysis(

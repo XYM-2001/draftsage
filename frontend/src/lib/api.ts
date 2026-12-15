@@ -105,10 +105,25 @@ export const api = {
       }
     ),
 
-  getOpggMeta: (role?: string, force_refresh = false) => {
+  editBoardBench: (payload: {
+    champion_name: string;
+    action?: "add" | "remove" | "swap_self";
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/bench",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: 90_000,
+      }
+    ),
+
+  getOpggMeta: (role?: string, force_refresh = false, gameMode?: string) => {
     const params = new URLSearchParams();
     if (role) params.set("role", role);
     if (force_refresh) params.set("force_refresh", "true");
+    if (gameMode) params.set("game_mode", gameMode);
     const qs = params.toString();
     return request<OpggMetaResponse>(`/api/opgg/meta${qs ? `?${qs}` : ""}`, { timeoutMs: 25_000 });
   },
@@ -250,10 +265,13 @@ export function sendDesktopTurnNotification(rec: DraftRecommendationResponse) {
       .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
       .join(" · ");
     const prefix = rec.is_preliminary ? "DraftSage Instant" : "DraftSage";
-    const title =
-      rec.turn_type === "ban"
-        ? `${prefix} — Your Turn to Ban (${rec.role})`
-        : `${prefix} — Your Turn to Pick (${rec.role})`;
+    const isAram = rec.game_mode === "aram" || rec.game_mode === "aram_mayhem";
+    const modeLabel = rec.game_mode === "aram_mayhem" ? "ARAM: Mayhem" : "ARAM";
+    const title = isAram
+      ? `${prefix} — ${modeLabel} Pool Ready`
+      : rec.turn_type === "ban"
+      ? `${prefix} — Your Turn to Ban (${rec.role})`
+      : `${prefix} — Your Turn to Pick (${rec.role})`;
     new Notification(title, {
       body: topNames || rec.strategic_summary,
       tag: "draftsage-turn",
@@ -290,9 +308,13 @@ export function sendDesktopAiReadyNotification(rec: DraftRecommendationResponse)
       .slice(0, 3)
       .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
       .join(" · ");
-    const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
     const providerLabel = formatProviderLabel(rec.provider_used);
-    const title = `DraftSage AI Agent Ready — ${actionLabel} (${rec.role})`;
+    const isAram = rec.game_mode === "aram" || rec.game_mode === "aram_mayhem";
+    const modeLabel = rec.game_mode === "aram_mayhem" ? "ARAM: Mayhem" : "ARAM";
+    const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
+    const title = isAram
+      ? `DraftSage AI Agent Ready — ${modeLabel}`
+      : `DraftSage AI Agent Ready — ${actionLabel} (${rec.role})`;
     new Notification(title, {
       body: `${topNames || rec.strategic_summary} · via ${providerLabel}`,
       tag: "draftsage-ai-ready",

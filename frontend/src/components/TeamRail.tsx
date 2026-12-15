@@ -10,6 +10,7 @@ interface TeamRailProps {
   bans: BanEntry[];
   comp?: TeamCompSummary;
   isEnemyComp?: boolean;
+  isAram?: boolean;
   anonymized: boolean;
   editable?: boolean;
   onEditSlot?: (team: "my" | "their", slot: DraftSlot) => void;
@@ -23,6 +24,7 @@ const ROLE_SHORT: Record<string, string> = {
   MIDDLE: "MID",
   BOTTOM: "BOT",
   UTILITY: "SUP",
+  ARAM: "ARAM",
 };
 
 export function TeamRail({
@@ -33,6 +35,7 @@ export function TeamRail({
   bans,
   comp,
   isEnemyComp = false,
+  isAram = false,
   anonymized,
   editable = false,
   onEditSlot,
@@ -47,14 +50,14 @@ export function TeamRail({
         <h2 className={`panel-title panel-title--${side}`}>{title}</h2>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {editable && (
-            <span className="role-tag" title="Click any champion or ban slot to edit draft picks">
+            <span className="role-tag" title="Click any champion slot to edit picks">
               Editable
             </span>
           )}
           {anonymized && (
             <span
               className="role-tag"
-              title="Riot Ranked Champ Select Anonymity active: non-party Riot IDs are never exposed"
+              title="Riot Champ Select Anonymity active: non-party Riot IDs are never exposed"
               style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
             >
               <Lock size={10} /> Anon
@@ -63,50 +66,56 @@ export function TeamRail({
         </div>
       </div>
 
-      {/* Ban Row */}
-      <div className="ban-strip" aria-label={`${title} Bans`}>
-        {paddedBans.map((ban, idx) => (
-          <button
-            key={idx}
-            type="button"
-            className={`ban-slot ${ban ? "ban-slot--filled" : ""} ${editable ? "ban-slot--editable" : ""}`}
-            disabled={!editable}
-            onClick={() => {
-              if (!editable) return;
-              if (ban && onRemoveBan) onRemoveBan(teamKey, ban.champion_name);
-              else if (!ban && onAddBan) onAddBan(teamKey);
-            }}
-            title={
-              ban
-                ? editable
-                  ? `Banned: ${ban.champion_name} (click to remove)`
-                  : `Banned: ${ban.champion_name}`
-                : editable
-                ? "Click to add a ban"
-                : "Empty ban slot"
-            }
-          >
-            {ban ? (
-              ban.icon_url ? (
-                <img src={ban.icon_url} alt={`Banned ${ban.champion_name}`} />
+      {/* Ban Row (Summoner's Rift Draft only — ARAM / ARAM: Mayhem has no bans) */}
+      {!isAram && (
+        <div className="ban-strip" aria-label={`${title} Bans`}>
+          {paddedBans.map((ban, idx) => (
+            <button
+              key={idx}
+              type="button"
+              className={`ban-slot ${ban ? "ban-slot--filled" : ""} ${editable ? "ban-slot--editable" : ""}`}
+              disabled={!editable}
+              onClick={() => {
+                if (!editable) return;
+                if (ban && onRemoveBan) onRemoveBan(teamKey, ban.champion_name);
+                else if (!ban && onAddBan) onAddBan(teamKey);
+              }}
+              title={
+                ban
+                  ? editable
+                    ? `Banned: ${ban.champion_name} (click to remove)`
+                    : `Banned: ${ban.champion_name}`
+                  : editable
+                  ? "Click to add a ban"
+                  : "Empty ban slot"
+              }
+            >
+              {ban ? (
+                ban.icon_url ? (
+                  <img src={ban.icon_url} alt={`Banned ${ban.champion_name}`} />
+                ) : (
+                  <span>{ban.champion_name.slice(0, 3)}</span>
+                )
+              ) : editable ? (
+                <Plus size={12} />
               ) : (
-                <span>{ban.champion_name.slice(0, 3)}</span>
-              )
-            ) : editable ? (
-              <Plus size={12} />
-            ) : (
-              <span>B{idx + 1}</span>
-            )}
-          </button>
-        ))}
-      </div>
+                <span>B{idx + 1}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* 5 Player Draft Slots */}
       <div className="team-list">
         {slots.map((slot) => {
           const champDisplay =
             slot.champion_name ||
-            (slot.intent_champion_name ? `Hover: ${slot.intent_champion_name}` : "Selecting...");
+            (slot.intent_champion_name
+              ? `Hover: ${slot.intent_champion_name}`
+              : isAram && isEnemyComp
+              ? "Hidden until Load"
+              : "Selecting...");
           const rowClasses = [
             "draft-slot",
             slot.is_self ? "draft-slot--self" : "",

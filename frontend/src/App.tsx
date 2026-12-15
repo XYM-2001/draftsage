@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Bell,
   BellOff,
   Check,
@@ -9,7 +10,9 @@ import {
   Clock,
   Copy,
   Cpu,
+  Crosshair,
   Keyboard,
+  Plus,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -194,6 +197,7 @@ export default function App() {
   const [pickerTarget, setPickerTarget] = useState<
     | { mode: "slot"; team: "my" | "their"; slot: DraftSlot }
     | { mode: "ban"; team: "my" | "their" }
+    | { mode: "bench" }
     | null
   >(null);
 
@@ -366,33 +370,39 @@ export default function App() {
   }, []);
 
   // Manual OP.GG Win-Rate Meta refresh handler
-  const loadOpggMeta = useCallback(async (role?: string, forceRefresh = false) => {
-    setLoadingOpggMeta(true);
-    try {
-      const res = await api.getOpggMeta(role, forceRefresh);
-      setOpggMeta(res);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
-    } finally {
-      setLoadingOpggMeta(false);
-    }
-  }, [pushToast]);
+  const loadOpggMeta = useCallback(
+    async (role?: string, forceRefresh = false, gameMode?: string) => {
+      setLoadingOpggMeta(true);
+      try {
+        const res = await api.getOpggMeta(role, forceRefresh, gameMode);
+        setOpggMeta(res);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
+      } finally {
+        setLoadingOpggMeta(false);
+      }
+    },
+    [pushToast]
+  );
 
   useEffect(() => {
     if (centerTab !== "opgg_meta") return;
     let cancelled = false;
     (async () => {
+      setLoadingOpggMeta(true);
       try {
-        const res = await api.getOpggMeta(draft?.local_role, false);
+        const res = await api.getOpggMeta(draft?.local_role, false, draft?.game_mode);
         if (!cancelled) setOpggMeta(res);
       } catch {
         // ignore transient fetch failure on tab switch
+      } finally {
+        if (!cancelled) setLoadingOpggMeta(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [centerTab, draft?.local_role, config?.opgg.ranking_priority]);
+  }, [centerTab, draft?.local_role, draft?.game_mode, config?.opgg.ranking_priority]);
 
   // Live WebSocket subscription with keep-alive ping & instant auto-push recommendations
   useEffect(() => {
@@ -427,9 +437,16 @@ export default function App() {
         try {
           const msg = JSON.parse(event.data);
           switch (msg.type) {
-            case "draft_state":
-              setDraft(msg.payload as DraftState);
+            case "draft_state": {
+              const nextDraft = msg.payload as DraftState;
+              setDraft(nextDraft);
+              setRecommendation((prev) =>
+                prev && prev.game_mode && nextDraft.game_mode && prev.game_mode !== nextDraft.game_mode
+                  ? null
+                  : prev
+              );
               break;
+            }
             case "recommendation_loading":
               setRefiningAi(true);
               setRecommendation((prev) => {
@@ -662,7 +679,16 @@ export default function App() {
             : `Cleared ${target.slot.display_label}`,
           "info"
         );
-      } else if (championName) {
+      } else if (target.mode === "bench" && championName) {
+        const res = await api.editBoardBench({
+          champion_name: championName,
+          action: "add",
+          auto_recommend: true,
+        });
+        setDraft(res.draft_state);
+        if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
+        pushToast(`Added ${championName} to ARAM Bench — recalculated pool`, "info");
+      } else if (target.mode === "ban" && championName) {
         const res = await api.editBoardBan({
           team: target.team,
           champion_name: championName,
@@ -675,6 +701,48 @@ export default function App() {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to update draft board.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
+    } finally {
+      setLoadingRec(false);
+    }
+  };
+
+  const handleBenchSwap = async (championName: string) => {
+    setLoadingRec(true);
+    setErrorMsg("");
+    try {
+      const res = await api.editBoardBench({
+        champion_name: championName,
+        action: "swap_self",
+        auto_recommend: true,
+      });
+      setDraft(res.draft_state);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
+      pushToast(`Swapped to ${championName} from Bench`, "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to swap bench champion.";
+      setErrorMsg(msg);
+      pushToast(msg, "warn");
+    } finally {
+      setLoadingRec(false);
+    }
+  };
+
+  const handleRemoveBench = async (championName: string) => {
+    setLoadingRec(true);
+    setErrorMsg("");
+    try {
+      const res = await api.editBoardBench({
+        champion_name: championName,
+        action: "remove",
+        auto_recommend: true,
+      });
+      setDraft(res.draft_state);
+      if (res.latest_recommendation) applyRestRecommendation(res.latest_recommendation);
+      pushToast(`Removed ${championName} from Bench`, "info");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to remove bench champion.";
       setErrorMsg(msg);
       pushToast(msg, "warn");
     } finally {
@@ -807,6 +875,10 @@ export default function App() {
     draft && (draft.source === "simulator" || draft.gameflow_phase === "ChampSelect")
   );
   const inSimulator = draft?.source === "simulator";
+  const isAramMode = draft?.game_mode === "aram" || draft?.game_mode === "aram_mayhem";
+  const isMayhemMode = draft?.game_mode === "aram_mayhem";
+  const modeLabel = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM" : "Draft";
+  const benchChampions = useMemo(() => draft?.bench_champions ?? [], [draft?.bench_champions]);
 
   // Global keyboard shortcuts for zero-friction 30-second draft execution
   useEffect(() => {
@@ -831,13 +903,13 @@ export default function App() {
       } else if ((e.key === "r" || e.key === "R") && inActiveDraft) {
         e.preventDefault();
         handleRefreshAdvice();
-      } else if ((e.key === "b" || e.key === "B") && inActiveDraft) {
+      } else if ((e.key === "b" || e.key === "B") && inActiveDraft && !isAramMode) {
         e.preventDefault();
         handleRefreshAdvice("ban");
-      } else if ((e.key === "p" || e.key === "P") && inActiveDraft) {
+      } else if ((e.key === "p" || e.key === "P") && inActiveDraft && !isAramMode) {
         e.preventDefault();
         handleRefreshAdvice("pick");
-      } else if ((e.key === "n" || e.key === "N") && inSimulator) {
+      } else if ((e.key === "n" || e.key === "N") && inSimulator && !isAramMode) {
         e.preventDefault();
         handleNextTurn();
       } else if (e.key === ",") {
@@ -854,7 +926,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [inActiveDraft, inSimulator, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
+  }, [inActiveDraft, inSimulator, isAramMode, recommendation, handleRefreshAdvice, handleNextTurn, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>
@@ -869,10 +941,21 @@ export default function App() {
     if (!draft) return set;
     draft.my_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
     draft.their_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
-    draft.my_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
+    draft.my_team.forEach((s) => {
+      if (isAramMode && s.is_self) return;
+      if (s.champion_name) set.add(s.champion_name.toLowerCase());
+    });
     draft.their_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
     return set;
-  }, [draft]);
+  }, [draft, isAramMode]);
+
+  const benchUnavailableNames = useMemo(() => {
+    const set = new Set<string>(unavailableNames);
+    if (!draft) return set;
+    draft.my_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
+    benchChampions.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
+    return set;
+  }, [unavailableNames, draft, benchChampions]);
 
   const filteredRecommendations = useMemo(() => {
     const recs = recommendation?.recommendations ?? [];
@@ -901,7 +984,9 @@ export default function App() {
       : "panel turn-banner turn-banner--pick"
     : "panel turn-banner";
 
-  const timerPct = draft?.is_my_turn ? Math.min(100, Math.max(4, (secondsLeft / 30) * 100)) : 0;
+  const timerPct = draft?.is_my_turn
+    ? Math.min(100, Math.max(4, (secondsLeft / (isAramMode ? 60 : 30)) * 100))
+    : 0;
   const isUrgent = draft?.is_my_turn && secondsLeft > 0 && secondsLeft <= 10;
 
   const alliesConsidered =
@@ -909,6 +994,8 @@ export default function App() {
     (recommendation?.board_picks_considered.allies_hovered?.length ?? 0);
   const enemiesConsidered = recommendation?.board_picks_considered.enemies_revealed?.length ?? 0;
   const bansConsidered = recommendation?.board_picks_considered.bans?.length ?? 0;
+  const benchConsidered = recommendation?.board_picks_considered.bench?.length ?? benchChampions.length;
+  const laneRead = recommendation?.lane_matchup_read;
 
   const liveStatus = formatGameflowStatus(draft?.gameflow_phase, Boolean(draft?.lcu_connected));
 
@@ -1025,10 +1112,17 @@ export default function App() {
             <TeamRail
               side={draft.my_side}
               teamKey="my"
-              title={draft.my_side === "blue" ? "Blue Team · Your Side" : "Red Team · Your Side"}
+              title={
+                isAramMode
+                  ? `Your ${modeLabel} Squad`
+                  : draft.my_side === "blue"
+                  ? "Blue Team · Your Side"
+                  : "Red Team · Your Side"
+              }
               slots={draft.my_team}
               bans={draft.my_bans}
               comp={draft.team_comp}
+              isAram={isAramMode}
               anonymized={draft.anonymized}
               editable={inSimulator}
               onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
@@ -1084,9 +1178,21 @@ export default function App() {
                 <div className="turn-eyebrow">
                   {inActiveDraft ? (
                     <>
-                      <span>{draft?.local_role || "MIDDLE"} LANE</span>
+                      {isAramMode ? (
+                        <span className={`mode-badge ${isMayhemMode ? "mode-badge--mayhem" : "mode-badge--aram"}`}>
+                          {isMayhemMode ? "ARAM: MAYHEM · AUGMENTS" : "ARAM · HOWLING ABYSS"}
+                        </span>
+                      ) : (
+                        <span>{draft?.local_role || "MIDDLE"} LANE</span>
+                      )}
                       <span>·</span>
-                      <span>{draft?.is_my_turn ? "AUTO-PUSH ARMED" : "SCOUTING ALL 10 PICKS"}</span>
+                      <span>
+                        {isAramMode
+                          ? `${benchChampions.length} ON BENCH · AUTO-PUSH ARMED`
+                          : draft?.is_my_turn
+                          ? "AUTO-PUSH ARMED"
+                          : "SCOUTING ALL 10 PICKS"}
+                      </span>
                       {draft?.is_my_turn && secondsLeft > 0 && (
                         <>
                           <span>·</span>
@@ -1102,16 +1208,20 @@ export default function App() {
                       <span>·</span>
                       <span>{liveStatus.short.toUpperCase()}</span>
                       <span>·</span>
-                      <span>AUTO-PUSH ARMED</span>
+                      <span>DRAFT · ARAM · MAYHEM AUTO-DETECT</span>
                     </>
                   )}
                 </div>
                 <h2 className="turn-headline">
                   {inActiveDraft
-                    ? draft?.is_my_turn
+                    ? isMayhemMode
+                      ? "ARAM: Mayhem — Keep vs Bench Swap + Target Augments"
+                      : isAramMode
+                      ? "ARAM Champ Select — Best Keep vs Bench Swap for Your 5v5 Comp"
+                      : draft?.is_my_turn
                       ? draft.turn_action_type === "ban"
                         ? "Your Turn to Ban — Highest-WR Threats & Pool Protectors"
-                        : "Your Turn to Pick — Win-Rate-First Full-Draft Options"
+                        : "Your Turn to Pick — Lane Counters, Duo Synergy & Top OP.GG WR"
                       : "Waiting for Draft Turn — Pre-Analyzing All Picks"
                     : liveStatus.headline}
                 </h2>
@@ -1120,30 +1230,34 @@ export default function App() {
               <div className="turn-actions">
                 {inActiveDraft ? (
                   <>
-                    <button
-                      id="analyze-ban-btn"
-                      className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
-                      onClick={() => handleRefreshAdvice("ban")}
-                      disabled={loadingRec}
-                      title="Preview Ban recommendations (Shortcut: B)"
-                    >
-                      Ban Options
-                    </button>
-                    <button
-                      id="analyze-pick-btn"
-                      className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
-                      onClick={() => handleRefreshAdvice("pick")}
-                      disabled={loadingRec}
-                      title="Preview Pick recommendations (Shortcut: P)"
-                    >
-                      Pick Options
-                    </button>
+                    {!isAramMode && (
+                      <>
+                        <button
+                          id="analyze-ban-btn"
+                          className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
+                          onClick={() => handleRefreshAdvice("ban")}
+                          disabled={loadingRec}
+                          title="Preview Ban recommendations (Shortcut: B)"
+                        >
+                          Ban Options
+                        </button>
+                        <button
+                          id="analyze-pick-btn"
+                          className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
+                          onClick={() => handleRefreshAdvice("pick")}
+                          disabled={loadingRec}
+                          title="Preview Pick recommendations (Shortcut: P)"
+                        >
+                          Pick Options
+                        </button>
+                      </>
+                    )}
                     <button
                       id="refresh-advice-btn"
                       className="btn btn--primary"
                       onClick={() => handleRefreshAdvice()}
                       disabled={loadingRec}
-                      title="Re-analyze current draft (Shortcut: R)"
+                      title="Re-analyze current lobby (Shortcut: R)"
                     >
                       <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze"}
                     </button>
@@ -1160,6 +1274,24 @@ export default function App() {
                       <RefreshCw size={13} /> Sync Client
                     </button>
                     <button
+                      id="launch-aram-btn"
+                      className="btn btn--ghost"
+                      onClick={() => handleScenarioChange("aram_bench_swap")}
+                      disabled={loadingRec}
+                      title="Try interactive ARAM Bench Swap Advisor"
+                    >
+                      Try ARAM
+                    </button>
+                    <button
+                      id="launch-mayhem-btn"
+                      className="btn btn--ghost"
+                      onClick={() => handleScenarioChange("aram_mayhem_augments")}
+                      disabled={loadingRec}
+                      title="Try interactive ARAM: Mayhem + Augment Advisor"
+                    >
+                      Try Mayhem
+                    </button>
+                    <button
                       id="launch-simulator-btn"
                       className="btn btn--primary"
                       onClick={() => handleScenarioChange(activeScenario)}
@@ -1173,8 +1305,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* Quick Role Switcher Strip */}
-            {(!draft?.lcu_connected || !inActiveDraft || inSimulator) && (
+            {/* Quick Role Switcher Strip (Summoner's Rift Draft & Standby) */}
+            {!isAramMode && (!draft?.lcu_connected || !inActiveDraft || inSimulator) && (
               <div className="role-switcher-row">
                 <span className="kpi-label">Your Role:</span>
                 <div className="filter-pills">
@@ -1193,7 +1325,7 @@ export default function App() {
                 <span className="field-hint" style={{ marginLeft: "auto" }}>
                   {inSimulator
                     ? "Tip: Click any Blue/Red champion or ban slot to test custom matchups"
-                    : "Role is auto-detected from Champion Select when your match starts"}
+                    : "Mode & role auto-detect when Draft, ARAM, or ARAM: Mayhem starts"}
                 </span>
               </div>
             )}
@@ -1210,12 +1342,12 @@ export default function App() {
             )}
           </section>
 
-          {/* Draft Simulator Control Bar (Only shown while practicing in Simulator Mode) */}
+          {/* Draft / ARAM Simulator Control Bar (Only shown while practicing in Simulator Mode) */}
           {inSimulator && scenarios.length > 0 && (
-            <section className="panel sim-bar" aria-label="Interactive Draft Simulator">
+            <section className="panel sim-bar" aria-label="Interactive Simulator">
               <div className="sim-bar-left">
                 <span className="kpi-label" style={{ whiteSpace: "nowrap" }}>
-                  Draft Simulator
+                  Simulator
                 </span>
                 <select
                   id="simulator-scenario-select"
@@ -1236,7 +1368,7 @@ export default function App() {
                   className="btn btn--ghost"
                   onClick={handleReturnToLive}
                   disabled={loadingRec}
-                  title="Exit Draft Simulator and sync with your actual League Client"
+                  title="Exit Simulator and sync with your actual League Client"
                 >
                   Live Client Sync
                 </button>
@@ -1249,15 +1381,85 @@ export default function App() {
                   <Zap size={13} />
                   {config?.llm.simulate_antigravity_exhausted ? "Restore Antigravity" : "Test Quota Failover"}
                 </button>
-                <button
-                  id="sim-next-turn-btn"
-                  className="btn btn--primary"
-                  onClick={handleNextTurn}
-                  disabled={loadingRec}
-                  title="Advance to next draft turn (Shortcut: N)"
-                >
-                  Next Turn <ChevronRight size={14} />
-                </button>
+                {!isAramMode && (
+                  <button
+                    id="sim-next-turn-btn"
+                    className="btn btn--primary"
+                    onClick={handleNextTurn}
+                    disabled={loadingRec}
+                    title="Advance to next draft turn (Shortcut: N)"
+                  >
+                    Next Turn <ChevronRight size={14} />
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem) */}
+          {isAramMode && inActiveDraft && (
+            <section id="aram-bench-bar" className="panel bench-panel" aria-label="Shared Team Bench">
+              <div className="bench-header">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <ArrowLeftRight size={14} color="var(--gold-bright)" />
+                  <span className="panel-title">
+                    Shared Team Bench ({benchChampions.length})
+                  </span>
+                  {isMayhemMode && (
+                    <span className="meta-pill meta-pill--mayhem">Augments Active · Runes &amp; Exhaust Off</span>
+                  )}
+                </div>
+                {inSimulator && (
+                  <button
+                    id="add-bench-champ-btn"
+                    className="btn btn--ghost"
+                    style={{ padding: "4px 9px", fontSize: 11.5 }}
+                    onClick={() => setPickerTarget({ mode: "bench" })}
+                    disabled={loadingRec}
+                  >
+                    <Plus size={12} /> Add to Bench
+                  </button>
+                )}
+              </div>
+              <div className="bench-chips">
+                {benchChampions.length === 0 ? (
+                  <span className="field-hint">
+                    No champions on the shared bench yet — bench swaps will appear here automatically.
+                  </span>
+                ) : (
+                  benchChampions.map((bc) => (
+                    <div key={bc.champion_id || bc.champion_name} className="bench-chip">
+                      <button
+                        type="button"
+                        className="bench-chip-main"
+                        onClick={() =>
+                          inSimulator
+                            ? handleBenchSwap(bc.champion_name)
+                            : copyChampionName(bc.champion_name)
+                        }
+                        title={
+                          inSimulator
+                            ? `Click to swap ${bc.champion_name} from Bench into your slot`
+                            : `Click to copy ${bc.champion_name}`
+                        }
+                      >
+                        <ChampionPortrait name={bc.champion_name} iconUrl={bc.icon_url} size="sm" />
+                        <span>{bc.champion_name}</span>
+                      </button>
+                      {inSimulator && (
+                        <button
+                          type="button"
+                          className="bench-chip-remove"
+                          onClick={() => handleRemoveBench(bc.champion_name)}
+                          title={`Remove ${bc.champion_name} from Bench`}
+                          aria-label={`Remove ${bc.champion_name} from bench`}
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
               </div>
             </section>
           )}
@@ -1274,7 +1476,9 @@ export default function App() {
                   onClick={() => setCenterTab("advice")}
                 >
                   <Sparkles size={13} />
-                  {recommendation?.turn_type === "ban"
+                  {isAramMode
+                    ? `${modeLabel} Pool Rankings (Keep vs Bench)`
+                    : recommendation?.turn_type === "ban"
                     ? "Recommended Bans (4 Options)"
                     : "Recommended Picks (4 Options)"}
                 </button>
@@ -1286,7 +1490,7 @@ export default function App() {
                   onClick={() => setCenterTab("opgg_meta")}
                 >
                   <TrendingUp size={13} />
-                  OP.GG Win-Rate Meta ({draft?.local_role || "MIDDLE"})
+                  OP.GG Win-Rate Meta ({isAramMode ? modeLabel : draft?.local_role || "MIDDLE"})
                 </button>
               </div>
 
@@ -1374,7 +1578,7 @@ export default function App() {
                 meta={opggMeta}
                 loading={loadingOpggMeta}
                 unavailableNames={unavailableNames}
-                onRefresh={() => loadOpggMeta(draft?.local_role, true)}
+                onRefresh={() => loadOpggMeta(draft?.local_role, true, draft?.game_mode)}
                 onCopyChampion={copyChampionName}
               />
             ) : (
@@ -1386,14 +1590,85 @@ export default function App() {
                       <p className="rec-summary" style={{ margin: 0 }}>
                         {recommendation.strategic_summary}
                       </p>
+
+                      {/* Summoner's Rift Lane Matchup & Predicted Opponent Read */}
+                      {!isAramMode &&
+                        laneRead &&
+                        (laneRead.enemy_lane_opponent ||
+                          (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ||
+                          laneRead.ally_lane_partner ||
+                          laneRead.enemy_lane_partner) && (() => {
+                          const shortRole = (r?: string) =>
+                            ({
+                              TOP: "TOP",
+                              JUNGLE: "JGL",
+                              MIDDLE: "MID",
+                              BOTTOM: "BOT",
+                              UTILITY: "SUP",
+                            }[(r || "").toUpperCase()] || r || "");
+                          const partnerShort = shortRole(laneRead.partner_role);
+                          return (
+                            <div id="lane-matchup-read" className="lane-read-banner">
+                              <Crosshair size={13} className="lane-read-icon" />
+                              <div className="lane-read-chips">
+                                {laneRead.enemy_lane_status === "predicted" &&
+                                (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ? (
+                                  <span
+                                    className="lane-read-chip lane-read-chip--guess"
+                                    title={laneRead.enemy_lane_reason || "Predicted enemy lane opponent"}
+                                  >
+                                    Guessed Enemy {laneRead.my_role || recommendation.role}:{" "}
+                                    <strong>
+                                      {laneRead.predicted_lane_opponents!
+                                        .slice(0, 3)
+                                        .map((p) => p.champion)
+                                        .join(" / ")}
+                                    </strong>
+                                  </span>
+                                ) : laneRead.enemy_lane_opponent ? (
+                                  <span className="lane-read-chip lane-read-chip--enemy">
+                                    {laneRead.enemy_lane_status === "revealed_inferred"
+                                      ? `Inferred Enemy ${laneRead.my_role || recommendation.role}:`
+                                      : `Enemy ${laneRead.my_role || recommendation.role}:`}{" "}
+                                    <strong>{laneRead.enemy_lane_opponent}</strong>
+                                  </span>
+                                ) : null}
+
+                                {laneRead.ally_lane_partner && (
+                                  <span className="lane-read-chip lane-read-chip--ally">
+                                    Your {partnerShort} Duo:{" "}
+                                    <strong>{laneRead.ally_lane_partner}</strong>
+                                  </span>
+                                )}
+
+                                {laneRead.enemy_lane_partner && (
+                                  <span className="lane-read-chip lane-read-chip--enemy-duo">
+                                    Enemy {partnerShort}:{" "}
+                                    <strong>{laneRead.enemy_lane_partner}</strong>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
                       <div className="coverage-badges">
                         <span className="coverage-chip">
-                          Evaluated <strong>{recommendation.evaluated_candidates_count}</strong> role/pool candidates
+                          Evaluated <strong>{recommendation.evaluated_candidates_count}</strong>{" "}
+                          {isAramMode ? "current + bench options" : "role/pool candidates"}
                         </span>
-                        <span className="coverage-chip">
-                          Board Picks Considered: <strong>{alliesConsidered}</strong> Allies ·{" "}
-                          <strong>{enemiesConsidered}</strong> Enemies · <strong>{bansConsidered}</strong> Bans
-                        </span>
+                        {isAramMode ? (
+                          <span className="coverage-chip">
+                            Pool Considered: <strong>{alliesConsidered}</strong> Squad ·{" "}
+                            <strong>{benchConsidered}</strong> Bench
+                            {isMayhemMode ? " · Mayhem Augments Ranked" : ""}
+                          </span>
+                        ) : (
+                          <span className="coverage-chip">
+                            Board Picks Considered: <strong>{alliesConsidered}</strong> Allies ·{" "}
+                            <strong>{enemiesConsidered}</strong> Enemies · <strong>{bansConsidered}</strong> Bans
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -1403,7 +1678,7 @@ export default function App() {
                           ["all", "All"],
                           ["winrate", "Sort: WR%"],
                           ["comfort", "Comfort"],
-                          ["counter", "Counters"],
+                          ["counter", isAramMode ? "Comp Fit" : "Counters"],
                           ["synergy", "Synergy"],
                         ] as [RecFilter, string][]
                       ).map(([fid, label]) => (
@@ -1422,7 +1697,11 @@ export default function App() {
                 {loadingRec && !recommendation ? (
                   <div className="loading-state">
                     <div className="spinner" />
-                    <span>Evaluating all candidates by OP.GG win rate against all 10 draft slots...</span>
+                    <span>
+                      {isAramMode
+                        ? `Evaluating your current roll & ${benchChampions.length} bench champions for ${modeLabel}...`
+                        : "Evaluating all candidates by OP.GG win rate against all 10 draft slots..."}
+                    </span>
                   </div>
                 ) : recommendation ? (
                   <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
@@ -1441,6 +1720,8 @@ export default function App() {
                       const cardKey = `${rec.rank}-${rec.champion_name}`;
                       const isExpanded = expandedCards[cardKey] ?? rec.rank <= 2;
                       const wrBarPct = Math.max(8, Math.min(100, ((rec.meta_win_rate - 46) / 9) * 100));
+                      const poolStatus = rec.pool_status || "";
+                      const augments = rec.recommended_augments ?? [];
 
                       return (
                         <article
@@ -1456,6 +1737,12 @@ export default function App() {
                               <div className="rec-name-block">
                                 <h3>
                                   {rec.champion_name}
+                                  {poolStatus === "current" && (
+                                    <span className="pool-badge pool-badge--current">KEEP CURRENT</span>
+                                  )}
+                                  {poolStatus === "bench" && (
+                                    <span className="pool-badge pool-badge--bench">SWAP FROM BENCH</span>
+                                  )}
                                   <span className={tagCls}>{rec.tag}</span>
                                   {rec.win_rate_rank > 0 && (
                                     <span
@@ -1486,7 +1773,9 @@ export default function App() {
                                       ({rec.personal_games}g)
                                     </span>
                                   ) : (
-                                    <span>OP.GG Win-Rate Contender</span>
+                                    <span>
+                                      {isAramMode ? `OP.GG ${modeLabel} Contender` : "OP.GG Win-Rate Contender"}
+                                    </span>
                                   )}
                                   {rec.mastery_points > 0 && (
                                     <>
@@ -1513,7 +1802,9 @@ export default function App() {
                                 </div>
                               </div>
                               <div className="kpi-cell">
-                                <span className="kpi-label">{isBan ? "Threat Δ" : "Matchup Δ"}</span>
+                                <span className="kpi-label">
+                                  {isBan ? "Threat Δ" : isAramMode ? "Comp Δ" : "Matchup Δ"}
+                                </span>
                                 <span
                                   className={`kpi-value ${
                                     rec.matchup_delta > 0
@@ -1565,15 +1856,55 @@ export default function App() {
 
                           <p className="rec-rationale">{rec.rationale}</p>
 
+                          {augments.length > 0 && (
+                            <div className="mayhem-augments-strip" aria-label="Recommended Mayhem Augments">
+                              <span className="mayhem-augments-label">
+                                <Sparkles size={11} /> Target Augments:
+                              </span>
+                              {augments.slice(0, 3).map((aug) => {
+                                const gradeCls =
+                                  aug.grade === "S+"
+                                    ? "augment-grade--sp"
+                                    : aug.grade === "S"
+                                    ? "augment-grade--s"
+                                    : "augment-grade--a";
+                                return (
+                                  <span
+                                    key={`${rec.champion_name}-${aug.name}`}
+                                    className="augment-chip"
+                                    title={aug.description || `${aug.name} (${aug.grade} tier Mayhem augment)`}
+                                  >
+                                    <span className={`augment-grade ${gradeCls}`}>{aug.grade}</span>
+                                    <span>{aug.name}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+
                           {isExpanded && (
                             <>
                               <div className="rec-details-grid">
                                 <div className="rec-detail-col">
-                                  <strong>{isBan ? "Threat & Counter Impact" : "All-Enemy Matchup Read"}</strong>
+                                  <strong>
+                                    {isBan
+                                      ? "Threat & Counter Impact"
+                                      : isMayhemMode
+                                      ? "Howling Abyss & Mayhem Read"
+                                      : isAramMode
+                                      ? "Howling Abyss Strength"
+                                      : "All-Enemy Matchup Read"}
+                                  </strong>
                                   <div>{rec.counter_notes.join(" · ") || "Neutral lane priority"}</div>
                                 </div>
                                 <div className="rec-detail-col">
-                                  <strong>{isBan ? "Pool & Team Protection" : "All-Ally Team Synergy"}</strong>
+                                  <strong>
+                                    {isBan
+                                      ? "Pool & Team Protection"
+                                      : isAramMode
+                                      ? "5v5 Team Comp Fit"
+                                      : "All-Ally Team Synergy"}
+                                  </strong>
                                   <div>{rec.synergy_notes.join(" · ") || "Balanced squad fit"}</div>
                                 </div>
                               </div>
@@ -1609,6 +1940,20 @@ export default function App() {
                       </button>
                       <button
                         className="btn"
+                        onClick={() => handleScenarioChange("aram_bench_swap")}
+                        disabled={loadingRec}
+                      >
+                        Try ARAM
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => handleScenarioChange("aram_mayhem_augments")}
+                        disabled={loadingRec}
+                      >
+                        Try Mayhem
+                      </button>
+                      <button
+                        className="btn"
                         onClick={() => handleScenarioChange(activeScenario)}
                         disabled={loadingRec}
                       >
@@ -1627,10 +1972,12 @@ export default function App() {
                   <span>
                     <kbd>R</kbd> Analyze
                   </span>
-                  <span>
-                    <kbd>B</kbd>/<kbd>P</kbd> Ban/Pick
-                  </span>
-                  {inSimulator && (
+                  {!isAramMode && (
+                    <span>
+                      <kbd>B</kbd>/<kbd>P</kbd> Ban/Pick
+                    </span>
+                  )}
+                  {inSimulator && !isAramMode && (
                     <span>
                       <kbd>N</kbd> Next Turn
                     </span>
@@ -1695,13 +2042,20 @@ export default function App() {
             <TeamRail
               side={draft.my_side === "blue" ? "red" : "blue"}
               teamKey="their"
-              title={draft.my_side === "blue" ? "Red Team · Opponents" : "Blue Team · Opponents"}
+              title={
+                isAramMode
+                  ? "Opponents · Hidden in Champ Select"
+                  : draft.my_side === "blue"
+                  ? "Red Team · Opponents"
+                  : "Blue Team · Opponents"
+              }
               slots={draft.their_team}
               bans={draft.their_bans}
               comp={draft.enemy_comp}
               isEnemyComp={true}
+              isAram={isAramMode}
               anonymized={draft.anonymized}
-              editable={inSimulator}
+              editable={inSimulator && !isAramMode}
               onEditSlot={(team, slot) => setPickerTarget({ mode: "slot", team, slot })}
               onAddBan={(team) => setPickerTarget({ mode: "ban", team })}
               onRemoveBan={handleRemoveBan}
@@ -1802,17 +2156,23 @@ export default function App() {
         <p>{legalDisclaimer}</p>
       </footer>
 
-      {/* Interactive Champion Picker Modal (for testing any pick/ban on the 10-slot board) */}
+      {/* Interactive Champion Picker Modal (for testing any pick/ban/bench on the board) */}
       {pickerTarget && (
         <ChampionPickerModal
           title={
             pickerTarget.mode === "slot"
               ? `Assign Champion — ${pickerTarget.slot.display_label} (${pickerTarget.slot.assigned_role || "FLEX"})`
+              : pickerTarget.mode === "bench"
+              ? `Add Champion to ${modeLabel} Bench`
               : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
           }
-          subtitle="DraftSage automatically recalculates win-rate-first advice against every pick on the board."
+          subtitle={
+            pickerTarget.mode === "bench"
+              ? "Add a champion to the shared team bench to immediately re-rank Keep vs Bench Swap options."
+              : "DraftSage automatically recalculates win-rate-first advice against every pick on the board."
+          }
           champions={championCatalog}
-          unavailableNames={unavailableNames}
+          unavailableNames={pickerTarget.mode === "bench" ? benchUnavailableNames : unavailableNames}
           currentChampion={
             pickerTarget.mode === "slot" ? pickerTarget.slot.champion_name : undefined
           }

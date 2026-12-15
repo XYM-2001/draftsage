@@ -17,7 +17,7 @@
 
 ---
 
-**DraftSage** combines your **personal Riot Match History & Champion Mastery**, real-time **OP.GG Official MCP statistics (win rate prioritized over tier)**, and **full 10-pick team composition analysis** behind a **configurable LLM failover chain** (`Antigravity → Gemini API → OpenAI/Local → Zero-Token Statistical Fallback`) — automatically pushing 3–5 diverse Ban & Pick recommendations over WebSocket the moment it becomes your turn in Champion Select.
+**DraftSage** combines your **personal Riot Match History & Champion Mastery**, real-time **OP.GG Official MCP statistics (win rate prioritized over tier, live counters, duo synergies, ARAM & ARAM: Mayhem data)**, and **full 10-pick team composition + enemy lane opponent prediction** behind a **two-stage instant + background AI pipeline** (`Instant Non-LLM Engine (<50ms) → Antigravity → Gemini API → OpenAI/Local`) — automatically pushing 3–5 diverse recommendations over WebSocket for **Summoner's Rift Draft**, **ARAM**, and **ARAM: Mayhem**.
 
 ---
 
@@ -26,10 +26,10 @@
 | Document | What You'll Find |
 | :--- | :--- |
 | [**System Architecture**](./docs/ARCHITECTURE.md) | Layered topology diagram, end-to-end auto-push sequence diagram, repository module map, SQLite caching TTLs, and frontend sync design. |
-| [**Features & UX Guide**](./docs/FEATURES.md) | Win-rate-over-tier OP.GG logic, full 10-pick & enemy threat evaluation, war-room layout, click-to-edit board, simulator scenarios, and keyboard shortcuts. |
+| [**Features & UX Guide**](./docs/FEATURES.md) | Win-rate-over-tier OP.GG logic, enemy lane prediction, ARAM & ARAM: Mayhem bench/augment advisor, war-room layout, click-to-edit board, simulator scenarios, and keyboard shortcuts. |
 | [**LLM Routing & Config**](./docs/LLM_ROUTING.md) | Provider failover state machine (`Antigravity → Gemini API → Fallback`), soft token budgets, heuristic scoring math, `config.yaml` & `.env` reference. |
-| [**API & WebSocket Reference**](./docs/API_REFERENCE.md) | Complete CLI flags, all 20 REST endpoints, `/ws/draft` real-time push event contract, and example JSON payloads. |
-| [**Riot Compliance Dossier**](./RIOT_COMPLIANCE.md) | Official Riot Developer Portal submission dossier, 3-endpoint read-only LCU allowlist, Champ Select Anonymity, and Oct 6, 2026 memory policy attestation. |
+| [**API & WebSocket Reference**](./docs/API_REFERENCE.md) | Complete CLI flags, all REST endpoints (including ARAM bench & mode meta), `/ws/draft` real-time push event contract, and example JSON payloads. |
+| [**Riot Compliance Dossier**](./RIOT_COMPLIANCE.md) | Official Riot Developer Portal submission dossier, 4-endpoint read-only LCU allowlist, Champ Select Anonymity, zero augment win-rate enforcement, and Oct 6, 2026 memory policy attestation. |
 
 ---
 
@@ -39,16 +39,16 @@
 flowchart LR
     LCU["League Client (LCU)<br/>Read-Only GET Allowlist"] --> Guard["Compliance Layer<br/>Allowlist + Anonymizer"]
     Riot["Riot Official API<br/>Match History & Mastery"] --> Cache["SQLite TTL Cache"]
-    OPGG["OP.GG Official MCP<br/>Win Rate over Tier"] --> Cache
+    OPGG["OP.GG Official MCP<br/>WR · Counters · Duo · ARAM"] --> Cache
     DDragon["Data Dragon CDN"] --> Cache
 
-    Guard --> Agent["DraftAdvisorAgent<br/>Full 10-Pick + Threat Eval"]
+    Guard --> Agent["DraftAdvisorAgent<br/>Lane Prediction · Counters · ARAM/Mayhem"]
     Cache --> Agent
 
-    Agent --> Router["LLMRouter<br/>Auto Quota Failover"]
-    Router --> Chain["Antigravity CLI / SDK<br/>→ Gemini 4 API<br/>→ OpenAI / Ollama<br/>→ Zero-Token Fallback"]
+    Agent --> Router["Instant Engine + LLMRouter<br/>Background AI & Auto Failover"]
+    Router --> Chain["Instant Non-LLM (<50ms)<br/>→ Antigravity CLI / SDK<br/>→ Gemini 4 API<br/>→ OpenAI / Ollama"]
     Chain --> WS["FastAPI + /ws/draft"]
-    WS <--> UI["React War-Room UI<br/>Auto-Push · Timer · Hotkeys"]
+    WS <--> UI["React War-Room UI<br/>Auto-Push · AI Ready Alert · Bench"]
 ```
 
 ---
@@ -57,13 +57,15 @@ flowchart LR
 
 | Capability | Highlights |
 | :--- | :--- |
-| **Auto-Push on Your Turn** | Read-only LCU watcher detects your Ban/Pick turns and pushes 3–5 choices immediately over WebSocket with a live urgency countdown, audio chime, OS desktop notifications, and `1`–`4` 1-click copy hotkeys. |
-| **OP.GG Win Rate > Tier** | Streams all role rows from OP.GG's official MCP (`https://mcp-api.op.gg/mcp`) without top-25 truncation, strictly prioritizing **patch win rate** over tier labels, plus a built-in **OP.GG Win-Rate Meta** leaderboard tab. |
-| **Full 10-Pick Board Awareness** | Evaluates all role, mastery, and recent-form candidates against **all allies (locked & hovered)**, **all 5 enemies across all roles**, **all 10 bans**, allied comp gaps, and enemy threat profiles (`Heavy AD`, `Heavy AP`, `Multi-Tank`, `Heavy Dive/Mobility`, `Assassin Threat`, `Poke/Siege`) — prioritizing **counters, OP.GG win rate, and comp synergy** ahead of mastery. |
-| **Personal Riot API Profile** | Syncs your Riot ID (`GameName#TagLine`) through `ACCOUNT-V1`, `CHAMPION-MASTERY-V4`, and `MATCH-V5` (cached in SQLite with `HTTP 429` backoff) as a **secondary tie-breaker** among top-performing draft picks. |
+| **Instant Push + Background AI Ready Alerts** | Pushes an instant statistical recommendation (`<50ms`) the moment your turn or pick-order swap opens, then runs your configured LLM in the background and alerts you when the upgraded AI answer arrives via an **AI Agent Pushed banner**, distinct **rising arpeggio chime**, **OS desktop notification**, and card highlight flash. |
+| **Enemy Role Inference & Lane Prediction** | Automatically infers enemy roles even when live LCU sends blank enemy `assignedPosition` fields. If your direct lane opponent hasn't picked yet (e.g., playing **BOT** after enemies reveal **Nautilus** Support), DraftSage **guesses their top likely lane opponents** via live OP.GG duo synergies & meta pick/win rates, then scores **counters against their inferred/guessed opponent + enemy Support/team** alongside **duo synergy with your Support/ADC**. |
+| **ARAM & ARAM: Mayhem Support** | Auto-detects **ARAM** (`queueId=450`) and **ARAM: Mayhem** (`queueId=2400`/`3270`, `KIWI`) via read-only gameflow metadata. Tracks your current roll + **Shared Team Bench**, ranks **Keep Current vs Swap from Bench** to fix 5v5 Howling Abyss comp gaps (missing frontline/tank, all-AP/all-AD skew), and in **ARAM: Mayhem** surfaces Riot-compliant **Target Augments (`S+`/`S`/`A` tier & tooltip descriptions — zero augment win rates)**. |
+| **OP.GG Win Rate > Tier** | Streams all role & ARAM rows from OP.GG's official MCP (`https://mcp-api.op.gg/mcp`) without top-25 truncation, strictly prioritizing **patch win rate** over tier labels, plus live **OP.GG Win-Rate Meta** tabs for Ranked Draft, ARAM, and ARAM: Mayhem. |
+| **Full 10-Pick Board Awareness** | Evaluates every candidate against **all allies (locked & hovered)**, **all 5 enemies across all roles**, **all 10 bans**, allied comp gaps, and enemy threat profiles (`Heavy AD`, `Heavy AP`, `Multi-Tank`, `Heavy Dive/Mobility`, `Assassin Threat`, `Poke/Siege`) — strictly prioritizing **counters, duo/team synergy, and OP.GG win rate** ahead of mastery. |
+| **Personal Riot API Profile** | Syncs your Riot ID (`GameName#TagLine`) through `ACCOUNT-V1`, `CHAMPION-MASTERY-V4`, and `MATCH-V5` (cached in SQLite with `HTTP 429` backoff) as a **secondary tie-breaker** among top-performing picks. |
 | **Automatic Quota Failover** | Starts on your personal **Antigravity CLI (`agy`)** quota (with `agy usage --json` pre-checks & soft token caps) and seamlessly switches to **Gemini Developer API** (`google-genai` Interactions API · `gemini-4-hydrogen`), **OpenAI-compatible / Ollama**, or the **Zero-Token Statistical Engine**. |
-| **Interactive War-Room & Simulator** | Test full Ranked Ban/Pick flows, switch roles in 1 click, click any of the 10 team slots or bans to test custom matchups from Data Dragon, and simulate live Antigravity → Gemini failover without entering queue. |
-| **Riot Compliance Built-In** | Runtime LCU `GET`-only allowlist, Ranked Champ Select Anonymity (`You`, `Ally 1–4`, `Enemy 1–5`), multi-choice diversity enforcement, zero game memory access, and automated 12/12 CI compliance auditing. |
+| **Interactive War-Room & Simulator** | Includes 6 built-in simulator scenarios (Mid Ranked, Top Heavy AD, Bot Synergy, **Bot Guess Enemy ADC**, **ARAM Bench Swap**, and **ARAM: Mayhem Augments**), click-to-edit slots/bans/bench, and 1-click failover testing. |
+| **Riot Compliance Built-In** | Runtime 4-endpoint LCU `GET`-only allowlist, Ranked Champ Select Anonymity (`You`, `Ally 1–4`, `Enemy 1–5`), multi-choice diversity enforcement, zero game memory access, zero augment win-rate displays, and automated 12/12 CI compliance auditing. |
 
 ---
 

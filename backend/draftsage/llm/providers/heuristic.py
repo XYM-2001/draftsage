@@ -12,6 +12,7 @@ from typing import Any
 
 from draftsage.llm.providers.base import LLMCallResult, LLMProvider
 from draftsage.llm.schemas import (
+    AramAugmentRecommendation,
     ChampionRecommendation,
     DraftRecommendationPayload,
     TokenUsage,
@@ -23,11 +24,11 @@ class StatisticalFallbackProvider(LLMProvider):
     display_name = "Statistical Draft Engine (Zero-Token Fallback)"
     quota_note = (
         "Always available locally with 0 AI tokens — ranks all candidates by OP.GG win rate, "
-        "personal mastery, and full-board matchup & synergy coverage."
+        "direct/predicted lane counters, duo & team synergy, and ARAM/Mayhem comp balance."
     )
 
     async def check_availability(self) -> tuple[bool, str]:
-        return (True, "Always ready (0 tokens, win-rate-first full-draft scoring).")
+        return (True, "Always ready (0 tokens, win-rate-first full-draft & ARAM/Mayhem scoring).")
 
     async def generate_recommendations(
         self,
@@ -35,15 +36,18 @@ class StatisticalFallbackProvider(LLMProvider):
         user_prompt: str,
         context: dict[str, Any],
     ) -> LLMCallResult:
+        game_mode = context.get("game_mode", "draft")
         turn_type = context.get("turn_type", "pick")
-        if turn_type == "ban":
+        if game_mode in {"aram", "aram_mayhem"}:
+            payload = self._recommend_aram_picks(context)
+        elif turn_type == "ban":
             payload = self._recommend_bans(context)
         else:
             payload = self._recommend_picks(context)
         return LLMCallResult(
             payload=payload,
             provider_id=self.provider_id,
-            model_used="draftsage-heuristic-v2",
+            model_used="draftsage-heuristic-v3",
             usage=TokenUsage(),
         )
 
@@ -246,13 +250,44 @@ class StatisticalFallbackProvider(LLMProvider):
         enemy_comp: dict[str, Any] = context.get("enemy_comp_threats", {})
         enemy_threats: set[str] = set(enemy_comp.get("threat_tags", []))
         enemy_weaknesses: dict[str, list[dict[str, Any]]] = context.get("enemy_board_weaknesses", {})
+        enemy_strengths: dict[str, list[dict[str, Any]]] = context.get("enemy_board_strengths", {})
+        predicted_weaknesses: dict[str, list[dict[str, Any]]] = context.get("predicted_enemy_weaknesses", {})
+        predicted_strengths: dict[str, list[dict[str, Any]]] = context.get("predicted_enemy_strengths", {})
         ally_synergies_board: dict[str, list[dict[str, Any]]] = context.get("ally_board_synergies", {})
+        lane_read: dict[str, Any] = context.get("lane_matchup_read", {})
+        direct_enemy_opp = str(lane_read.get("enemy_lane_opponent", "") or "")
+        direct_enemy_status = str(lane_read.get("enemy_lane_status", "") or "")
+        enemy_lane_partner = str(lane_read.get("enemy_lane_partner", "") or "")
+        ally_lane_partner = str(lane_read.get("ally_lane_partner", "") or "")
+        is_bot_duo = bool(lane_read.get("is_bot_duo", role in {"BOTTOM", "UTILITY"}))
+        predicted_opps: list[dict[str, Any]] = list(lane_read.get("predicted_lane_opponents") or [])
+
+        direct_enemy_low = (
+            direct_enemy_opp.lower()
+            if direct_enemy_status in {"revealed_assigned", "revealed_inferred"} and direct_enemy_opp
+            else ""
+        )
+        enemy_partner_low = enemy_lane_partner.lower() if (is_bot_duo and enemy_lane_partner) else ""
+        ally_partner_low = ally_lane_partner.lower() if (is_bot_duo and ally_lane_partner) else ""
+        predicted_weights: dict[str, float] = {}
+        for idx_p, pred in enumerate(predicted_opps[:3]):
+            pname = str(pred.get("champion", "") or "").lower()
+            if pname:
+                predicted_weights[pname] = 0.7 if idx_p == 0 else (0.45 if idx_p == 1 else 0.3)
+
         needed_dmg = comp_needs.get("needed_damage_type", "")
         needs_engage = bool(comp_needs.get("needs_engage", False))
         needs_frontline = int(comp_needs.get("picked_count", 0)) >= 3 and int(comp_needs.get("tank_count", 0)) == 0
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
         min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
+
+        def _enemy_weight(enemy_low: str) -> tuple[float, str]:
+            if direct_enemy_low and enemy_low == direct_enemy_low:
+                return (1.55, f"lane {role}")
+            if enemy_partner_low and enemy_low == enemy_partner_low:
+                return (1.25, "enemy bot-lane")
+            return (1.0, "")
 
         scored: list[dict[str, Any]] = []
         for stat in meta_stats:
@@ -272,8 +307,9 @@ class StatisticalFallbackProvider(LLMProvider):
             personal_games = int(rec["games"]) if rec else 0
             mastery_pts = int(mast["mastery_points"]) if mast else 0
 
-            # 1. Counter score against ALL revealed enemies (direct lane + cross-role enemy picks)
+            # 1. Counter score against ALL revealed enemies (with extra weight for direct lane opponent & enemy lane partner)
             counter_delta = 0.0
+            weighted_counter_pts = 0.0
             counter_notes: list[str] = []
             seen_enemy_edges: set[str] = set()
 
@@ -282,36 +318,124 @@ class StatisticalFallbackProvider(LLMProvider):
                 if any(e.lower() == opp_low for e in enemy_champs):
                     seen_enemy_edges.add(opp_low)
                     d = float(edge.get("delta", 2.0))
+                    w_mult, w_label = _enemy_weight(opp_low)
                     counter_delta += d
+                    weighted_counter_pts += d * w_mult
+                    lbl = f" ({w_label})" if w_label else ""
                     counter_notes.append(
-                        f"Strong vs {edge['opponent']} ({edge['win_rate']}% WR, +{d:.1f}%)"
+                        f"Counters {edge['opponent']}{lbl} ({edge['win_rate']}% WR, +{d:.1f}%)"
                     )
             for edge in stat.get("weak_against", []):
                 opp_low = edge["opponent"].lower()
                 if any(e.lower() == opp_low for e in enemy_champs):
                     seen_enemy_edges.add(opp_low)
                     d = float(edge.get("delta", -2.5))
+                    w_mult, w_label = _enemy_weight(opp_low)
                     counter_delta += d
+                    weighted_counter_pts += d * w_mult
+                    lbl = f" ({w_label})" if w_label else ""
                     counter_notes.append(
-                        f"Caution vs {edge['opponent']} ({edge['win_rate']}% WR, {d:.1f}%)"
+                        f"Caution vs {edge['opponent']}{lbl} ({edge['win_rate']}% WR, {d:.1f}%)"
                     )
 
-            # Reverse lookup: check ALL enemy picks' OP.GG weak_against lists across all roles
+            # Reverse lookup: check ALL revealed enemies' live OP.GG weak_against & strong_against lists
             for enemy_name, weaknesses in enemy_weaknesses.items():
-                if enemy_name.lower() in seen_enemy_edges:
+                e_low = enemy_name.lower()
+                if e_low in seen_enemy_edges:
                     continue
                 for w in weaknesses:
                     if w["opponent"].lower() == low:
                         d = abs(float(w.get("delta", 2.2)))
                         cand_wr = round(100.0 - float(w.get("win_rate", 47.5)), 1)
+                        w_mult, w_label = _enemy_weight(e_low)
                         counter_delta += d
-                        seen_enemy_edges.add(enemy_name.lower())
+                        weighted_counter_pts += d * w_mult
+                        seen_enemy_edges.add(e_low)
+                        lbl = f" ({w_label})" if w_label else ""
                         counter_notes.append(
-                            f"Counters enemy {enemy_name} ({cand_wr}% WR, +{d:.1f}%)"
+                            f"Counters enemy {enemy_name}{lbl} ({cand_wr}% WR, +{d:.1f}%)"
                         )
+                        break
 
-            # 2. Synergy score with ALL revealed & hovered allies across all roles
+            for enemy_name, strengths in enemy_strengths.items():
+                e_low = enemy_name.lower()
+                if e_low in seen_enemy_edges:
+                    continue
+                for s_edge in strengths:
+                    if s_edge["opponent"].lower() == low:
+                        d = -abs(float(s_edge.get("delta", 2.0)))
+                        cand_wr = round(100.0 - float(s_edge.get("win_rate", 52.0)), 1)
+                        w_mult, w_label = _enemy_weight(e_low)
+                        counter_delta += d
+                        weighted_counter_pts += d * w_mult
+                        seen_enemy_edges.add(e_low)
+                        lbl = f" ({w_label})" if w_label else ""
+                        counter_notes.append(
+                            f"Countered by {enemy_name}{lbl} ({cand_wr}% WR, {d:.1f}%)"
+                        )
+                        break
+
+            # 1B. Counter evaluation vs PREDICTED (guessed) enemy lane opponent when enemy hasn't revealed your lane yet!
+            if not direct_enemy_low and predicted_weights:
+                seen_pred_edges: set[str] = set()
+                for edge in stat.get("strong_against", []):
+                    opp_low = edge["opponent"].lower()
+                    if opp_low in predicted_weights and opp_low not in seen_enemy_edges:
+                        seen_pred_edges.add(opp_low)
+                        pw = predicted_weights[opp_low]
+                        d = float(edge.get("delta", 2.0))
+                        counter_delta += round(d * pw, 2)
+                        weighted_counter_pts += d * pw
+                        counter_notes.append(
+                            f"Counters guessed enemy {role} {edge['opponent']} ({edge['win_rate']}% WR, +{d:.1f}%)"
+                        )
+                for edge in stat.get("weak_against", []):
+                    opp_low = edge["opponent"].lower()
+                    if opp_low in predicted_weights and opp_low not in seen_enemy_edges:
+                        seen_pred_edges.add(opp_low)
+                        pw = predicted_weights[opp_low]
+                        d = float(edge.get("delta", -2.2))
+                        counter_delta += round(d * pw, 2)
+                        weighted_counter_pts += d * pw
+                        counter_notes.append(
+                            f"Risk vs guessed enemy {role} {edge['opponent']} ({edge['win_rate']}% WR, {d:.1f}%)"
+                        )
+                for pname, weaknesses in predicted_weaknesses.items():
+                    p_low = pname.lower()
+                    if p_low in seen_pred_edges or p_low in seen_enemy_edges or p_low not in predicted_weights:
+                        continue
+                    for w in weaknesses:
+                        if w["opponent"].lower() == low:
+                            pw = predicted_weights[p_low]
+                            d = abs(float(w.get("delta", 2.0)))
+                            cand_wr = round(100.0 - float(w.get("win_rate", 47.5)), 1)
+                            counter_delta += round(d * pw, 2)
+                            weighted_counter_pts += d * pw
+                            seen_pred_edges.add(p_low)
+                            counter_notes.append(
+                                f"Counters guessed enemy {role} {pname} ({cand_wr}% WR, +{d:.1f}%)"
+                            )
+                            break
+                for pname, strengths in predicted_strengths.items():
+                    p_low = pname.lower()
+                    if p_low in seen_pred_edges or p_low in seen_enemy_edges or p_low not in predicted_weights:
+                        continue
+                    for s_edge in strengths:
+                        if s_edge["opponent"].lower() == low:
+                            pw = predicted_weights[p_low]
+                            d = -abs(float(s_edge.get("delta", 2.0)))
+                            cand_wr = round(100.0 - float(s_edge.get("win_rate", 52.0)), 1)
+                            counter_delta += round(d * pw, 2)
+                            weighted_counter_pts += d * pw
+                            seen_pred_edges.add(p_low)
+                            counter_notes.append(
+                                f"Risk vs guessed enemy {role} {pname} ({cand_wr}% WR, {d:.1f}%)"
+                            )
+                            break
+
+            # 2. Synergy score with ALL revealed & hovered allies (extra duo weight for Bot <-> Support!)
             synergy_delta = 0.0
+            weighted_synergy_pts = 0.0
             synergy_notes: list[str] = []
             seen_ally_edges: set[str] = set()
             for syn in stat.get("synergies", []):
@@ -319,21 +443,31 @@ class StatisticalFallbackProvider(LLMProvider):
                 if any(a.lower() == ally_low for a in ally_champs):
                     seen_ally_edges.add(ally_low)
                     sd = float(syn.get("synergy_delta", 2.0))
+                    is_duo = bool(ally_partner_low and ally_low == ally_partner_low)
+                    s_mult = 1.65 if is_duo else 1.0
                     synergy_delta += sd
+                    weighted_synergy_pts += sd * s_mult
+                    prefix = "Bot+Sup Duo" if is_duo else "Pairs with"
                     synergy_notes.append(
-                        f"Pairs with {syn['ally']} ({syn['win_rate']}% duo WR)"
+                        f"{prefix} {syn['ally']} ({syn['win_rate']}% duo WR)"
                     )
             for ally_name, ally_syns in ally_synergies_board.items():
-                if ally_name.lower() in seen_ally_edges:
+                a_low = ally_name.lower()
+                if a_low in seen_ally_edges:
                     continue
                 for s in ally_syns:
                     if s["ally"].lower() == low:
                         sd = float(s.get("synergy_delta", 2.0))
+                        is_duo = bool(ally_partner_low and a_low == ally_partner_low)
+                        s_mult = 1.65 if is_duo else 1.0
                         synergy_delta += sd
-                        seen_ally_edges.add(ally_name.lower())
+                        weighted_synergy_pts += sd * s_mult
+                        seen_ally_edges.add(a_low)
+                        prefix = "Bot+Sup Duo" if is_duo else "Synergizes with"
                         synergy_notes.append(
-                            f"Synergizes with {ally_name} ({s['win_rate']}% duo WR)"
+                            f"{prefix} {ally_name} ({s['win_rate']}% duo WR)"
                         )
+                        break
 
             # 3. Full 10-pick Team Comp & Enemy Threat Response
             traits_info = champ_traits.get(low, {})
@@ -367,7 +501,6 @@ class StatisticalFallbackProvider(LLMProvider):
                 counter_notes.append("Shuts down enemy dive/mobility picks across all lanes")
 
             # 4. Personal Riot Mastery & Recent Form (strictly secondary tie-breaker, capped <= 8.5 pts)
-            # Never overrides stronger counter matchups, significantly higher OP.GG win rates, or key comp answers.
             comfort_score = 0.0
             if personal_games >= 3 and personal_wr is not None:
                 form_bonus = (personal_wr - 50.0) * 0.25 + min(personal_games, 15) * 0.12
@@ -393,20 +526,20 @@ class StatisticalFallbackProvider(LLMProvider):
                 46.0
                 + meta_score
                 + sample_penalty
-                + counter_delta * 5.8
-                + synergy_delta * 4.2
+                + weighted_counter_pts * 5.8
+                + weighted_synergy_pts * 4.2
                 + comp_bonus
                 + comfort_score
             )
 
             # Assign primary strategic archetype tag (Counter -> Top Win Rate -> Synergy -> Comfort tie-breaker)
-            if counter_delta >= 2.0 and meta_wr >= 51.0:
+            if counter_delta >= 2.0 and meta_wr >= 50.5:
                 tag = "Hard Counter"
             elif wr_rank in {1, 2, 3} and meta_wr >= 52.3:
                 tag = "Top Win Rate"
-            elif synergy_delta >= 2.0 or comp_bonus >= 6.0:
+            elif weighted_synergy_pts >= 2.5 or comp_bonus >= 6.0:
                 tag = "Team Synergy"
-            elif counter_delta >= 1.5:
+            elif counter_delta >= 1.2:
                 tag = "Hard Counter"
             elif comfort_score >= 4.5 and meta_wr >= 50.8 and counter_delta >= -0.5:
                 tag = "Comfort + Meta"
@@ -434,8 +567,6 @@ class StatisticalFallbackProvider(LLMProvider):
 
         scored.sort(key=lambda x: (x["score"], x["meta_wr"]), reverse=True)
 
-        # Pick top 4 with smart diversity: promote diverse archetypes ONLY within a competitive quality band
-        # so high-WR top picks are never displaced by weak 50% baseline picks.
         chosen: list[dict[str, Any]] = []
         used_tags: set[str] = set()
         if scored:
@@ -445,7 +576,6 @@ class StatisticalFallbackProvider(LLMProvider):
         remaining = scored[1:]
         while len(chosen) < 4 and remaining:
             best_next = remaining[0]
-            # Look for a diverse-tag candidate within 10 points of the best remaining option
             diverse_cand = next(
                 (
                     c
@@ -457,7 +587,6 @@ class StatisticalFallbackProvider(LLMProvider):
                 None,
             )
             pick_item = diverse_cand or best_next
-            # If picking another high-scoring item with a duplicate tag, refine its badge to reflect its secondary edge
             if pick_item["tag"] in used_tags:
                 if pick_item["wr_rank"] in {1, 2, 3} and "Top Win Rate" not in used_tags:
                     pick_item["tag"] = "Top Win Rate"
@@ -477,9 +606,17 @@ class StatisticalFallbackProvider(LLMProvider):
             )
             parts.append(wr_label)
             if item["counter_delta"] > 0:
-                parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
+                if direct_enemy_opp and direct_enemy_status == "predicted":
+                    parts.append(f"+{item['counter_delta']}% counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
+                elif direct_enemy_opp:
+                    parts.append(f"+{item['counter_delta']}% counter edge vs {direct_enemy_opp} & enemy team")
+                else:
+                    parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
             if item["synergy_delta"] > 0:
-                parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
+                if ally_lane_partner and is_bot_duo:
+                    parts.append(f"+{item['synergy_delta']}% duo/team synergy with {ally_lane_partner} & squad")
+                else:
+                    parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
             if item["personal_games"] > 0 and item["personal_wr"] is not None:
                 parts.append(
                     f"bonus comfort ({item['personal_wr']}% WR over {item['personal_games']} games, "
@@ -513,21 +650,274 @@ class StatisticalFallbackProvider(LLMProvider):
                     synergy_notes=item["synergy_notes"][:3]
                     or [f"Flexible fit alongside {', '.join(ally_champs[:3]) or 'current comp'}"],
                     counter_notes=item["counter_notes"][:3]
-                    or [f"Solid matchup spread into {', '.join(enemy_champs[:3]) or 'blind draft'}"],
+                    or [
+                        f"Solid spread vs guessed {direct_enemy_opp}"
+                        if direct_enemy_opp and direct_enemy_status == "predicted"
+                        else f"Solid matchup spread into {', '.join(enemy_champs[:3]) or 'blind draft'}"
+                    ],
                     tradeoff=tradeoff,
                 )
             )
 
-        enemy_desc = ", ".join(enemy_champs) if enemy_champs else "unrevealed opponents"
+        if direct_enemy_opp and direct_enemy_status == "predicted":
+            guess_list = "/".join(p["champion"] for p in predicted_opps[:2]) or direct_enemy_opp
+            opp_summary = f"guessed enemy {role} ({guess_list})"
+            if enemy_champs:
+                opp_summary += f" + revealed enemies ({', '.join(enemy_champs)})"
+        elif enemy_champs:
+            opp_summary = f"enemy picks ({', '.join(enemy_champs)})"
+        else:
+            opp_summary = "unrevealed opponents"
+
         ally_desc = ", ".join(ally_champs) if ally_champs else "your team"
         return DraftRecommendationPayload(
             turn_type="pick",
             strategic_summary=(
-                f"Win-rate-first pick analysis for {role} evaluating {len(scored)} candidates "
-                f"against all enemy picks ({enemy_desc}) and allied picks ({ally_desc})."
+                f"Win-rate & counter analysis for {role} evaluating {len(scored)} candidates "
+                f"against {opp_summary} and allied picks ({ally_desc})."
             ),
             team_comp_gap=context.get(
                 "team_comp_gap", "Balanced damage profile and reliable engage."
             ),
             recommendations=recs,
+        )
+
+    def _recommend_aram_picks(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+        """Score available Howling Abyss ARAM / ARAM: Mayhem pool (current roll + shared bench)."""
+        game_mode = context.get("game_mode", "aram")
+        is_mayhem = game_mode == "aram_mayhem"
+        mode_label = "ARAM: Mayhem" if is_mayhem else "ARAM"
+
+        meta_stats: list[dict[str, Any]] = context.get("lane_meta", [])
+        unavailable: set[str] = {c.lower() for c in context.get("unavailable_champions", [])}
+        pool_status_map: dict[str, str] = context.get("pool_status_map", {})
+        current_champ = str(context.get("current_champion", "") or "")
+        ally_champs: list[str] = context.get("ally_champions", [])
+        bench_champs: list[str] = context.get("bench_champions", [])
+        comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
+        champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
+        recent_map: dict[str, dict[str, Any]] = {
+            c["champion_name"].lower(): c for c in context.get("recent_champions", [])
+        }
+        mastery_map: dict[str, dict[str, Any]] = {
+            c["champion_name"].lower(): c for c in context.get("masteries", [])
+        }
+
+        allies_ad = int(comp_needs.get("ad_count", 0))
+        allies_ap = int(comp_needs.get("ap_count", 0))
+        allies_tanks = int(comp_needs.get("tank_count", 0))
+        allies_engage = int(comp_needs.get("engage_count", 0))
+        allies_poke = int(comp_needs.get("poke_count", 0))
+        allies_picked = int(comp_needs.get("picked_count", 0))
+        needed_dmg = comp_needs.get("needed_damage_type", "")
+
+        has_ally_hypercarry = any(
+            {"hypercarry", "marksman"}.intersection(champ_traits.get(a.lower(), {}).get("traits", []))
+            for a in ally_champs
+        )
+
+        scored: list[dict[str, Any]] = []
+        for stat in meta_stats:
+            name = stat["champion_name"]
+            low = name.lower()
+            if low in unavailable:
+                continue
+
+            pool_status = pool_status_map.get(low, "bench")
+            meta_wr = float(stat.get("win_rate", 50.0))
+            wr_rank = int(stat.get("win_rate_rank", 0) or 0)
+            tier = int(stat.get("tier", 3) or 3)
+            traits_info = champ_traits.get(low, {})
+            dmg = traits_info.get("damage_type", "")
+            traits = set(traits_info.get("traits", []))
+
+            rec = recent_map.get(low)
+            mast = mastery_map.get(low)
+            personal_wr = float(rec["win_rate"]) if rec else None
+            personal_games = int(rec["games"]) if rec else 0
+            mastery_pts = int(mast["mastery_points"]) if mast else 0
+
+            # 1. OP.GG ARAM Win Rate (primary baseline)
+            wr_score = (meta_wr - 49.0) * 7.8 + (4 - tier) * 0.4
+
+            # 2. 5v5 Howling Abyss Comp Balance (huge impact on single-lane teamfights!)
+            comp_bonus = 0.0
+            synergy_notes: list[str] = []
+            bridge_notes: list[str] = []
+
+            if (needed_dmg == "AD" or (allies_ap >= 3 and allies_ad == 0)) and dmg in {"AD", "MIXED"}:
+                comp_bonus += 9.5
+                synergy_notes.append("Fixes heavy-AP skew with crucial AD/DPS threat")
+            elif (needed_dmg == "AP" or (allies_ad >= 3 and allies_ap == 0)) and dmg == "AP":
+                comp_bonus += 9.5
+                synergy_notes.append("Fixes heavy-AD skew with essential AP magic damage")
+
+            if allies_picked >= 2 and allies_tanks == 0 and traits.intersection({"tank", "frontline"}):
+                comp_bonus += 10.5
+                synergy_notes.append("Anchors frontline your squishy ARAM squad lacks")
+            if allies_picked >= 2 and allies_engage == 0 and "engage" in traits:
+                comp_bonus += 7.0
+                synergy_notes.append("Adds reliable 5v5 engage down the bridge")
+            if allies_poke == 0 and traits.intersection({"poke", "artillery", "siege"}):
+                comp_bonus += 4.5
+                bridge_notes.append("Adds long-range poke & waveclear pressure")
+            if has_ally_hypercarry and traits.intersection({"enchanter", "peel"}):
+                comp_bonus += 6.5
+                synergy_notes.append("Amplifies & peels your allied hypercarry in 5v5 fights")
+            if traits.intersection({"hypercarry", "marksman"}) and allies_tanks >= 1:
+                comp_bonus += 4.5
+                synergy_notes.append("Free-hits safely behind your allied frontline")
+            if traits.intersection({"assassin"}) and allies_tanks == 0 and allies_engage == 0:
+                comp_bonus -= 4.5
+                bridge_notes.append("Harder to find clean flanks without allied frontline engage")
+
+            # 3. ARAM: Mayhem Augment Synergy Ceiling (strictly tier/effect only — zero augment win rates!)
+            raw_augments: list[dict[str, Any]] = stat.get("top_augments", []) or []
+            rec_augments: list[AramAugmentRecommendation] = []
+            mayhem_bonus = 0.0
+            if is_mayhem and raw_augments:
+                for aug in raw_augments[:4]:
+                    a_tier = int(aug.get("tier", 3) or 3)
+                    a_perf = float(aug.get("performance", 0.0) or 0.0)
+                    grade = "S+" if (a_tier >= 5 or a_perf >= 78.0) else ("S" if (a_tier >= 4 or a_perf >= 70.0) else "A")
+                    rec_augments.append(
+                        AramAugmentRecommendation(
+                            id=int(aug.get("id", 0) or 0),
+                            name=str(aug.get("name", "")),
+                            tier=a_tier,
+                            grade=grade,
+                            description=str(aug.get("description", "")),
+                        )
+                    )
+                s_plus_count = sum(1 for a in rec_augments if a.grade == "S+")
+                s_count = sum(1 for a in rec_augments if a.grade == "S")
+                mayhem_bonus = min(6.5, s_plus_count * 2.5 + s_count * 1.4)
+                # Melee champions get bonus HP/resistances in ARAM: Mayhem
+                if traits.intersection({"tank", "frontline", "bruiser", "juggernaut"}):
+                    mayhem_bonus += 2.0
+                top_aug_names = ", ".join(a.name for a in rec_augments[:3])
+                bridge_notes.append(f"Top Mayhem augments to hunt: {top_aug_names}")
+
+            # 4. Personal comfort tie-breaker (secondary)
+            comfort_score = 0.0
+            if mastery_pts >= 40_000:
+                comfort_score += min(mastery_pts / 100_000.0, 3.5)
+            if personal_games >= 3 and personal_wr is not None:
+                comfort_score += max(-1.5, min(3.0, (personal_wr - 50.0) * 0.18))
+
+            # Penalize trade_target slightly so real current + bench picks always rank first
+            pool_priority = -8.0 if pool_status == "trade_target" else 0.0
+
+            total = 52.0 + wr_score + comp_bonus + mayhem_bonus + comfort_score + pool_priority
+
+            action_prefix = (
+                "Keep Current"
+                if pool_status == "current"
+                else ("Swap from Bench" if pool_status == "bench" else "Trade Target")
+            )
+            if comp_bonus >= 9.0:
+                tag = f"{action_prefix} · Comp Fix"
+            elif is_mayhem and mayhem_bonus >= 4.5:
+                tag = f"{action_prefix} · Mayhem High-Roll"
+            elif meta_wr >= 52.8:
+                tag = f"{action_prefix} · Top ARAM WR"
+            elif traits.intersection({"tank", "frontline", "engage"}):
+                tag = f"{action_prefix} · Frontline"
+            else:
+                tag = f"{action_prefix} · Bridge Fit"
+
+            scored.append(
+                {
+                    "name": name,
+                    "pool_status": pool_status,
+                    "tag": tag,
+                    "score": total,
+                    "meta_wr": meta_wr,
+                    "wr_rank": wr_rank,
+                    "tier": tier,
+                    "comp_bonus": round(comp_bonus, 1),
+                    "personal_wr": personal_wr,
+                    "personal_games": personal_games,
+                    "mastery_pts": mastery_pts,
+                    "synergy_notes": synergy_notes,
+                    "bridge_notes": bridge_notes,
+                    "recommended_augments": rec_augments,
+                    "traits": traits,
+                }
+            )
+
+        scored.sort(key=lambda x: (x["score"], x["meta_wr"]), reverse=True)
+
+        recs: list[ChampionRecommendation] = []
+        for idx, item in enumerate(scored[:5], start=1):
+            action_verb = (
+                "Keep"
+                if item["pool_status"] == "current"
+                else ("Swap from bench to" if item["pool_status"] == "bench" else "Consider trading for")
+            )
+            parts = [f"{item['meta_wr']:.1f}% OP.GG ARAM WR"]
+            if item["synergy_notes"]:
+                parts.append(item["synergy_notes"][0].lower())
+            if is_mayhem and item["recommended_augments"]:
+                parts.append(
+                    f"high-rolls with {', '.join(a.name for a in item['recommended_augments'][:2])}"
+                )
+            elif item["mastery_pts"] >= 50_000:
+                parts.append(f"{item['mastery_pts']:,} mastery comfort")
+
+            tradeoff = (
+                "Relies on strong Augment rolls at start and levels 7/11/15 (runes & Exhaust disabled in Mayhem)."
+                if is_mayhem
+                else (
+                    "Melee engage takes poke early — wait for Snowball/level-6 spikes before hard committing."
+                    if item["traits"].intersection({"tank", "frontline", "engage"})
+                    else "Squishy into heavy dive; position behind frontline and track enemy Snowball marks."
+                )
+            )
+
+            recs.append(
+                ChampionRecommendation(
+                    rank=idx,
+                    champion_name=item["name"],
+                    tag=item["tag"],
+                    pool_status=item["pool_status"],
+                    confidence_score=int(max(60, min(98, round(item["score"])))),
+                    meta_win_rate=item["meta_wr"],
+                    win_rate_rank=item["wr_rank"],
+                    opgg_tier=item["tier"],
+                    matchup_delta=round(item["comp_bonus"] * 0.4, 1),
+                    personal_win_rate=item["personal_wr"],
+                    personal_games=item["personal_games"],
+                    mastery_points=item["mastery_pts"],
+                    rationale=f"{action_verb} {item['name']}: " + "; ".join(parts) + ".",
+                    synergy_notes=item["synergy_notes"][:3]
+                    or [f"Fits 5v5 bridge alongside {', '.join(ally_champs[:4]) or 'your squad'}"],
+                    counter_notes=item["bridge_notes"][:3]
+                    or [f"Strong 5v5 Howling Abyss impact ({item['meta_wr']:.1f}% OP.GG WR)"],
+                    recommended_augments=item["recommended_augments"],
+                    tradeoff=tradeoff,
+                )
+            )
+
+        best_opt = recs[0] if recs else None
+        headline_call = ""
+        if best_opt:
+            if best_opt.pool_status == "current":
+                headline_call = f"Recommendation: KEEP {best_opt.champion_name} (top fit in your pool)."
+            elif best_opt.pool_status == "bench":
+                headline_call = (
+                    f"Recommendation: SWAP from {current_champ or 'current roll'} to Bench {best_opt.champion_name}!"
+                )
+
+        return DraftRecommendationPayload(
+            turn_type="pick",
+            strategic_summary=(
+                f"{mode_label} pool evaluation across {len(scored)} available picks "
+                f"(Current: {current_champ or '—'}, Bench: {len(bench_champs)} champs, "
+                f"Allies: {', '.join(ally_champs) or 'none'}). {headline_call}".strip()
+            ),
+            team_comp_gap=context.get(
+                "team_comp_gap", "Balance frontline, AD/AP mix, and 5v5 teamfight reach."
+            ),
+            recommendations=recs[:4] if len(recs) >= 4 else recs,
         )

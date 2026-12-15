@@ -27,10 +27,41 @@ from pydantic import BaseModel, Field
 from draftsage.compliance.policy import (
     anonymize_champ_select_session,
     assert_lcu_request_compliant,
+    extract_gameflow_queue_metadata,
 )
 from draftsage.services.ddragon import DataDragonService
 
 logger = logging.getLogger(__name__)
+
+GameModeType = Literal["draft", "aram", "aram_mayhem"]
+
+ARAM_QUEUE_IDS: frozenset[int] = frozenset({450, 930})
+ARAM_MAYHEM_QUEUE_IDS: frozenset[int] = frozenset({2400, 3270})
+
+
+def normalize_game_mode(
+    raw_game_mode: str = "",
+    queue_id: int = 0,
+    bench_enabled: bool = False,
+    queue_name: str = "",
+) -> GameModeType:
+    """Resolve LCU queue/gameMode metadata into 'draft', 'aram', or 'aram_mayhem'."""
+    mode_u = (raw_game_mode or "").strip().upper()
+    name_l = (queue_name or "").strip().lower()
+    if (
+        queue_id in ARAM_MAYHEM_QUEUE_IDS
+        or mode_u in {"KIWI", "KIWI_JADE", "ARAM_MAYHEM", "ARAM: MAYHEM"}
+        or "mayhem" in name_l
+    ):
+        return "aram_mayhem"
+    if (
+        queue_id in ARAM_QUEUE_IDS
+        or mode_u == "ARAM"
+        or "aram" in name_l
+        or bench_enabled
+    ):
+        return "aram"
+    return "draft"
 
 
 class DraftSlot(BaseModel):
@@ -49,6 +80,13 @@ class DraftSlot(BaseModel):
 
 
 class BanEntry(BaseModel):
+    champion_id: int = 0
+    champion_name: str = ""
+    champion_key: str = ""
+    icon_url: str = ""
+
+
+class BenchChampion(BaseModel):
     champion_id: int = 0
     champion_name: str = ""
     champion_key: str = ""
@@ -75,6 +113,8 @@ class DraftState(BaseModel):
     source: Literal["lcu", "simulator", "idle"] = "idle"
     lcu_connected: bool = False
     gameflow_phase: str = "None"
+    game_mode: GameModeType = "draft"
+    queue_id: int = 0
     phase: str = "IDLE"  # IDLE, PLANNING, BAN_PICK, FINALIZATION
     my_side: Literal["blue", "red"] = "blue"
     local_cell_id: int = 0
@@ -87,6 +127,9 @@ class DraftState(BaseModel):
     their_team: list[DraftSlot] = Field(default_factory=list)
     my_bans: list[BanEntry] = Field(default_factory=list)
     their_bans: list[BanEntry] = Field(default_factory=list)
+    bench_enabled: bool = False
+    bench_champions: list[BenchChampion] = Field(default_factory=list)
+    rerolls_remaining: int = 0
     team_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
     enemy_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
     anonymized: bool = True
@@ -456,10 +499,28 @@ def parse_champ_select_session(
     default_role: str = "MIDDLE",
     source: Literal["lcu", "simulator"] = "lcu",
     scenario_name: str = "",
+    queue_id: int = 0,
+    raw_game_mode: str = "",
+    queue_name: str = "",
 ) -> DraftState:
     """Anonymize and convert a raw LCU champ-select session into a typed DraftState."""
     clean = anonymize_champ_select_session(raw_session or {})
     local_cell_id = _safe_int(clean.get("localPlayerCellId"), 0)
+
+    eff_queue_id = queue_id or _safe_int(clean.get("queueId"), 0)
+    eff_raw_mode = raw_game_mode or str(clean.get("gameMode", "") or "")
+    bench_ids: list[int] = [
+        _safe_int(x, 0) for x in (clean.get("benchChampions") or []) if _safe_int(x, 0) > 0
+    ]
+    bench_enabled = bool(clean.get("benchEnabled", False)) or bool(bench_ids)
+    rerolls_remaining = _safe_int(clean.get("rerollsRemaining"), 0)
+    game_mode = normalize_game_mode(
+        raw_game_mode=eff_raw_mode,
+        queue_id=eff_queue_id,
+        bench_enabled=bench_enabled,
+        queue_name=queue_name,
+    )
+    is_aram_mode = game_mode in {"aram", "aram_mayhem"}
 
     # Flatten action groups to inspect active turns, bans/picks, and live pick-order sequence
     active_by_cell: dict[int, tuple[str, int]] = {}
@@ -525,7 +586,16 @@ def parse_champ_select_session(
             icon_url=info.icon_url if info else "",
         )
 
-    local_role = default_role
+    def _to_bench(cid: int) -> BenchChampion:
+        info = ddragon.get_by_id(cid)
+        return BenchChampion(
+            champion_id=cid,
+            champion_name=info.name if info else f"Champion {cid}",
+            champion_key=info.key if info else str(cid),
+            icon_url=info.icon_url if info else "",
+        )
+
+    local_role = "ARAM" if is_aram_mode else default_role
 
     def _to_slots(members: list[dict[str, Any]]) -> list[DraftSlot]:
         nonlocal local_role
@@ -534,9 +604,9 @@ def parse_champ_select_session(
             cid = _safe_int(m.get("championId"), 0)
             intent_id = _safe_int(m.get("championPickIntent"), 0)
             cell_id = _safe_int(m.get("cellId"), 0)
-            role = normalize_role(m.get("assignedPosition"), default="")
+            role = "ARAM" if is_aram_mode else normalize_role(m.get("assignedPosition"), default="")
             is_self = bool(m.get("isSelf", False))
-            if is_self and role:
+            if is_self and role and not is_aram_mode:
                 local_role = role
 
             champ = ddragon.get_by_id(cid) if cid > 0 else None
@@ -554,8 +624,8 @@ def parse_champ_select_session(
                     champion_key=champ.key if champ else "",
                     icon_url=champ.icon_url if champ else (intent.icon_url if intent else ""),
                     intent_champion_name=intent.name if intent else "",
-                    is_acting_now=acting is not None,
-                    action_type=acting[0] if acting else "",
+                    is_acting_now=(is_self and is_aram_mode) or (acting is not None),
+                    action_type="pick" if (is_self and is_aram_mode) else (acting[0] if acting else ""),
                     locked_in=cid > 0 and (acting is None or acting[0] != "pick"),
                 )
             )
@@ -566,16 +636,31 @@ def parse_champ_select_session(
 
     my_slots = _to_slots(my_team_raw)
     their_slots = _to_slots(their_team_raw)
+    bench_entries = [_to_bench(cid) for cid in dict.fromkeys(bench_ids)]
 
     timer = clean.get("timer") or {}
-    phase = str(timer.get("phase", "BAN_PICK") or "BAN_PICK")
+    phase = str(timer.get("phase", "FINALIZATION" if is_aram_mode else "BAN_PICK") or "BAN_PICK")
     time_left = int(timer.get("adjustedTimeLeftInPhase", timer.get("timeLeftInPhase", 0)) or 0)
     my_side: Literal["blue", "red"] = "blue" if local_cell_id < 5 else "red"
 
+    # In ARAM & ARAM: Mayhem there are no turn-by-turn actions; you can swap freely from the bench throughout Champ Select
+    if is_aram_mode:
+        my_turn = True
+        turn_type = "pick"
+
     comp = compute_team_comp(my_slots, ddragon, is_enemy=False)
     enemy_comp = compute_team_comp(their_slots, ddragon, is_enemy=True)
+    if is_aram_mode and enemy_comp.picked_count == 0:
+        enemy_comp.gap_summary = (
+            "Enemy picks stay hidden until Loading Screen in ARAM — optimize 5v5 Howling Abyss comp & bench swaps."
+            if game_mode == "aram"
+            else "Enemy picks stay hidden until Loading Screen in ARAM: Mayhem — optimize 5v5 comp + Augment synergy."
+        )
+
     fingerprint_raw = json.dumps(
         {
+            "game_mode": game_mode,
+            "queue_id": eff_queue_id,
             "phase": phase,
             "local_cell_id": local_cell_id,
             "local_role": local_role,
@@ -609,6 +694,7 @@ def parse_champ_select_session(
             ],
             "my_bans": my_ban_ids,
             "their_bans": their_ban_ids,
+            "bench": [b.champion_id for b in bench_entries],
             "pick_order": pick_order_signature,
         },
         sort_keys=True,
@@ -619,6 +705,8 @@ def parse_champ_select_session(
         source=source,
         lcu_connected=(source == "lcu"),
         gameflow_phase="ChampSelect",
+        game_mode=game_mode,
+        queue_id=eff_queue_id,
         phase=phase,
         my_side=my_side,
         local_cell_id=local_cell_id,
@@ -631,6 +719,9 @@ def parse_champ_select_session(
         their_team=their_slots,
         my_bans=[_to_ban(cid) for cid in my_ban_ids],
         their_bans=[_to_ban(cid) for cid in their_ban_ids],
+        bench_enabled=bench_enabled or is_aram_mode,
+        bench_champions=bench_entries,
+        rerolls_remaining=rerolls_remaining,
         team_comp=comp,
         enemy_comp=enemy_comp,
         anonymized=True,
@@ -640,11 +731,20 @@ def parse_champ_select_session(
 
 
 def _compute_auto_push_turn_key(state: DraftState) -> str:
-    """Build a stable auto-push trigger key that fires immediately on turns & pick-order swaps
-    while avoiding redundant LLM spam when the user simply clicks through champion hovers.
+    """Build a stable auto-push trigger key that fires immediately on turns, pick-order swaps,
+    or ARAM/Mayhem bench & team updates while avoiding redundant LLM spam on draft hovers.
     """
     if not state.is_my_turn:
         return ""
+    if state.game_mode in {"aram", "aram_mayhem"}:
+        payload = {
+            "game_mode": state.game_mode,
+            "local_cell_id": state.local_cell_id,
+            "my_team": sorted((s.cell_id, s.champion_id) for s in state.my_team if s.champion_id > 0),
+            "bench": sorted(b.champion_id for b in state.bench_champions if b.champion_id > 0),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
     payload = {
         "turn_type": state.turn_action_type,
         "turn_action_id": state.turn_action_id,
@@ -715,6 +815,7 @@ class LcuWatcher:
         self._active_client: ReadOnlyLcuClient | None = None
         self._last_fingerprint = ""
         self._last_turn_key = ""
+        self._gameflow_meta: dict[str, Any] | None = None
         self.connected = False
         self.gameflow_phase: str = "Offline"
         self.latest_live_state: DraftState = build_non_draft_state(
@@ -741,6 +842,7 @@ class LcuWatcher:
         await self._reset_active_client()
 
     async def _reset_active_client(self) -> None:
+        self._gameflow_meta = None
         if self._active_client is not None:
             client = self._active_client
             self._active_client = None
@@ -805,6 +907,7 @@ class LcuWatcher:
                 self.connected = False
                 self.gameflow_phase = "Offline"
                 self._last_turn_key = ""
+                self._gameflow_meta = None
                 state = build_non_draft_state(
                     gameflow_phase="Offline",
                     lcu_connected=False,
@@ -821,13 +924,24 @@ class LcuWatcher:
             self.gameflow_phase = phase_str
 
             if phase_str == "ChampSelect":
+                if self._gameflow_meta is None:
+                    try:
+                        raw_gf = await active_client.get("/lol-gameflow/v1/session")
+                        self._gameflow_meta = extract_gameflow_queue_metadata(raw_gf)
+                    except Exception:
+                        self._gameflow_meta = {"queue_id": 0, "raw_game_mode": "", "queue_name": "", "map_id": 0}
+
                 raw_session = await active_client.get("/lol-champ-select/v1/session")
                 if isinstance(raw_session, dict):
+                    gf_meta = self._gameflow_meta or {}
                     state = parse_champ_select_session(
                         raw_session,
                         ddragon=self.ddragon,
                         default_role=self.default_role,
                         source="lcu",
+                        queue_id=int(gf_meta.get("queue_id", 0) or 0),
+                        raw_game_mode=str(gf_meta.get("raw_game_mode", "") or ""),
+                        queue_name=str(gf_meta.get("queue_name", "") or ""),
                     )
                     self.latest_live_state = state
                     turn_key = _compute_auto_push_turn_key(state)
@@ -845,6 +959,7 @@ class LcuWatcher:
 
             # Connected to League Client, but NOT currently in Champion Select (e.g. Lobby, Matchmaking, InProgress)
             self._last_turn_key = ""
+            self._gameflow_meta = None
             state = build_non_draft_state(
                 gameflow_phase=phase_str,
                 lcu_connected=True,

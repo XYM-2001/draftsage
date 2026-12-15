@@ -34,15 +34,16 @@ All game data flows strictly through sanctioned endpoints:
 | Personal Match History | Official Riot API: `GET /lol/match/v5/matches/by-puuid/{puuid}/ids` & `GET /lol/match/v5/matches/{matchId}` | Excludes Custom matches (`queueId=0`), Arena (`1700`/`1710`), and Brawl (`2300`). Respects HTTP 429 `Retry-After` and caches locally in SQLite. |
 | Static Champion Assets | Official Data Dragon: `https://ddragon.leagueoflegends.com` | Cached locally for 24 hours. |
 | Aggregate Champion Meta | Official OP.GG MCP Server: `https://mcp-api.op.gg/mcp` | Aggregate champion win/pick/ban rates, counters, and synergies via official MCP API (zero HTML scraping). |
-| Live Champ Select Turn State | Local League Client API (LCU) — **Strict Read-Only Allowlist (`GET` only)** | Only the 3 allowlisted endpoints below; zero LCU match-history calls (no Riot API rate-limit bypassing). |
+| Live Champ Select Turn State | Local League Client API (LCU) — **Strict Read-Only Allowlist (`GET` only)** | Only the 4 allowlisted endpoints below; zero LCU match-history calls (no Riot API rate-limit bypassing). |
 
 ### Strict Read-Only LCU Endpoint Allowlist
 
 Enforced at runtime in `backend/draftsage/compliance/policy.py` (`assert_lcu_request_compliant`):
 
-1. `GET /lol-gameflow/v1/gameflow-phase` — Detects when the client enters `ChampSelect`.
-2. `GET /lol-champ-select/v1/session` — Reads current bans, picks, hovers, role assignment, and active turn indicator.
-3. `GET /lol-summoner/v1/current-summoner` — Optional read-only check of the signed-in local user.
+1. `GET /lol-gameflow/v1/gameflow-phase` — Detects when the client enters `ChampSelect` vs `Lobby`/`InProgress`.
+2. `GET /lol-gameflow/v1/session` — Passed immediately through `extract_gameflow_queue_metadata()` to read **only** non-identifying `queueId`, `gameMode`, `queueName`, and `mapId` (to distinguish Summoner's Rift Draft, ARAM `450`, and ARAM: Mayhem `2400`/`KIWI`); all team/player fields are discarded.
+3. `GET /lol-champ-select/v1/session` — Reads current bans, picks, hovers, role assignment, ARAM shared bench champion IDs, and active turn indicator (immediately anonymized).
+4. `GET /lol-summoner/v1/current-summoner` — Optional read-only check of the signed-in local user.
 
 Any HTTP method other than `GET` (`POST`, `PUT`, `PATCH`, `DELETE`) or any endpoint outside this allowlist immediately raises `RiotComplianceViolationError`. DraftSage **never** auto-accepts queues, auto-bans, auto-picks, auto-locks, or sends chat messages.
 
@@ -66,9 +67,9 @@ Riot Games Game Integrity Policy states:
 > *"Examples of Unapproved Use Cases: Apps that dictate player decisions."*
 
 DraftSage enforces this both in its LLM JSON schema (`min_length=3, max_length=5`) and in runtime post-validation (`validate_recommendation_bundle`):
-- Every turn presents **3 to 5 distinct tactical options** across complementary strategic angles (e.g., *Comfort + Meta*, *Hard Counter*, *Team Synergy*, *Blind-Safe Flex*), complete with explicit **tradeoffs** so the player retains full agency.
+- Every turn presents **3 to 5 distinct tactical options** across complementary strategic angles (e.g., *Comfort + Meta*, *Hard Counter*, *Team Synergy*, *Blind-Safe Flex*, or *Keep Current vs Swap from Bench* in ARAM/Mayhem), complete with explicit **tradeoffs** so the player retains full agency.
 - Prohibited features are explicitly excluded and statically audited:
-  - No Arena Mode Augment win rates.
+  - No Arena or ARAM: Mayhem Augment win rates (Mayhem target augments display only name, qualitative OP.GG grade `S+`/`S`/`A`, and ability description).
   - No MMR / ELO calculator alternatives to Riot's official ranked ladder.
   - No enemy ultimate, ability, or summoner spell cooldown timers.
   - No Brawl or League Classic match aggregation.

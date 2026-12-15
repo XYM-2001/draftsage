@@ -30,6 +30,7 @@ ALLOWED_LCU_ENDPOINTS: frozenset[str] = frozenset(
     {
         "/lol-champ-select/v1/session",
         "/lol-gameflow/v1/gameflow-phase",
+        "/lol-gameflow/v1/session",
         "/lol-summoner/v1/current-summoner",
     }
 )
@@ -113,6 +114,44 @@ def assert_riot_api_path_compliant(path: str) -> None:
         )
 
 
+def extract_gameflow_queue_metadata(raw_gameflow: dict[str, Any] | None) -> dict[str, Any]:
+    """Extract ONLY non-identifying queue & game-mode metadata from `/lol-gameflow/v1/session`.
+
+    Never reads team rosters or player identities so Champ Select Anonymity stays intact.
+    """
+    if not isinstance(raw_gameflow, dict):
+        return {"queue_id": 0, "raw_game_mode": "", "queue_name": "", "map_id": 0}
+    game_data = raw_gameflow.get("gameData")
+    game_data = game_data if isinstance(game_data, dict) else {}
+    queue = game_data.get("queue")
+    queue = queue if isinstance(queue, dict) else {}
+    map_info = raw_gameflow.get("map")
+    if not isinstance(map_info, dict):
+        map_info = game_data.get("map")
+    map_info = map_info if isinstance(map_info, dict) else {}
+
+    raw_qid = queue.get("id", 0)
+    try:
+        queue_id = int(raw_qid) if raw_qid is not None and not isinstance(raw_qid, bool) else 0
+    except (TypeError, ValueError):
+        queue_id = 0
+
+    raw_mid = map_info.get("id", queue.get("mapId", game_data.get("mapId", 0)))
+    try:
+        map_id = int(raw_mid) if raw_mid is not None and not isinstance(raw_mid, bool) else 0
+    except (TypeError, ValueError):
+        map_id = 0
+
+    raw_mode = str(queue.get("gameMode") or map_info.get("gameMode") or "").strip().upper()
+    queue_name = str(queue.get("name") or queue.get("description") or "").strip()
+    return {
+        "queue_id": queue_id,
+        "raw_game_mode": raw_mode,
+        "queue_name": queue_name,
+        "map_id": map_id,
+    }
+
+
 def anonymize_champ_select_session(
     raw_session: dict[str, Any],
 ) -> dict[str, Any]:
@@ -148,6 +187,21 @@ def anonymize_champ_select_session(
     my_team = _scrub_team(raw_session.get("myTeam", []), "Ally")
     their_team = _scrub_team(raw_session.get("theirTeam", []), "Enemy")
 
+    # Preserve ONLY non-identifying ARAM bench & reroll metadata alongside scrubbed teams
+    raw_bench = raw_session.get("benchChampions") or []
+    clean_bench: list[int] = []
+    for entry in raw_bench:
+        if isinstance(entry, dict):
+            cid = entry.get("championId", 0)
+        else:
+            cid = entry
+        try:
+            cid_int = int(cid)
+            if cid_int > 0:
+                clean_bench.append(cid_int)
+        except (TypeError, ValueError):
+            continue
+
     # Strip any chat details or lobby metadata that could expose hidden Riot IDs
     return {
         "localPlayerCellId": local_cell_id,
@@ -156,6 +210,11 @@ def anonymize_champ_select_session(
         "actions": raw_session.get("actions", []),
         "bans": raw_session.get("bans", {}),
         "timer": raw_session.get("timer", {}),
+        "benchEnabled": bool(raw_session.get("benchEnabled", False)),
+        "benchChampions": clean_bench,
+        "rerollsRemaining": int(raw_session.get("rerollsRemaining", 0) or 0),
+        "queueId": raw_session.get("queueId", 0),
+        "gameMode": raw_session.get("gameMode", ""),
         "isCustomGame": bool(raw_session.get("isCustomGame", False)),
         "anonymized": True,
     }

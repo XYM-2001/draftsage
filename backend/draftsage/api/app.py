@@ -41,6 +41,7 @@ from draftsage.services.ddragon import DataDragonService
 from draftsage.services.draft_simulator import DraftSimulator
 from draftsage.services.lcu_watcher import (
     BanEntry,
+    BenchChampion,
     DraftState,
     LcuWatcher,
     build_non_draft_state,
@@ -445,6 +446,12 @@ class BoardBanEditRequest(BaseModel):
     auto_recommend: bool = True
 
 
+class BoardBenchEditRequest(BaseModel):
+    champion_name: str
+    action: str = Field(default="add", pattern="^(add|remove|swap_self)$")
+    auto_recommend: bool = True
+
+
 class RoleSwitchRequest(BaseModel):
     role: str
     auto_recommend: bool = True
@@ -705,6 +712,9 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid role: {req.role}")
         draft = state.current_draft.model_copy(deep=True)
         draft.local_role = norm
+        if draft.source != "lcu" or draft.gameflow_phase != "ChampSelect":
+            draft.game_mode = "draft"
+            draft.bench_enabled = False
         state.lcu_watcher.default_role = norm
         for slot in draft.my_team:
             if slot.is_self:
@@ -829,11 +839,127 @@ def create_app(
             else None,
         }
 
+    @app.post("/api/draft/board/bench")
+    async def edit_board_bench(req: BoardBenchEditRequest) -> dict[str, Any]:
+        """Interactive ARAM / ARAM: Mayhem simulator bench editor: add, remove, or swap with your current roll."""
+        if state.current_draft.source == "lcu" and state.current_draft.gameflow_phase == "ChampSelect":
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot manually edit bench champions while connected to a live read-only Champ Select session.",
+            )
+        draft = state.current_draft.model_copy(deep=True)
+        info = state.ddragon.get_by_name(req.champion_name)
+        if not info:
+            raise HTTPException(status_code=404, detail=f"Unknown champion: {req.champion_name}")
+
+        if draft.game_mode not in {"aram", "aram_mayhem"}:
+            draft.game_mode = "aram"
+            draft.local_role = "ARAM"
+            draft.bench_enabled = True
+        if draft.source != "simulator":
+            draft.source = "simulator"
+            draft.phase = "FINALIZATION"
+            draft.is_my_turn = True
+            draft.turn_action_type = "pick"
+            draft.scenario_name = "Custom ARAM Sandbox"
+
+        if req.action == "remove":
+            draft.bench_champions = [
+                b for b in draft.bench_champions if b.champion_name.lower() != info.name.lower()
+            ]
+        elif req.action == "swap_self":
+            self_slot = next((s for s in draft.my_team if s.is_self), None)
+            if self_slot:
+                old_id = self_slot.champion_id
+                old_name = self_slot.champion_name
+                old_key = self_slot.champion_key
+                old_icon = self_slot.icon_url
+                draft.bench_champions = [
+                    b for b in draft.bench_champions if b.champion_name.lower() != info.name.lower()
+                ]
+                if old_name and old_name.lower() != info.name.lower():
+                    draft.bench_champions.insert(
+                        0,
+                        BenchChampion(
+                            champion_id=old_id,
+                            champion_name=old_name,
+                            champion_key=old_key,
+                            icon_url=old_icon,
+                        ),
+                    )
+                self_slot.champion_id = info.champion_id
+                self_slot.champion_name = info.name
+                self_slot.champion_key = info.key
+                self_slot.icon_url = info.icon_url
+                self_slot.locked_in = True
+        else:
+            team_names = {s.champion_name.lower() for s in draft.my_team if s.champion_name}
+            bench_names = {b.champion_name.lower() for b in draft.bench_champions}
+            if info.name.lower() not in team_names and info.name.lower() not in bench_names:
+                if len(draft.bench_champions) >= 10:
+                    draft.bench_champions.pop(0)
+                draft.bench_champions.append(
+                    BenchChampion(
+                        champion_id=info.champion_id,
+                        champion_name=info.name,
+                        champion_key=info.key,
+                        icon_url=info.icon_url,
+                    )
+                )
+
+        draft.team_comp = compute_team_comp(draft.my_team, state.ddragon, is_enemy=False)
+        await state._handle_draft_update(draft, auto_push=req.auto_recommend)
+        return {
+            "draft_state": state.current_draft.model_dump(mode="json"),
+            "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
+            if state.latest_recommendation
+            else None,
+        }
+
     @app.get("/api/opgg/meta")
-    async def get_opgg_meta(role: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
-        """Return OP.GG role champion statistics sorted by win rate first (preferring WR over tier)."""
+    async def get_opgg_meta(
+        role: str | None = None,
+        force_refresh: bool = False,
+        game_mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Return OP.GG role or ARAM/Mayhem champion statistics sorted by win rate first (WR > Tier)."""
+        eff_mode = (game_mode or state.current_draft.game_mode or "draft").strip().lower()
         target_role = (role or state.current_draft.local_role or state.config.riot.preferred_role).upper()
-        stats = await state.opgg.get_lane_meta(target_role, force_refresh=force_refresh)
+        if eff_mode in {"aram", "aram_mayhem"} or target_role == "ARAM":
+            is_mayhem = eff_mode == "aram_mayhem"
+            target_role = "ARAM"
+            extra_pool: list[tuple[str, int, list[str], str]] = []
+            for s in state.current_draft.my_team:
+                if s.champion_name:
+                    ci = state.ddragon.get_by_name(s.champion_name)
+                    extra_pool.append(
+                        (
+                            ci.name if ci else s.champion_name,
+                            ci.champion_id if ci else s.champion_id,
+                            list(ci.traits) if ci else [],
+                            ci.damage_type if ci else "",
+                        )
+                    )
+            for b in state.current_draft.bench_champions:
+                if b.champion_name:
+                    ci = state.ddragon.get_by_name(b.champion_name)
+                    extra_pool.append(
+                        (
+                            ci.name if ci else b.champion_name,
+                            ci.champion_id if ci else b.champion_id,
+                            list(ci.traits) if ci else [],
+                            ci.damage_type if ci else "",
+                        )
+                    )
+            stats = await state.opgg.get_aram_meta(
+                mayhem=is_mayhem,
+                extra_champions=extra_pool,
+                force_refresh=force_refresh,
+            )
+            eff_mode = "aram_mayhem" if is_mayhem else "aram"
+        else:
+            eff_mode = "draft"
+            stats = await state.opgg.get_lane_meta(target_role, force_refresh=force_refresh)
 
         recent_map = (
             {c.champion_name.lower(): c for c in state.current_profile.recent_champions}
@@ -865,9 +991,10 @@ def create_app(
             )
         return {
             "role": target_role,
+            "game_mode": eff_mode,
             "ranking_priority": state.opgg.ranking_priority,
-            "min_pick_rate": state.opgg.min_pick_rate,
-            "tier_filter": state.opgg.tier,
+            "min_pick_rate": 0.0 if eff_mode in {"aram", "aram_mayhem"} else state.opgg.min_pick_rate,
+            "tier_filter": "all" if eff_mode in {"aram", "aram_mayhem"} else state.opgg.tier,
             "data_source": stats[0].data_source if stats else "offline_meta_snapshot",
             "count": len(rows),
             "champions": rows,
@@ -890,11 +1017,16 @@ def create_app(
 
         # Keep demo profile aligned with scenario role when no real Riot ID is synced
         if state.current_profile and state.current_profile.data_source == "demo_profile":
+            profile_role = (
+                draft.local_role
+                if draft.local_role in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}
+                else state.config.riot.preferred_role
+            )
             state.current_profile = await state.riot.get_player_profile(
                 game_name=state.current_profile.game_name,
                 tag_line=state.current_profile.tag_line,
                 platform=state.current_profile.platform,
-                preferred_role=draft.local_role,
+                preferred_role=profile_role,
             )
             await state.ws_manager.broadcast(
                 "player_profile", state.current_profile.model_dump(mode="json")
