@@ -214,6 +214,7 @@ export function MayhemInGameView({
   const slotInputRefs = useRef<(HTMLInputElement | null)[]>([null, null, null]);
   const catalogReqRef = useRef(0);
   const evalReqRef = useRef(0);
+  const evalCacheRef = useRef<Map<string, MayhemAugmentEvaluation>>(new Map());
 
   // Guard against displaying Champion A's catalog while Champion B is loading
   const activeCatalog = useMemo(
@@ -226,6 +227,9 @@ export function MayhemInGameView({
 
   const loadCatalog = useCallback(
     async (champ: string, forceRefresh = false) => {
+      if (forceRefresh) {
+        evalCacheRef.current.clear();
+      }
       const reqId = ++catalogReqRef.current;
       setLoadingCatalog(true);
       try {
@@ -299,10 +303,26 @@ export function MayhemInGameView({
 
   // Auto-evaluate instantly via deterministic non-LLM math endpoint whenever slots or flags change.
   // Passes all 3 slot positions intact so sparse slots (e.g. Slot 1 empty, Slot 2 & 3 filled) keep true numbers!
+  // Uses a 32-entry client-side LRU cache so toggling flags or revisiting a hand resolves in 0ms with 0 HTTP calls.
   useEffect(() => {
     if (!championName || activeOffered.length === 0) {
       return;
     }
+    const cacheKey = JSON.stringify([
+      championName.toLowerCase(),
+      slotQueries,
+      rarity,
+      slotRefreshes,
+      combinedSeen,
+      commandLineHeadliner,
+    ]);
+    const cachedHit = evalCacheRef.current.get(cacheKey);
+    if (cachedHit) {
+      setRawEvaluation(cachedHit);
+      setEvaluating(false);
+      return;
+    }
+
     const reqId = ++evalReqRef.current;
     const timer = window.setTimeout(async () => {
       setEvaluating(true);
@@ -316,6 +336,12 @@ export function MayhemInGameView({
           command_line_headliner: commandLineHeadliner,
         });
         if (reqId !== evalReqRef.current) return;
+        const map = evalCacheRef.current;
+        if (map.size >= 32) {
+          const oldestKey = map.keys().next().value;
+          if (oldestKey !== undefined) map.delete(oldestKey);
+        }
+        map.set(cacheKey, res);
         setRawEvaluation(res);
       } catch {
         // Keep previous evaluation on transient error

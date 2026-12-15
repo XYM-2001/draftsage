@@ -117,6 +117,7 @@ export interface TokenUsage {
   output_tokens: number;
   thinking_tokens: number;
   total_tokens: number;
+  cached?: boolean;
 }
 
 export interface PredictedOpponent {
@@ -227,6 +228,8 @@ export interface ProviderHealth {
   status: "ready" | "active" | "exhausted" | "unavailable" | "disabled";
   reason: string;
   session_tokens_used: number;
+  session_tokens_saved?: number;
+  cache_hits?: number;
   soft_token_budget: number;
   requests_served: number;
   cooldown_remaining_seconds: number;

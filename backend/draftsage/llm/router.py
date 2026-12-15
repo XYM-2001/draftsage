@@ -11,6 +11,8 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
 import time
 from typing import Any, Awaitable, Callable
@@ -27,7 +29,7 @@ from draftsage.llm.providers.base import (
 from draftsage.llm.providers.gemini_api import GeminiApiProvider
 from draftsage.llm.providers.heuristic import StatisticalFallbackProvider
 from draftsage.llm.providers.openai_compat import OpenAICompatibleProvider
-from draftsage.llm.schemas import FailoverEvent, ProviderHealth
+from draftsage.llm.schemas import FailoverEvent, ProviderHealth, TokenUsage
 
 logger = logging.getLogger(__name__)
 
@@ -35,24 +37,36 @@ FailoverCallback = Callable[[FailoverEvent], Awaitable[None]]
 
 
 class LLMRouter:
-    """Routes draft recommendation requests through an ordered failover chain."""
+    """Routes draft recommendation requests through an ordered failover chain with semantic caching."""
 
     def __init__(
         self,
         config: AppConfig,
         secrets: SecretStore,
         on_failover: FailoverCallback | None = None,
+        cache_ttl_seconds: float = 600.0,
+        cache_max_entries: int = 64,
+        enable_response_cache: bool = False,
     ) -> None:
         self.config = config
         self.secrets = secrets
         self.on_failover = on_failover
+        self._cache_ttl_seconds = cache_ttl_seconds
+        self._cache_max_entries = cache_max_entries
+        self.enable_response_cache = enable_response_cache
 
         self._session_tokens: dict[str, int] = {}
+        self._session_tokens_saved: dict[str, int] = {}
+        self._cache_hits: dict[str, int] = {}
         self._requests_served: dict[str, int] = {}
         self._exhausted_until: dict[str, float] = {}
         self._exhausted_reason: dict[str, str] = {}
         self._active_provider_id: str = ""
         self._recent_failovers: list[FailoverEvent] = []
+        # Semantic LRU TTL cache: key -> (expires_at, LLMCallResult, original_tokens)
+        self._response_cache: dict[str, tuple[float, LLMCallResult, int]] = {}
+        # In-flight coalescing so duplicate concurrent calls share 1 paid LLM request
+        self._inflight: dict[str, asyncio.Task[tuple[LLMCallResult, list[FailoverEvent]]]] = {}
 
         self._providers: dict[str, LLMProvider] = {}
         self.rebuild_providers()
@@ -70,10 +84,23 @@ class LLMRouter:
             "openai_compatible": OpenAICompatibleProvider(p["openai_compatible"], self.secrets),
             "statistical_fallback": StatisticalFallbackProvider(),
         }
+        self._response_cache.clear()
+
+    async def aclose(self) -> None:
+        for provider in self._providers.values():
+            try:
+                await provider.aclose()
+            except Exception:
+                pass
+        self._response_cache.clear()
 
     def register_provider(self, provider: LLMProvider) -> None:
         """Allow registering custom or mock providers (useful for plugins & unit tests)."""
         self._providers[provider.provider_id] = provider
+        self._response_cache.clear()
+
+    def clear_response_cache(self) -> None:
+        self._response_cache.clear()
 
     def reset_exhaustion(self, provider_id: str | None = None) -> None:
         if provider_id:
@@ -85,6 +112,7 @@ class LLMRouter:
             self._exhausted_reason.clear()
             self._session_tokens.clear()
             self.config.llm.simulate_antigravity_exhausted = False
+        self._response_cache.clear()
 
     def _is_soft_budget_exceeded(self, provider_id: str) -> bool:
         pcfg = self.config.llm.providers.get(provider_id)
@@ -104,6 +132,41 @@ class LLMRouter:
         self._exhausted_until[provider_id] = time.time() + cooldown_seconds
         self._exhausted_reason[provider_id] = reason
 
+    def _make_cache_key(
+        self,
+        provider_id: str,
+        model: str,
+        system_instruction: str,
+        user_prompt: str,
+    ) -> str:
+        raw = f"{provider_id}\0{model}\0{system_instruction}\0{user_prompt}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def _cache_get(self, key: str) -> tuple[LLMCallResult, int] | None:
+        entry = self._response_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, result, orig_tokens = entry
+        if time.monotonic() >= expires_at:
+            self._response_cache.pop(key, None)
+            return None
+        # Refresh LRU position
+        self._response_cache.pop(key, None)
+        self._response_cache[key] = entry
+        return result, orig_tokens
+
+    def _cache_put(self, key: str, result: LLMCallResult, orig_tokens: int) -> None:
+        if key in self._response_cache:
+            del self._response_cache[key]
+        elif len(self._response_cache) >= self._cache_max_entries:
+            oldest = next(iter(self._response_cache))
+            del self._response_cache[oldest]
+        self._response_cache[key] = (
+            time.monotonic() + self._cache_ttl_seconds,
+            result,
+            orig_tokens,
+        )
+
     async def get_provider_statuses(self) -> list[ProviderHealth]:
         statuses: list[ProviderHealth] = []
         now = time.time()
@@ -119,6 +182,8 @@ class LLMRouter:
                 continue
 
             tokens_used = self._session_tokens.get(pid, 0)
+            tokens_saved = self._session_tokens_saved.get(pid, 0)
+            cache_hits = self._cache_hits.get(pid, 0)
             served = self._requests_served.get(pid, 0)
             cooldown = max(0, int(self._exhausted_until.get(pid, 0.0) - now))
 
@@ -155,6 +220,8 @@ class LLMRouter:
                     status=status,  # type: ignore[arg-type]
                     reason=reason,
                     session_tokens_used=tokens_used,
+                    session_tokens_saved=tokens_saved,
+                    cache_hits=cache_hits,
                     soft_token_budget=pcfg.soft_token_budget,
                     requests_served=served,
                     cooldown_remaining_seconds=cooldown,
@@ -163,16 +230,7 @@ class LLMRouter:
             )
         return statuses
 
-    async def route_recommendation(
-        self,
-        system_instruction: str,
-        user_prompt: str,
-        context: dict[str, Any],
-    ) -> tuple[LLMCallResult, list[FailoverEvent]]:
-        """Execute the configured provider chain with automatic quota failover."""
-        failover_events: list[FailoverEvent] = []
-        skipped_reasons: list[tuple[str, str, str]] = []  # (pid, reason_code, detail)
-
+    def _ordered_enabled_providers(self) -> list[str]:
         ordered = [
             pid
             for pid in self.config.llm.provider_order
@@ -183,114 +241,207 @@ class LLMRouter:
         # Always keep deterministic fallback as the final safety net
         if "statistical_fallback" not in ordered and "statistical_fallback" in self._providers:
             ordered.append("statistical_fallback")
+        return ordered
 
-        for idx, pid in enumerate(ordered):
-            provider = self._providers[pid]
-            next_pid = ordered[idx + 1] if idx + 1 < len(ordered) else "none"
-
-            # Check simulated exhaustion toggle (lets users test Antigravity -> Gemini failover live)
+    def _first_eligible_remote_provider(self, ordered: list[str]) -> tuple[str, str] | None:
+        for pid in ordered:
+            if pid == "statistical_fallback":
+                return None
             if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="simulated_quota_exhausted",
-                    detail="Simulated Antigravity quota exhaustion — automatically switching to next provider.",
-                )
-                failover_events.append(evt)
-                self._record_failover(evt)
-                if self.on_failover:
-                    await self.on_failover(evt)
                 continue
-
-            # Proactive soft token budget check
-            if self._is_soft_budget_exceeded(pid):
-                pcfg = self.config.llm.providers[pid]
-                detail = (
-                    f"{provider.display_name} reached configured soft token budget "
-                    f"({self._session_tokens.get(pid, 0):,}/{pcfg.soft_token_budget:,}). "
-                    f"Auto-switching to {next_pid}."
-                )
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="soft_budget_exceeded",
-                    detail=detail,
-                )
-                failover_events.append(evt)
-                self._record_failover(evt)
-                if self.on_failover:
-                    await self.on_failover(evt)
+            if self._is_soft_budget_exceeded(pid) or self._is_in_cooldown(pid):
                 continue
+            pcfg = self.config.llm.providers.get(pid)
+            return pid, (pcfg.model if pcfg else "")
+        return None
 
-            # Cooldown check from earlier quota exhaustion
-            if self._is_in_cooldown(pid):
-                detail = self._exhausted_reason.get(pid, "Provider in quota cooldown.")
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="quota_cooldown",
-                    detail=f"{detail} Routing directly to {next_pid}.",
-                )
-                failover_events.append(evt)
-                continue
+    async def route_recommendation(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        context: dict[str, Any],
+        use_cache: bool | None = None,
+    ) -> tuple[LLMCallResult, list[FailoverEvent]]:
+        """Execute the configured provider chain with automatic quota failover and optional semantic cache."""
+        ordered = self._ordered_enabled_providers()
+        effective_cache = self.enable_response_cache if use_cache is None else use_cache
 
-            try:
-                result = await provider.generate_recommendations(
-                    system_instruction=system_instruction,
-                    user_prompt=user_prompt,
-                    context=context,
-                )
-                self._active_provider_id = pid
-                self._requests_served[pid] = self._requests_served.get(pid, 0) + 1
-                self._session_tokens[pid] = (
-                    self._session_tokens.get(pid, 0) + result.usage.total_tokens
-                )
-                return result, failover_events
+        # Check semantic cache & in-flight coalescing before spending tokens on identical board states
+        cache_key: str | None = None
+        if effective_cache and user_prompt:
+            eligible = self._first_eligible_remote_provider(ordered)
+            if eligible is not None:
+                c_pid, c_model = eligible
+                cache_key = self._make_cache_key(c_pid, c_model, system_instruction, user_prompt)
+                cached_hit = self._cache_get(cache_key)
+                if cached_hit is not None:
+                    cached_res, orig_tokens = cached_hit
+                    hit_pid = cached_res.provider_id
+                    self._active_provider_id = hit_pid
+                    self._requests_served[hit_pid] = self._requests_served.get(hit_pid, 0) + 1
+                    self._cache_hits[hit_pid] = self._cache_hits.get(hit_pid, 0) + 1
+                    self._session_tokens_saved[hit_pid] = (
+                        self._session_tokens_saved.get(hit_pid, 0) + max(0, orig_tokens)
+                    )
+                    return (
+                        LLMCallResult(
+                            payload=cached_res.payload.model_copy(deep=True),
+                            provider_id=cached_res.provider_id,
+                            model_used=cached_res.model_used,
+                            usage=TokenUsage(cached=True),
+                        ),
+                        [],
+                    )
+                existing_task = self._inflight.get(cache_key)
+                if existing_task is not None and not existing_task.done():
+                    res, evts = await asyncio.shield(existing_task)
+                    hit_pid = res.provider_id
+                    if hit_pid != "statistical_fallback":
+                        self._cache_hits[hit_pid] = self._cache_hits.get(hit_pid, 0) + 1
+                        self._session_tokens_saved[hit_pid] = (
+                            self._session_tokens_saved.get(hit_pid, 0) + max(0, res.usage.total_tokens)
+                        )
+                    return (
+                        LLMCallResult(
+                            payload=res.payload.model_copy(deep=True),
+                            provider_id=res.provider_id,
+                            model_used=res.model_used,
+                            usage=TokenUsage(cached=True),
+                        ),
+                        list(evts),
+                    )
 
-            except QuotaExhaustedError as exc:
-                logger.warning("Provider %s quota exhausted: %s. Failing over to %s.", pid, exc, next_pid)
-                self._mark_exhausted(pid, str(exc), cooldown_seconds=900)
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="quota_exhausted",
-                    detail=str(exc),
-                )
-                failover_events.append(evt)
-                self._record_failover(evt)
-                if self.on_failover:
-                    await self.on_failover(evt)
+        async def _execute() -> tuple[LLMCallResult, list[FailoverEvent]]:
+            failover_events: list[FailoverEvent] = []
+            skipped_reasons: list[tuple[str, str, str]] = []
 
-            except ProviderUnavailableError as exc:
-                logger.info("Provider %s unavailable (%s); trying %s.", pid, exc, next_pid)
-                skipped_reasons.append((pid, "provider_unavailable", str(exc)))
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="provider_unavailable",
-                    detail=str(exc),
-                )
-                failover_events.append(evt)
-                self._record_failover(evt)
-                if self.on_failover:
-                    await self.on_failover(evt)
+            for idx, pid in enumerate(ordered):
+                provider = self._providers[pid]
+                next_pid = ordered[idx + 1] if idx + 1 < len(ordered) else "none"
 
-            except Exception as exc:
-                logger.exception("Unexpected error from provider %s: %s", pid, exc)
-                evt = FailoverEvent(
-                    from_provider=pid,
-                    to_provider=next_pid,
-                    reason="provider_error",
-                    detail=str(exc),
-                )
-                failover_events.append(evt)
-                self._record_failover(evt)
-                if self.on_failover:
-                    await self.on_failover(evt)
+                # Check simulated exhaustion toggle (lets users test Antigravity -> Gemini failover live)
+                if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="simulated_quota_exhausted",
+                        detail="Simulated Antigravity quota exhaustion — automatically switching to next provider.",
+                    )
+                    failover_events.append(evt)
+                    self._record_failover(evt)
+                    if self.on_failover:
+                        await self.on_failover(evt)
+                    continue
 
-        raise RuntimeError(
-            f"All configured LLM providers failed: {skipped_reasons}"
-        )
+                # Proactive soft token budget check
+                if self._is_soft_budget_exceeded(pid):
+                    pcfg = self.config.llm.providers[pid]
+                    detail = (
+                        f"{provider.display_name} reached configured soft token budget "
+                        f"({self._session_tokens.get(pid, 0):,}/{pcfg.soft_token_budget:,}). "
+                        f"Auto-switching to {next_pid}."
+                    )
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="soft_budget_exceeded",
+                        detail=detail,
+                    )
+                    failover_events.append(evt)
+                    self._record_failover(evt)
+                    if self.on_failover:
+                        await self.on_failover(evt)
+                    continue
+
+                # Cooldown check from earlier quota exhaustion
+                if self._is_in_cooldown(pid):
+                    detail = self._exhausted_reason.get(pid, "Provider in quota cooldown.")
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="quota_cooldown",
+                        detail=f"{detail} Routing directly to {next_pid}.",
+                    )
+                    failover_events.append(evt)
+                    continue
+
+                try:
+                    result = await provider.generate_recommendations(
+                        system_instruction=system_instruction,
+                        user_prompt=user_prompt,
+                        context=context,
+                    )
+                    self._active_provider_id = pid
+                    self._requests_served[pid] = self._requests_served.get(pid, 0) + 1
+                    self._session_tokens[pid] = (
+                        self._session_tokens.get(pid, 0) + result.usage.total_tokens
+                    )
+                    if effective_cache and pid != "statistical_fallback" and user_prompt:
+                        pcfg = self.config.llm.providers.get(pid)
+                        actual_key = self._make_cache_key(
+                            pid,
+                            pcfg.model if pcfg else result.model_used,
+                            system_instruction,
+                            user_prompt,
+                        )
+                        self._cache_put(actual_key, result, result.usage.total_tokens)
+                    return result, failover_events
+
+                except QuotaExhaustedError as exc:
+                    logger.warning("Provider %s quota exhausted: %s. Failing over to %s.", pid, exc, next_pid)
+                    self._mark_exhausted(pid, str(exc), cooldown_seconds=900)
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="quota_exhausted",
+                        detail=str(exc),
+                    )
+                    failover_events.append(evt)
+                    self._record_failover(evt)
+                    if self.on_failover:
+                        await self.on_failover(evt)
+
+                except ProviderUnavailableError as exc:
+                    logger.info("Provider %s unavailable (%s); trying %s.", pid, exc, next_pid)
+                    skipped_reasons.append((pid, "provider_unavailable", str(exc)))
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="provider_unavailable",
+                        detail=str(exc),
+                    )
+                    failover_events.append(evt)
+                    self._record_failover(evt)
+                    if self.on_failover:
+                        await self.on_failover(evt)
+
+                except Exception as exc:
+                    logger.exception("Unexpected error from provider %s: %s", pid, exc)
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="provider_error",
+                        detail=str(exc),
+                    )
+                    failover_events.append(evt)
+                    self._record_failover(evt)
+                    if self.on_failover:
+                        await self.on_failover(evt)
+
+            raise RuntimeError(
+                f"All configured LLM providers failed: {skipped_reasons}"
+            )
+
+        if cache_key is None:
+            return await _execute()
+
+        task = asyncio.create_task(_execute())
+        self._inflight[cache_key] = task
+        try:
+            return await task
+        finally:
+            if self._inflight.get(cache_key) is task:
+                self._inflight.pop(cache_key, None)
 
     def _record_failover(self, event: FailoverEvent) -> None:
         self._recent_failovers.append(event)

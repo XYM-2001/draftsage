@@ -33,7 +33,11 @@ from draftsage.llm.providers.base import (
     QuotaExhaustedError,
     looks_like_quota_error,
 )
-from draftsage.llm.schemas import DraftRecommendationPayload, TokenUsage
+from draftsage.llm.schemas import (
+    TokenUsage,
+    compact_llm_json_schema,
+    parse_llm_recommendation_payload,
+)
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -56,6 +60,25 @@ class AntigravityCliProvider(LLMProvider):
         self.config = config
         self._quota_cache_pct: float | None = None
         self._quota_cache_ts: float = 0.0
+        self._schema_path: Path | None = None
+
+    def _get_schema_path(self) -> Path:
+        if self._schema_path is not None and self._schema_path.is_file():
+            return self._schema_path
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", encoding="utf-8", delete=False
+        ) as tmp:
+            json.dump(compact_llm_json_schema(), tmp, separators=(",", ":"))
+            self._schema_path = Path(tmp.name)
+        return self._schema_path
+
+    async def aclose(self) -> None:
+        if self._schema_path is not None:
+            try:
+                self._schema_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._schema_path = None
 
     def _binary_path(self) -> str | None:
         return shutil.which(self.config.cli_binary or "agy")
@@ -159,124 +182,107 @@ class AntigravityCliProvider(LLMProvider):
             )
 
         effective_timeout = float(self.config.timeout_seconds)
+        schema_path = self._get_schema_path()
+        combined_prompt = f"{system_instruction}\nReturn JSON only.\n{user_prompt}"
 
-        schema = DraftRecommendationPayload.model_json_schema()
-        combined_prompt = (
-            f"{system_instruction}\n\n"
-            "Return ONLY valid JSON conforming strictly to the enforced schema.\n\n"
-            f"{user_prompt}"
+        cmd = [
+            binary,
+            "-p",
+            combined_prompt,
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(schema_path),
+            "--mode",
+            "plan",
+            "--print-timeout",
+            f"{int(effective_timeout)}s",
+        ]
+        if self.config.model:
+            cmd.extend(["--model", self.config.model])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **self._subprocess_kwargs(),
         )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=effective_timeout + 5.0,
+            )
+        except asyncio.TimeoutError as exc:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+            raise ProviderUnavailableError(
+                f"Antigravity CLI timed out after {int(effective_timeout)}s."
+            ) from exc
 
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8", delete=False
-        ) as tmp:
-            json.dump(schema, tmp)
-            schema_path = Path(tmp.name)
+        stdout_text = stdout_b.decode("utf-8", errors="ignore").strip()
+        stderr_text = stderr_b.decode("utf-8", errors="ignore").strip()
+
+        envelope: dict[str, Any] = {}
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+                if isinstance(parsed, dict):
+                    envelope = parsed
+            except json.JSONDecodeError:
+                envelope = {}
+
+        status = str(envelope.get("status", "")).upper()
+        error_msg = str(envelope.get("error", "") or stderr_text)
+
+        if proc.returncode != 0 or (status and status != "SUCCESS"):
+            if looks_like_quota_error(error_msg):
+                self._quota_cache_pct = 0.0
+                self._quota_cache_ts = time.monotonic()
+                raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {error_msg}")
+            raise ProviderUnavailableError(
+                f"Antigravity CLI failed (exit={proc.returncode}, status={status}): {error_msg}"
+            )
+
+        structured = envelope.get("structured_output")
+        if structured is None:
+            raw_response = _strip_json_fences(str(envelope.get("response", "")))
+            if raw_response:
+                try:
+                    structured = json.loads(raw_response)
+                except json.JSONDecodeError as exc:
+                    raise ProviderUnavailableError(
+                        f"Antigravity CLI returned non-JSON response: {exc}"
+                    ) from exc
+
+        if not structured:
+            raise ProviderUnavailableError("Antigravity CLI returned empty structured output.")
 
         try:
-            cmd = [
-                binary,
-                "-p",
-                combined_prompt,
-                "--output-format",
-                "json",
-                "--json-schema",
-                str(schema_path),
-                "--mode",
-                "plan",
-                "--print-timeout",
-                f"{int(effective_timeout)}s",
-            ]
-            if self.config.model:
-                cmd.extend(["--model", self.config.model])
+            payload = parse_llm_recommendation_payload(structured)
+        except ValidationError as exc:
+            raise ProviderUnavailableError(
+                f"Antigravity CLI output failed schema validation: {exc}"
+            ) from exc
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **self._subprocess_kwargs(),
-            )
-            try:
-                stdout_b, stderr_b = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=effective_timeout + 5.0,
-                )
-            except asyncio.TimeoutError as exc:
-                try:
-                    proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
-                raise ProviderUnavailableError(
-                    f"Antigravity CLI timed out after {int(effective_timeout)}s."
-                ) from exc
+        raw_usage = envelope.get("usage") or {}
+        usage = TokenUsage(
+            input_tokens=int(raw_usage.get("input_tokens", 0) or 0),
+            output_tokens=int(raw_usage.get("output_tokens", 0) or 0),
+            thinking_tokens=int(raw_usage.get("thinking_tokens", 0) or 0),
+            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
+        )
+        if usage.total_tokens == 0:
+            usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens
 
-            stdout_text = stdout_b.decode("utf-8", errors="ignore").strip()
-            stderr_text = stderr_b.decode("utf-8", errors="ignore").strip()
+        # Invalidate quota cache after a live call so next check reflects updated usage
+        self._quota_cache_ts = 0.0
 
-            envelope: dict[str, Any] = {}
-            if stdout_text:
-                try:
-                    parsed = json.loads(stdout_text)
-                    if isinstance(parsed, dict):
-                        envelope = parsed
-                except json.JSONDecodeError:
-                    envelope = {}
-
-            status = str(envelope.get("status", "")).upper()
-            error_msg = str(envelope.get("error", "") or stderr_text)
-
-            if proc.returncode != 0 or (status and status != "SUCCESS"):
-                if looks_like_quota_error(error_msg):
-                    self._quota_cache_pct = 0.0
-                    self._quota_cache_ts = time.monotonic()
-                    raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {error_msg}")
-                raise ProviderUnavailableError(
-                    f"Antigravity CLI failed (exit={proc.returncode}, status={status}): {error_msg}"
-                )
-
-            structured = envelope.get("structured_output")
-            if structured is None:
-                raw_response = _strip_json_fences(str(envelope.get("response", "")))
-                if raw_response:
-                    try:
-                        structured = json.loads(raw_response)
-                    except json.JSONDecodeError as exc:
-                        raise ProviderUnavailableError(
-                            f"Antigravity CLI returned non-JSON response: {exc}"
-                        ) from exc
-
-            if not structured:
-                raise ProviderUnavailableError("Antigravity CLI returned empty structured output.")
-
-            try:
-                payload = DraftRecommendationPayload.model_validate(structured)
-            except ValidationError as exc:
-                raise ProviderUnavailableError(
-                    f"Antigravity CLI output failed schema validation: {exc}"
-                ) from exc
-
-            raw_usage = envelope.get("usage") or {}
-            usage = TokenUsage(
-                input_tokens=int(raw_usage.get("input_tokens", 0) or 0),
-                output_tokens=int(raw_usage.get("output_tokens", 0) or 0),
-                thinking_tokens=int(raw_usage.get("thinking_tokens", 0) or 0),
-                total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
-            )
-            if usage.total_tokens == 0:
-                usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens
-
-            # Invalidate quota cache after a live call so next check reflects updated usage
-            self._quota_cache_ts = 0.0
-
-            return LLMCallResult(
-                payload=payload,
-                provider_id=self.provider_id,
-                model_used=self.config.model or "antigravity-default",
-                usage=usage,
-            )
-        finally:
-            try:
-                schema_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        return LLMCallResult(
+            payload=payload,
+            provider_id=self.provider_id,
+            model_used=self.config.model or "antigravity-default",
+            usage=usage,
+        )

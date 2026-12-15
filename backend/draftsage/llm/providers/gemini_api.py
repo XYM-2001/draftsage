@@ -21,7 +21,11 @@ from draftsage.llm.providers.base import (
     QuotaExhaustedError,
     looks_like_quota_error,
 )
-from draftsage.llm.schemas import DraftRecommendationPayload, TokenUsage
+from draftsage.llm.schemas import (
+    TokenUsage,
+    compact_llm_json_schema,
+    parse_llm_recommendation_payload,
+)
 
 DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 DEPRECATED_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0", "gemini-4-argon")
@@ -69,6 +73,7 @@ class GeminiApiProvider(LLMProvider):
             )
 
         model = normalize_gemini_model(self.config.model)
+        schema = compact_llm_json_schema()
 
         def _invoke_sync() -> Any:
             from google import genai
@@ -79,13 +84,13 @@ class GeminiApiProvider(LLMProvider):
                 system_instruction=system_instruction,
                 input=user_prompt,
                 generation_config={
-                    "thinking_level": self.config.thinking_level or "low",
-                    "max_output_tokens": 2200,
+                    "thinking_level": self.config.thinking_level or "minimal",
+                    "max_output_tokens": 1100,
                 },
                 response_format={
                     "type": "text",
                     "mime_type": "application/json",
-                    "schema": DraftRecommendationPayload.model_json_schema(),
+                    "schema": schema,
                 },
                 store=False,
             )
@@ -117,7 +122,7 @@ class GeminiApiProvider(LLMProvider):
             cleaned = re.sub(r"\s*```$", "", cleaned).strip()
 
         try:
-            payload = DraftRecommendationPayload.model_validate_json(cleaned)
+            payload = parse_llm_recommendation_payload(cleaned)
         except Exception as exc:
             raise ProviderUnavailableError(
                 f"Gemini API output failed schema validation: {exc}"

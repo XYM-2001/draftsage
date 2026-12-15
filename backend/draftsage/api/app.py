@@ -19,6 +19,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -74,6 +75,7 @@ def _refresh_manual_fingerprint(draft: DraftState) -> None:
             "bench": [b.champion_id for b in draft.bench_champions],
         },
         sort_keys=True,
+        separators=(",", ":"),
     )
     draft.draft_fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -92,11 +94,13 @@ class ConnectionManager:
         self._connections.discard(ws)
 
     async def broadcast(self, event_type: str, payload: Any) -> None:
-        message = {"type": event_type, "payload": payload}
+        if not self._connections:
+            return
+        raw = json.dumps({"type": event_type, "payload": payload}, separators=(",", ":"))
         stale: list[WebSocket] = []
         for ws in list(self._connections):
             try:
-                await ws.send_json(message)
+                await ws.send_text(raw)
             except Exception:
                 stale.append(ws)
         for ws in stale:
@@ -131,6 +135,7 @@ class AppStateContainer:
             config=self.config,
             secrets=self.secrets,
             on_failover=self._handle_failover,
+            enable_response_cache=True,
         )
         self.agent = DraftAdvisorAgent(self.ddragon, self.opgg, self.router)
         self.simulator = DraftSimulator(self.ddragon)
@@ -350,6 +355,8 @@ class AppStateContainer:
         await self.live_game.aclose()
         await self.opgg.aclose()
         await self.riot.aclose()
+        await self.router.aclose()
+        self.cache.close()
 
     def _cancel_background_llm(self) -> None:
         self._rec_generation += 1
@@ -686,6 +693,7 @@ def create_app(
         lifespan=lifespan,
     )
 
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -693,6 +701,17 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def static_cache_headers(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path.startswith("/assets/"):
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        elif path == "/" or path.endswith(".html"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
     app.state.container = state
 
     @app.get("/api/health")

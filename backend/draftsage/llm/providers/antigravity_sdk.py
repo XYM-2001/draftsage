@@ -19,7 +19,11 @@ from draftsage.llm.providers.base import (
     QuotaExhaustedError,
     looks_like_quota_error,
 )
-from draftsage.llm.schemas import DraftRecommendationPayload, TokenUsage
+from draftsage.llm.schemas import (
+    CompactLLMRecommendationPayload,
+    TokenUsage,
+    parse_llm_recommendation_payload,
+)
 
 
 class AntigravitySdkProvider(LLMProvider):
@@ -79,24 +83,21 @@ class AntigravitySdkProvider(LLMProvider):
                 types.McpStreamableHttpServer(name="opgg", url=self.opgg_mcp_url)
             )
 
-        budget = None
-        if self.config.soft_token_budget > 0:
-            budget = types.BudgetConfig(
-                max_model_calls=4,
-                max_tool_calls=6,
-                max_total_tokens=self.config.soft_token_budget,
-            )
+        budget = types.BudgetConfig(
+            max_model_calls=2,
+            max_tool_calls=2 if mcp_servers else 0,
+            max_total_tokens=self.config.soft_token_budget if self.config.soft_token_budget > 0 else 12000,
+        )
 
         cfg_kwargs: dict[str, Any] = {
             "api_key": api_key,
             "system_instructions": system_instruction,
-            "response_schema": DraftRecommendationPayload,
+            "response_schema": CompactLLMRecommendationPayload,
             "mcp_servers": mcp_servers,
+            "budget_config": budget,
         }
         if self.config.model:
             cfg_kwargs["model"] = self.config.model
-        if budget is not None:
-            cfg_kwargs["budget_config"] = budget
 
         agent_config = LocalAgentConfig(**cfg_kwargs)
         try:
@@ -119,7 +120,7 @@ class AntigravitySdkProvider(LLMProvider):
                         "Antigravity SDK did not return structured JSON output."
                     )
 
-                payload = DraftRecommendationPayload.model_validate(structured)
+                payload = parse_llm_recommendation_payload(structured)
                 raw_usage = getattr(agent.conversation, "total_usage", None)
                 usage = TokenUsage(
                     input_tokens=int(getattr(raw_usage, "prompt_token_count", 0) or 0),

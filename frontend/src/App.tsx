@@ -23,15 +23,28 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChampionPickerModal } from "./components/ChampionPickerModal";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChampionPortrait } from "./components/ChampionPortrait";
-import { ComplianceModal } from "./components/ComplianceModal";
-import { MayhemInGameView } from "./components/MayhemInGameView";
-import { OpggMetaView } from "./components/OpggMetaView";
-import { SettingsDrawer } from "./components/SettingsDrawer";
-import { SetupWizardModal } from "./components/SetupWizardModal";
 import { TeamRail } from "./components/TeamRail";
+
+const ChampionPickerModal = lazy(() =>
+  import("./components/ChampionPickerModal").then((m) => ({ default: m.ChampionPickerModal }))
+);
+const ComplianceModal = lazy(() =>
+  import("./components/ComplianceModal").then((m) => ({ default: m.ComplianceModal }))
+);
+const MayhemInGameView = lazy(() =>
+  import("./components/MayhemInGameView").then((m) => ({ default: m.MayhemInGameView }))
+);
+const OpggMetaView = lazy(() =>
+  import("./components/OpggMetaView").then((m) => ({ default: m.OpggMetaView }))
+);
+const SettingsDrawer = lazy(() =>
+  import("./components/SettingsDrawer").then((m) => ({ default: m.SettingsDrawer }))
+);
+const SetupWizardModal = lazy(() =>
+  import("./components/SetupWizardModal").then((m) => ({ default: m.SetupWizardModal }))
+);
 import {
   api,
   buildWsUrl,
@@ -429,11 +442,12 @@ export default function App() {
     };
   }, [centerTab, draft?.local_role, draft?.game_mode, config?.opgg.ranking_priority]);
 
-  // Live WebSocket subscription with keep-alive ping & instant auto-push recommendations
+  // Live WebSocket subscription with keep-alive ping & exponential backoff reconnect
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
+    let reconnectDelayMs = 1500;
     let disposed = false;
 
     const connect = () => {
@@ -441,6 +455,7 @@ export default function App() {
       ws = new WebSocket(buildWsUrl());
       ws.onopen = () => {
         setWsConnected(true);
+        reconnectDelayMs = 1500;
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -455,7 +470,9 @@ export default function App() {
           pingTimer = null;
         }
         if (!disposed) {
-          reconnectTimer = window.setTimeout(connect, 2000);
+          const delay = reconnectDelayMs;
+          reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
+          reconnectTimer = window.setTimeout(connect, delay);
         }
       };
       ws.onmessage = (event) => {
@@ -1277,13 +1294,22 @@ export default function App() {
 
       {appView === "mayhem_ingame" ? (
         <main className="mayhem-shell">
-          <MayhemInGameView
-            liveGame={liveGame}
-            suggestedChampion={suggestedMayhemChamp}
-            championCatalog={championCatalog}
-            onLiveGameUpdate={setLiveGame}
-            onToast={pushToast}
-          />
+          <Suspense
+            fallback={
+              <div className="loading-state" style={{ minHeight: 320 }}>
+                <div className="spinner" />
+                <span>Loading ARAM: Mayhem Augment Advisor...</span>
+              </div>
+            }
+          >
+            <MayhemInGameView
+              liveGame={liveGame}
+              suggestedChampion={suggestedMayhemChamp}
+              championCatalog={championCatalog}
+              onLiveGameUpdate={setLiveGame}
+              onToast={pushToast}
+            />
+          </Suspense>
         </main>
       ) : (
       /* Main 3-Column Draft War Room */
@@ -1781,13 +1807,22 @@ export default function App() {
             )}
 
             {centerTab === "opgg_meta" ? (
-              <OpggMetaView
-                meta={opggMeta}
-                loading={loadingOpggMeta}
-                unavailableNames={unavailableNames}
-                onRefresh={() => loadOpggMeta(draft?.local_role, true, draft?.game_mode)}
-                onCopyChampion={copyChampionName}
-              />
+              <Suspense
+                fallback={
+                  <div className="loading-state">
+                    <div className="spinner" />
+                    <span>Loading OP.GG Win-Rate Meta...</span>
+                  </div>
+                }
+              >
+                <OpggMetaView
+                  meta={opggMeta}
+                  loading={loadingOpggMeta}
+                  unavailableNames={unavailableNames}
+                  onRefresh={() => loadOpggMeta(draft?.local_role, true, draft?.game_mode)}
+                  onCopyChampion={copyChampionName}
+                />
+              </Suspense>
             ) : (
               <>
                 {/* Full-Draft Coverage & Filter Bar */}
@@ -2401,65 +2436,67 @@ export default function App() {
         <p>{legalDisclaimer}</p>
       </footer>
 
-      {/* Interactive Champion Picker Modal (for testing any pick/ban/bench on the board) */}
-      {pickerTarget && (
-        <ChampionPickerModal
-          title={
-            pickerTarget.mode === "slot"
-              ? `Assign Champion — ${pickerTarget.slot.display_label} (${pickerTarget.slot.assigned_role || "FLEX"})`
-              : pickerTarget.mode === "bench"
-              ? `Add Champion to ${modeLabel} Bench`
-              : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
-          }
-          subtitle={
-            pickerTarget.mode === "bench"
-              ? "Add a champion to the shared team bench to immediately re-rank Keep vs Bench Swap options."
-              : "DraftSage automatically recalculates win-rate-first advice against every pick on the board."
-          }
-          champions={championCatalog}
-          unavailableNames={pickerTarget.mode === "bench" ? benchUnavailableNames : unavailableNames}
-          currentChampion={
-            pickerTarget.mode === "slot" ? pickerTarget.slot.champion_name : undefined
-          }
-          allowClear={pickerTarget.mode === "slot"}
-          onSelect={handlePickerSelect}
-          onClose={() => setPickerTarget(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {/* Interactive Champion Picker Modal (for testing any pick/ban/bench on the board) */}
+        {pickerTarget && (
+          <ChampionPickerModal
+            title={
+              pickerTarget.mode === "slot"
+                ? `Assign Champion — ${pickerTarget.slot.display_label} (${pickerTarget.slot.assigned_role || "FLEX"})`
+                : pickerTarget.mode === "bench"
+                ? `Add Champion to ${modeLabel} Bench`
+                : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
+            }
+            subtitle={
+              pickerTarget.mode === "bench"
+                ? "Add a champion to the shared team bench to immediately re-rank Keep vs Bench Swap options."
+                : "DraftSage automatically recalculates win-rate-first advice against every pick on the board."
+            }
+            champions={championCatalog}
+            unavailableNames={pickerTarget.mode === "bench" ? benchUnavailableNames : unavailableNames}
+            currentChampion={
+              pickerTarget.mode === "slot" ? pickerTarget.slot.champion_name : undefined
+            }
+            allowClear={pickerTarget.mode === "slot"}
+            onSelect={handlePickerSelect}
+            onClose={() => setPickerTarget(null)}
+          />
+        )}
 
-      {/* Settings Slide-Over Drawer */}
-      {settingsOpen && config && (
-        <SettingsDrawer
-          config={config}
-          secretsStatus={secretsStatus}
-          providers={providers}
-          onClose={() => setSettingsOpen(false)}
-          onSaveConfig={handleSaveConfig}
-          onSyncRiot={handleSyncRiot}
-          onResetProviders={handleResetProviders}
-        />
-      )}
+        {/* Settings Slide-Over Drawer */}
+        {settingsOpen && config && (
+          <SettingsDrawer
+            config={config}
+            secretsStatus={secretsStatus}
+            providers={providers}
+            onClose={() => setSettingsOpen(false)}
+            onSaveConfig={handleSaveConfig}
+            onSyncRiot={handleSyncRiot}
+            onResetProviders={handleResetProviders}
+          />
+        )}
 
-      {/* Guided 3-Step Quick Setup Wizard */}
-      {wizardOpen && config && (
-        <SetupWizardModal
-          config={config}
-          secretsStatus={secretsStatus}
-          providers={providers}
-          onSaveConfig={handleSaveConfig}
-          onSyncRiot={handleSyncRiot}
-          onClose={() => setWizardOpen(false)}
-        />
-      )}
+        {/* Guided 3-Step Quick Setup Wizard */}
+        {wizardOpen && config && (
+          <SetupWizardModal
+            config={config}
+            secretsStatus={secretsStatus}
+            providers={providers}
+            onSaveConfig={handleSaveConfig}
+            onSyncRiot={handleSyncRiot}
+            onClose={() => setWizardOpen(false)}
+          />
+        )}
 
-      {/* Riot Compliance Audit Modal */}
-      {complianceOpen && (
-        <ComplianceModal
-          report={complianceReport}
-          loading={loadingCompliance}
-          onClose={() => setComplianceOpen(false)}
-        />
-      )}
+        {/* Riot Compliance Audit Modal */}
+        {complianceOpen && (
+          <ComplianceModal
+            report={complianceReport}
+            loading={loadingCompliance}
+            onClose={() => setComplianceOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

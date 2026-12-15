@@ -15,7 +15,13 @@ from draftsage.llm.providers.base import (
     QuotaExhaustedError,
     looks_like_quota_error,
 )
-from draftsage.llm.schemas import DraftRecommendationPayload, TokenUsage
+from draftsage.llm.schemas import (
+    TokenUsage,
+    compact_llm_json_schema,
+    parse_llm_recommendation_payload,
+)
+
+_COMPACT_SCHEMA_STR = json.dumps(compact_llm_json_schema(), separators=(",", ":"))
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -29,6 +35,23 @@ class OpenAICompatibleProvider(LLMProvider):
     def __init__(self, config: ProviderConfig, secrets: SecretStore) -> None:
         self.config = config
         self.secrets = secrets
+        self._http: httpx.AsyncClient | None = None
+
+    def _get_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=self.config.timeout_seconds,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=30.0),
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+        self._http = None
 
     def _is_local_endpoint(self) -> bool:
         url = (self.config.base_url or "").lower()
@@ -59,27 +82,27 @@ class OpenAICompatibleProvider(LLMProvider):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        schema_json = json.dumps(DraftRecommendationPayload.model_json_schema(), indent=2)
         body = {
             "model": self.config.model or "qwen2.5:14b",
+            "max_tokens": 1100,
             "response_format": {"type": "json_object"},
             "messages": [
                 {
                     "role": "system",
-                    "content": (
-                        f"{system_instruction}\n\n"
-                        f"Respond with valid JSON strictly matching this schema:\n{schema_json}"
-                    ),
+                    "content": f"{system_instruction}\nJSON schema:{_COMPACT_SCHEMA_STR}",
                 },
                 {"role": "user", "content": user_prompt},
             ],
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self.config.timeout_seconds) as client:
-                resp = await client.post(
-                    f"{base_url}/chat/completions", headers=headers, json=body
-                )
+            client = self._get_http()
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=body,
+                timeout=self.config.timeout_seconds,
+            )
         except Exception as exc:
             raise ProviderUnavailableError(f"OpenAI-compatible connection failed: {exc}") from exc
 
@@ -108,7 +131,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 cleaned = re.sub(r"\s*```$", "", cleaned).strip()
             if not cleaned:
                 raise ProviderUnavailableError("OpenAI-compatible endpoint returned empty message content.")
-            payload = DraftRecommendationPayload.model_validate_json(cleaned)
+            payload = parse_llm_recommendation_payload(cleaned)
         except ProviderUnavailableError:
             raise
         except Exception as exc:

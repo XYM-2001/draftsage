@@ -1,4 +1,5 @@
 import { AlertTriangle, Lock, Pencil, Plus, ShieldCheck } from "lucide-react";
+import { memo } from "react";
 import type { BanEntry, DraftSlot, TeamCompSummary } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
@@ -27,7 +28,7 @@ const ROLE_SHORT: Record<string, string> = {
   ARAM: "ARAM",
 };
 
-export function TeamRail({
+export const TeamRail = memo(function TeamRail({
   side,
   teamKey,
   title,
@@ -217,4 +218,4 @@ export function TeamRail({
       )}
     </section>
   );
-}
+});

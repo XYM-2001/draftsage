@@ -53,6 +53,10 @@ class LLMProvider(ABC):
     ) -> LLMCallResult:
         """Generate a validated `DraftRecommendationPayload`."""
 
+    async def aclose(self) -> None:
+        """Optional hook to release pooled HTTP clients or temp files on shutdown."""
+        return None
+
 
 QUOTA_ERROR_MARKERS = (
     "resource_exhausted",

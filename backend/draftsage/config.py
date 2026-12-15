@@ -160,7 +160,7 @@ class ProviderConfig(BaseModel):
     timeout_seconds: float = Field(default=35.0, ge=5.0, le=120.0)
     cli_binary: str = "agy"
     base_url: str = ""
-    thinking_level: Literal["minimal", "low", "medium", "high"] = "low"
+    thinking_level: Literal["minimal", "low", "medium", "high"] = "minimal"
     use_opgg_mcp_directly: bool = False
 
 
@@ -173,7 +173,7 @@ def default_providers() -> dict[str, ProviderConfig]:
     return {
         "antigravity_cli": ProviderConfig(
             enabled=True,
-            model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-4-hydrogen-medium"),
+            model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-4-hydrogen-low"),
             soft_token_budget=agy_budget,
             timeout_seconds=35.0,
             cli_binary="agy",
@@ -183,14 +183,14 @@ def default_providers() -> dict[str, ProviderConfig]:
             model="gemini-3.8-flash",
             soft_token_budget=150000,
             timeout_seconds=40.0,
-            use_opgg_mcp_directly=True,
+            use_opgg_mcp_directly=False,
         ),
         "gemini_api": ProviderConfig(
             enabled=True,
             model=os.getenv("DRAFTSAGE_GEMINI_MODEL", "gemini-4-hydrogen"),
             soft_token_budget=500000,
             timeout_seconds=30.0,
-            thinking_level="low",
+            thinking_level="minimal",
         ),
         "openai_compatible": ProviderConfig(
             enabled=False,

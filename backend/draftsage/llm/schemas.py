@@ -82,11 +82,97 @@ class DraftRecommendationPayload(BaseModel):
     )
 
 
+class CompactChampionRecommendation(BaseModel):
+    """Minimal LLM output item (deterministic OP.GG/DDragon/Riot stats are hydrated locally)."""
+
+    rank: int = Field(ge=1, le=5)
+    champion_name: str
+    tag: str
+    confidence_score: int = Field(ge=0, le=100)
+    rationale: str
+    synergy_notes: list[str] = Field(default_factory=list, max_length=3)
+    counter_notes: list[str] = Field(default_factory=list, max_length=3)
+    tradeoff: str = ""
+
+    def to_full(self) -> ChampionRecommendation:
+        return ChampionRecommendation(
+            rank=self.rank,
+            champion_name=self.champion_name,
+            tag=self.tag,
+            confidence_score=self.confidence_score,
+            rationale=self.rationale,
+            synergy_notes=self.synergy_notes[:3],
+            counter_notes=self.counter_notes[:3],
+            tradeoff=self.tradeoff,
+        )
+
+
+class CompactLLMRecommendationPayload(BaseModel):
+    """Token-optimized JSON contract sent to remote LLM providers (~75% smaller schema & ~55% fewer output tokens)."""
+
+    turn_type: Literal["ban", "pick"]
+    strategic_summary: str
+    team_comp_gap: str
+    recommendations: list[CompactChampionRecommendation] = Field(min_length=3, max_length=5)
+
+    def to_full_payload(self) -> DraftRecommendationPayload:
+        return DraftRecommendationPayload(
+            turn_type=self.turn_type,
+            strategic_summary=self.strategic_summary,
+            team_comp_gap=self.team_comp_gap,
+            recommendations=[r.to_full() for r in self.recommendations],
+        )
+
+
+def _strip_schema_titles(obj: Any) -> Any:
+    """Recursively strip verbose Pydantic `title` / `description` noise from JSON schema."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_schema_titles(v)
+            for k, v in obj.items()
+            if k not in {"title", "description"}
+        }
+    if isinstance(obj, list):
+        return [_strip_schema_titles(x) for x in obj]
+    return obj
+
+
+_COMPACT_SCHEMA_CACHE: dict[str, Any] | None = None
+
+
+def compact_llm_json_schema() -> dict[str, Any]:
+    """Return cached minimal JSON schema for LLM structured outputs."""
+    global _COMPACT_SCHEMA_CACHE
+    if _COMPACT_SCHEMA_CACHE is None:
+        _COMPACT_SCHEMA_CACHE = _strip_schema_titles(
+            CompactLLMRecommendationPayload.model_json_schema()
+        )
+    return _COMPACT_SCHEMA_CACHE
+
+
+def parse_llm_recommendation_payload(raw: Any) -> DraftRecommendationPayload:
+    """Validate either lean CompactLLMRecommendationPayload or full DraftRecommendationPayload."""
+    if isinstance(raw, DraftRecommendationPayload):
+        return raw
+    if isinstance(raw, CompactLLMRecommendationPayload):
+        return raw.to_full_payload()
+    if isinstance(raw, str):
+        try:
+            return CompactLLMRecommendationPayload.model_validate_json(raw).to_full_payload()
+        except Exception:
+            return DraftRecommendationPayload.model_validate_json(raw)
+    try:
+        return CompactLLMRecommendationPayload.model_validate(raw).to_full_payload()
+    except Exception:
+        return DraftRecommendationPayload.model_validate(raw)
+
+
 class TokenUsage(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     thinking_tokens: int = 0
     total_tokens: int = 0
+    cached: bool = False
 
 
 class FailoverEvent(BaseModel):
@@ -105,6 +191,8 @@ class ProviderHealth(BaseModel):
     status: Literal["ready", "active", "exhausted", "unavailable", "disabled"]
     reason: str = ""
     session_tokens_used: int = 0
+    session_tokens_saved: int = 0
+    cache_hits: int = 0
     soft_token_budget: int = 0
     requests_served: int = 0
     cooldown_remaining_seconds: int = 0

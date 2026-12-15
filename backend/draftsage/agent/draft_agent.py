@@ -44,34 +44,23 @@ _DUO_PARTNER_ROLE: dict[str, str] = {
     "TOP": "JUNGLE",
 }
 
-DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant League of Legends Draft & Ban/Pick tactical analyst.
+DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant League of Legends Ban/Pick tactical analyst.
+RULES:
+1. Return 3-4 distinct, diverse options (never dictate 1 choice) with an explicit `tradeoff` each. Never recommend banned/picked champions.
+2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY:
+   - #1: Direct/guessed lane opponent counters (`lane` read) + full enemy team/comp threat counters.
+   - #2: OP.GG patch win rate (`wr`, `rk`, strictly over tier) + duo/team synergy & AD/AP/frontline balance.
+   - #3 (tie-breaker only): Personal mastery/recent history; freely recommend 0-mastery counters.
+3. Evaluate all revealed/hovered allies, enemies, and bans. Ground rationales in exact numbers.
+4. Riot compliance: no hidden teammate identities, no MMR/ELO, no augment win rates, no dodge advice.
+5. Keep `strategic_summary`, `team_comp_gap`, `rationale`, and `tradeoff` ultra-concise (1 short sentence each; <=2 short items in `synergy_notes`/`counter_notes`)."""
 
-CORE RIOT COMPLIANCE & ANALYTICAL RULES:
-1. NEVER dictate a single mandatory champion. ALWAYS return 3 to 5 distinct, diverse champion recommendations spanning strategic angles (e.g., Hard Counter, Top Win Rate, Team Synergy, Blind-Safe Flex, Comfort + Meta for picks; Top Win-Rate Ban, Enemy Combo Denial, Team Counter Ban, Pool Protector Ban for bans) AND explicitly explain each option's tradeoff so the player makes the final decision.
-2. NEVER recommend a champion that is already banned or locked in this draft.
-3. STRICT PRIORITY HIERARCHY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY:
-   - PRIMARY (#1): Direct lane opponent counters (against the revealed/inferred enemy in your lane, OR the predicted/guessed enemy lane opponent if not yet revealed — e.g., when playing BOT, evaluate counters vs their inferred/guessed BOT AND enemy Support) + counters across ALL revealed enemy team picks and comp threats (Heavy AD/AP, Multi-Tank, Heavy Dive/Mobility, Assassins, Poke).
-   - PRIMARY (#2): Concrete OP.GG patch win rate (`wr`, `wr_rank` — strictly preferred over OP.GG tier labels) AND duo/team synergy (especially your Support when playing BOT or your ADC when playing SUPPORT, plus full-team comp balance: AD/AP mix, frontline, engage, peel).
-   - SECONDARY (#3 — TIE-BREAKER ONLY): User's personal Riot Champion Mastery & recent Match History. NEVER let high mastery override a significantly stronger counter matchup, higher OP.GG win rate, or critical team-comp need. Recommend unplayed/0-mastery champions freely when they clearly win the draft on counters, win rate, and synergy; use mastery only to break close ties or as at most one secondary `Comfort + Meta` option when the champion is already competitively strong.
-4. CONSIDER ALL CHAMPION PICKS ON THE BOARD: Evaluate EVERY revealed and hovered champion across BOTH teams (all 4 allies and all 5 enemies, plus all bans), explicitly using `lane_matchup_read` (inferred/guessed enemy lane opponent, enemy lane partner, and your duo partner).
-5. Ground EVERY recommendation in concrete numbers: counter deltas vs direct/predicted lane opponent & revealed enemies, OP.GG win rate & win-rate rank, duo synergy win rates with your Support/allies, and (where relevant) user's Riot Mastery & recent Match History.
-6. NEVER reference hidden teammates' identities, NEVER mention estimated MMR/ELO, NEVER reference Arena Augment win rates, and NEVER suggest dodging.
-7. Keep rationales ultra-sharp and brief (1 concise sentence each) — the user is actively on a 27-second draft clock.
-"""
-
-ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant League of Legends Howling Abyss ARAM & ARAM: Mayhem tactical analyst.
-
-CORE RIOT COMPLIANCE & ANALYTICAL RULES:
-1. NEVER dictate a single mandatory champion. ALWAYS return 3 to 5 distinct, diverse champion recommendations from the player's available pool (their current champion + shared Team Bench champions) with an explicit tradeoff for each option.
-2. NEVER recommend a champion already held by an allied teammate. Prioritize comparing whether to KEEP the player's current champion vs SWAP to a Bench champion.
-3. HOWLING ABYSS 5v5 PRIORITY HIERARCHY:
-   - PRIMARY (#1): 5v5 ARAM composition balance alongside all 4 allies (fix All-AP or All-AD damage skew, add missing Frontline/Tank or Hard Engage, pair Enchanters with Hypercarry ADCs, ensure waveclear/poke).
-   - PRIMARY (#2): Concrete OP.GG ARAM win rate (`wr`, `wr_rank` — strictly preferred over tier) and teamfight scaling.
-   - PRIMARY (#2B — ARAM: MAYHEM ONLY): Factor in high-tier Augment synergy ceilings (e.g., Jeweled Gauntlet, Infernal Conduit, Goliath, Tickle Monster, Skilled Sniper) and note top augments to look for during the match.
-   - SECONDARY (#3 — TIE-BREAKER): Personal Riot Champion Mastery & comfort.
-4. STRICT RIOT COMPLIANCE: NEVER mention or display any "augment win rate", NEVER mention estimated MMR/ELO, NEVER reference teammate identities, and NEVER suggest dodging.
-5. Keep rationales ultra-sharp and brief (1 concise sentence each) — ARAM Champ Select timers are short.
-"""
+ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant Howling Abyss ARAM & ARAM: Mayhem analyst.
+RULES:
+1. Return 3-4 distinct options strictly from the player's available pool (`cur` current roll + `bench`), advising KEEP vs SWAP FROM BENCH with an explicit `tradeoff` each. Never pick teammates' held champions.
+2. PRIORITY: #1 5v5 ARAM comp balance (AD/AP mix, tank/engage, enchanter+carry, waveclear) -> #2 OP.GG ARAM `wr`/`rk` (over tier) -> #2B (Mayhem) high-tier Augment ceiling (`augs`) -> #3 mastery tie-breaker.
+3. Riot compliance: NEVER mention "augment win rate", MMR/ELO, teammate identities, or dodging.
+4. Keep every text field ultra-concise (1 short sentence; <=2 short items in notes)."""
 
 
 def _infer_team_role_assignments(
@@ -93,39 +82,41 @@ def _infer_team_role_assignments(
     if not revealed:
         return {}
 
-    # Build quick OP.GG role pick-rate lookup: champ_lower -> {ROLE: pick_rate}
+    needed_lows = {cname.lower() for cname, _, _ in revealed}
     opgg_pr: dict[str, dict[str, float]] = {}
     for role_name, stats in all_roles_meta.items():
         for entry in stats:
-            opgg_pr.setdefault(entry.champion_name.lower(), {})[role_name] = float(entry.pick_rate)
+            low = entry.champion_name.lower()
+            if low in needed_lows:
+                opgg_pr.setdefault(low, {})[role_name] = float(entry.pick_rate)
 
-    def _affinity(cname: str, explicit_role: str, target_role: str) -> float:
-        score = 0.0
-        low = cname.lower()
-        if explicit_role == target_role:
-            score += 24.0
-        pr_map = opgg_pr.get(low, {})
-        if target_role in pr_map:
-            pr = pr_map[target_role]
-            total_pr = sum(pr_map.values()) or 1.0
-            share = pr / total_pr
-            score += 12.0 * share + min(pr, 25.0) * 0.4
-        info = ddragon.get_by_name(cname)
-        if info and target_role in info.roles:
-            # Earlier entry in Data Dragon roles list is primary role
-            idx = info.roles.index(target_role)
-            score += 7.0 if idx == 0 else 4.0
-        return score
-
-    # Exact global optimum via permutations (at most 5 revealed champs -> <= 120 perms)
+    # Pre-compute the tiny k x 5 affinity matrix once (at most 25 entries vs 5,400 calls!)
     k = min(len(revealed), len(_ROLES))
-    best_perm: tuple[str, ...] | None = None
+    aff_matrix: list[list[float]] = []
+    for i in range(k):
+        cname, explicit_role, _ = revealed[i]
+        low = cname.lower()
+        pr_map = opgg_pr.get(low, {})
+        total_pr = sum(pr_map.values()) or 1.0
+        info = ddragon.get_by_name(cname)
+        info_roles = info.roles if info else ()
+        row_scores: list[float] = []
+        for target_role in _ROLES:
+            score = 24.0 if explicit_role == target_role else 0.0
+            pr = pr_map.get(target_role)
+            if pr is not None:
+                score += 12.0 * (pr / total_pr) + min(pr, 25.0) * 0.4
+            if target_role in info_roles:
+                score += 7.0 if info_roles[0] == target_role else 4.0
+            row_scores.append(score)
+        aff_matrix.append(row_scores)
+
+    best_perm: tuple[int, ...] | None = None
     best_score = -1.0
-    for perm in itertools.permutations(_ROLES, k):
-        total = sum(
-            _affinity(revealed[i][0], revealed[i][1], perm[i])
-            for i in range(k)
-        )
+    for perm in itertools.permutations(range(5), k):
+        total = 0.0
+        for i in range(k):
+            total += aff_matrix[i][perm[i]]
         if total > best_score:
             best_score = total
             best_perm = perm
@@ -134,7 +125,7 @@ def _infer_team_role_assignments(
     if best_perm:
         for i in range(k):
             cname, explicit_role, is_locked = revealed[i]
-            role = best_perm[i]
+            role = _ROLES[best_perm[i]]
             assignments[role] = {
                 "champion": cname,
                 "role": role,
@@ -397,7 +388,7 @@ class DraftAdvisorAgent:
         # 2. Build the COMPLETE candidate universe:
         #    ALL OP.GG role champions + ALL user Riot masteries/recent picks + ALL Data Dragon role picks
         candidate_map: dict[str, ChampionMetaStats] = {
-            m.champion_name.lower(): m.model_copy(deep=True) for m in role_meta_raw
+            m.champion_name.lower(): m.model_copy() for m in role_meta_raw
         }
 
         cross_role_lookup: dict[str, ChampionMetaStats] = {}
@@ -423,9 +414,7 @@ class DraftAdvisorAgent:
             if not eligible:
                 continue
             if low in cross_role_lookup:
-                base = cross_role_lookup[low].model_copy(deep=True)
-                base.role = role
-                candidate_map[low] = base
+                candidate_map[low] = cross_role_lookup[low].model_copy(update={"role": role})
             else:
                 candidate_map[low] = ChampionMetaStats(
                     champion_name=info.name if info else cname,
@@ -441,9 +430,7 @@ class DraftAdvisorAgent:
             low = info.name.lower()
             if low not in candidate_map:
                 if low in cross_role_lookup:
-                    base = cross_role_lookup[low].model_copy(deep=True)
-                    base.role = role
-                    candidate_map[low] = base
+                    candidate_map[low] = cross_role_lookup[low].model_copy(update={"role": role})
                 else:
                     candidate_map[low] = ChampionMetaStats(
                         champion_name=info.name,
@@ -846,21 +833,25 @@ class DraftAdvisorAgent:
             "banned_champions": banned_champs,
             "unavailable_champions": sorted(unavailable),
             "comfort_pool": profile.comfort_pool,
-            "masteries": [m.model_dump(mode="json") for m in profile.masteries],
-            "recent_champions": [c.model_dump(mode="json") for c in profile.recent_champions],
-            "lane_meta": [m.model_dump(mode="json") for m in full_lane_meta],
-            "all_roles_meta": {
-                r: [m.model_dump(mode="json") for m in stats]
-                for r, stats in all_roles_meta.items()
-            },
+            "masteries": [m.model_dump() for m in profile.masteries],
+            "recent_champions": [c.model_dump() for c in profile.recent_champions],
+            "lane_meta": [m.model_dump() for m in full_lane_meta],
+            "all_roles_meta": (
+                {
+                    r: [m.model_dump() for m in stats]
+                    for r, stats in all_roles_meta.items()
+                }
+                if turn_type == "ban" or len(available_candidates) < 6
+                else {}
+            ),
             "enemy_board_weaknesses": enemy_board_weaknesses,
             "enemy_board_strengths": enemy_board_strengths,
             "predicted_enemy_weaknesses": predicted_enemy_weaknesses,
             "predicted_enemy_strengths": predicted_enemy_strengths,
             "ally_board_synergies": ally_board_synergies,
             "lane_matchup_read": lane_matchup_read,
-            "team_comp_needs": draft.team_comp.model_dump(mode="json"),
-            "enemy_comp_threats": draft.enemy_comp.model_dump(mode="json"),
+            "team_comp_needs": draft.team_comp.model_dump(),
+            "enemy_comp_threats": draft.enemy_comp.model_dump(),
             "team_comp_gap": (
                 f"{draft.team_comp.gap_summary} {draft.enemy_comp.gap_summary}".strip()
             ),
@@ -987,6 +978,27 @@ class DraftAdvisorAgent:
         recent_lookup = {c.champion_name.lower(): c for c in profile.recent_champions}
         mastery_lookup = {m.champion_name.lower(): m for m in profile.masteries}
         meta_lookup = {m.champion_name.lower(): m for m in full_lane_meta}
+        enemy_set_low = {e.lower() for e in enemy_champs}
+        pred_enemies_low = {
+            str(p.get("champion", "")).lower()
+            for p in lane_matchup_read.get("predicted_lane_opponents", [])
+            if isinstance(p, dict) and p.get("champion")
+        }
+        all_target_enemies_low = enemy_set_low | pred_enemies_low
+        enemy_weak_delta_by_champ: dict[str, list[float]] = {}
+        for weak_map in (
+            context.get("enemy_board_weaknesses", {}),
+            context.get("predicted_enemy_weaknesses", {}),
+        ):
+            for edges in weak_map.values():
+                for edge in edges:
+                    opp = str(edge.get("opponent", "")).lower()
+                    if opp:
+                        raw_d = float(edge.get("delta", 0.0) or 0.0)
+                        # Enemy's weak_against delta is negative from the enemy's perspective -> positive counter edge for us
+                        adv = abs(raw_d) if raw_d != 0.0 else max(0.0, 50.0 - float(edge.get("win_rate", 50.0)))
+                        if adv > 0.0:
+                            enemy_weak_delta_by_champ.setdefault(opp, []).append(adv)
 
         for rec in payload.recommendations:
             info = self.ddragon.get_by_name(rec.champion_name)
@@ -1011,6 +1023,16 @@ class DraftAdvisorAgent:
                     rec.win_rate_rank = ms.win_rate_rank
                 if rec.opgg_tier == 0:
                     rec.opgg_tier = ms.tier
+                if rec.matchup_delta == 0.0 and game_mode == "draft" and all_target_enemies_low:
+                    deltas: list[float] = list(enemy_weak_delta_by_champ.get(low, []))
+                    for edge in ms.strong_against:
+                        if edge.opponent.lower() in all_target_enemies_low:
+                            deltas.append(float(edge.delta or (edge.win_rate - 50.0)))
+                    for edge in ms.weak_against:
+                        if edge.opponent.lower() in all_target_enemies_low:
+                            deltas.append(float(edge.delta or (edge.win_rate - 50.0)))
+                    if deltas:
+                        rec.matchup_delta = round(sum(deltas) / len(deltas), 1)
             if game_mode == "aram_mayhem" and not rec.recommended_augments:
                 augs = augment_lookup.get(low, [])
                 rec.recommended_augments = [
@@ -1230,57 +1252,168 @@ class DraftAdvisorAgent:
         )
 
     @staticmethod
+    def _shortlist_draft_candidates(
+        available_meta: list[dict[str, Any]],
+        context: dict[str, Any],
+        target_enemies_low: set[str],
+        allies_low: set[str],
+        max_candidates: int = 14,
+    ) -> list[dict[str, Any]]:
+        """Select the highest-signal 14 candidates across counters, WR, synergies, bans, and comfort.
+
+        Evaluates the entire lane pool locally first so the LLM receives 100% strategic coverage
+        without burning thousands of tokens on irrelevant bottom-tier champions.
+        """
+        if len(available_meta) <= max_candidates:
+            return available_meta
+
+        turn_type = context.get("turn_type", "pick")
+        by_low: dict[str, dict[str, Any]] = {
+            m["champion_name"].lower(): m for m in available_meta
+        }
+
+        # Score each available champion by board-relevant counter/synergy/threat signal
+        counter_bonus: dict[str, float] = {}
+        for weak_map, weight in (
+            (context.get("enemy_board_weaknesses", {}), 2.2),
+            (context.get("predicted_enemy_weaknesses", {}), 1.5),
+        ):
+            for edges in weak_map.values():
+                for edge in edges:
+                    opp = str(edge.get("opponent", "")).lower()
+                    if opp in by_low:
+                        raw_d = float(edge.get("delta", 0.0) or 0.0)
+                        adv = abs(raw_d) if raw_d != 0.0 else max(0.0, 50.0 - float(edge.get("win_rate", 50.0)))
+                        if adv > 0.0:
+                            counter_bonus[opp] = counter_bonus.get(opp, 0.0) + adv * weight
+
+        synergy_bonus: dict[str, float] = {}
+        for edges in context.get("ally_board_synergies", {}).values():
+            for edge in edges:
+                ally = str(edge.get("ally", "")).lower()
+                if ally in by_low:
+                    delta = float(edge.get("synergy_delta", 0.0) or (float(edge.get("win_rate", 50.0)) - 50.0))
+                    if delta > 0:
+                        synergy_bonus[ally] = synergy_bonus.get(ally, 0.0) + delta
+
+        personal_lows = {
+            c["champion_name"].lower() for c in context.get("recent_champions", [])[:6]
+        } | {
+            m["champion_name"].lower() for m in context.get("masteries", [])[:6]
+        }
+
+        picked_order: list[str] = []
+
+        def _add(low: str) -> None:
+            if low in by_low and low not in picked_order and len(picked_order) < max_candidates:
+                picked_order.append(low)
+
+        if turn_type == "ban":
+            # Top WR + ban-rate threats in role
+            by_ban_threat = sorted(
+                available_meta,
+                key=lambda m: (float(m.get("win_rate", 50.0)) - 50.0) * 1.4 + float(m.get("ban_rate", 0.0)) * 0.25 + float(m.get("pick_rate", 0.0)) * 0.15,
+                reverse=True,
+            )
+            for m in by_ban_threat[:7]:
+                _add(m["champion_name"].lower())
+            # Top raw WR in role
+            for m in available_meta[:5]:
+                _add(m["champion_name"].lower())
+            # Threat counters against our comfort/allies
+            for low, _ in sorted(counter_bonus.items(), key=lambda kv: kv[1], reverse=True)[:4]:
+                _add(low)
+        else:
+            # 1. Best direct/predicted enemy counters
+            for low, _ in sorted(counter_bonus.items(), key=lambda kv: kv[1], reverse=True)[:5]:
+                _add(low)
+            # 2. Best ally duo/team synergies
+            for low, _ in sorted(synergy_bonus.items(), key=lambda kv: kv[1], reverse=True)[:3]:
+                _add(low)
+            # 3. Top raw OP.GG win rate in role
+            for m in available_meta[:5]:
+                _add(m["champion_name"].lower())
+            # 4. Personal comfort/mastery champions available in role (tie-breakers)
+            comfort_cands = sorted(
+                [m for m in available_meta if m["champion_name"].lower() in personal_lows],
+                key=lambda m: float(m.get("win_rate", 50.0)),
+                reverse=True,
+            )
+            for m in comfort_cands[:3]:
+                _add(m["champion_name"].lower())
+
+        # Fill remaining slots by composite board fit (counters + synergy + OP.GG WR)
+        if len(picked_order) < max_candidates:
+            def _composite(m: dict[str, Any]) -> float:
+                low = m["champion_name"].lower()
+                s = (float(m.get("win_rate", 50.0)) - 50.0) * 2.0 + counter_bonus.get(low, 0.0) + synergy_bonus.get(low, 0.0)
+                if target_enemies_low:
+                    for e in m.get("strong_against", []):
+                        if str(e.get("opponent", "")).lower() in target_enemies_low:
+                            s += max(0.0, float(e.get("win_rate", 50.0)) - 50.0) * 1.5
+                if allies_low:
+                    for syn in m.get("synergies", []):
+                        if str(syn.get("ally", "")).lower() in allies_low:
+                            s += max(0.0, float(syn.get("win_rate", 50.0)) - 50.0)
+                return s
+
+            for m in sorted(available_meta, key=_composite, reverse=True):
+                _add(m["champion_name"].lower())
+                if len(picked_order) >= max_candidates:
+                    break
+
+        return [by_low[low] for low in picked_order]
+
+    @staticmethod
     def _build_user_prompt(
         context: dict[str, Any],
         profile: PlayerProfile,
     ) -> str:
-        """Build a clean full-information JSON prompt for Draft, ARAM, or ARAM: Mayhem."""
+        """Build a token-efficient, high-signal JSON prompt for Draft, ARAM, or ARAM: Mayhem."""
         game_mode = context.get("game_mode", "draft")
         if game_mode in {"aram", "aram_mayhem"}:
             pool_status_map = context.get("pool_status_map", {})
+            pool_lows = set(pool_status_map.keys())
             compact_pool = []
-            for m in context["lane_meta"]:
+            for m in context["lane_meta"][:12]:
                 low = m["champion_name"].lower()
                 row: dict[str, Any] = {
                     "c": m["champion_name"],
-                    "pool": pool_status_map.get(low, "bench"),
-                    "wr": m["win_rate"],
+                    "p": "cur" if pool_status_map.get(low) == "current" else "bench",
+                    "wr": round(float(m["win_rate"]), 1),
                     "rk": m.get("win_rate_rank", 0),
-                    "t": m["tier"],
                 }
                 traits_info = context.get("champion_traits", {}).get(low, {})
                 if traits_info:
-                    row["dmg"] = traits_info.get("damage_type", "")
-                    row["tags"] = traits_info.get("traits", [])[:4]
+                    row["d"] = traits_info.get("damage_type", "")
+                    tags = traits_info.get("traits", [])[:3]
+                    if tags:
+                        row["tags"] = tags
                 if game_mode == "aram_mayhem" and m.get("top_augments"):
-                    row["top_augments"] = [
-                        f"{a['name']}(T{a.get('tier', 3)})" for a in m["top_augments"][:4]
+                    row["augs"] = [
+                        f"{a['name']}(T{a.get('tier', 3)})" for a in m["top_augments"][:3]
                     ]
                 compact_pool.append(row)
 
-            prompt_obj = {
-                "task": (
-                    f"Rank the best 3-4 options from the player's available {context.get('mode_label', 'ARAM')} "
-                    f"pool (current champion '{context.get('current_champion', '')}' + shared Team Bench). "
-                    "Advise KEEP vs SWAP FROM BENCH based on 5v5 Howling Abyss comp balance, OP.GG ARAM WR"
-                    + (" and top ARAM: Mayhem Augment synergies (NEVER mention augment win rates)." if game_mode == "aram_mayhem" else ".")
-                ),
+            # Only include mastery entries for champions actually in the ARAM pool
+            pool_mastery = [
+                f"{m['champion_name']}:{m['mastery_points'] // 1000}k"
+                for m in context["masteries"]
+                if m["champion_name"].lower() in pool_lows
+            ][:5]
+
+            prompt_obj: dict[str, Any] = {
                 "mode": game_mode,
-                "current_champion": context.get("current_champion", ""),
-                "bench_champions": context.get("bench_champions", []),
+                "cur": context.get("current_champion", ""),
                 "allies": [
-                    f"{s['champion']}({s['damage_type']},{','.join(s['traits'][:3])})"
+                    f"{s['champion']}({s['damage_type']},{','.join(s['traits'][:2])})"
                     for s in context.get("ally_board_slots", [])
                 ],
-                "ally_comp_gap": context["team_comp_needs"]["gap_summary"],
-                "available_pool_candidates": compact_pool,
-                "player_tiebreaker": {
-                    "mastery": [
-                        {"c": m["champion_name"], "pts": m["mastery_points"]}
-                        for m in context["masteries"][:10]
-                    ]
-                },
+                "gap": context["team_comp_needs"]["gap_summary"],
+                "pool": compact_pool,
             }
+            if pool_mastery:
+                prompt_obj["mastery"] = pool_mastery
             return json.dumps(prompt_obj, separators=(",", ":"))
 
         unavailable_low = {u.lower() for u in context["unavailable_champions"]}
@@ -1288,90 +1421,162 @@ class DraftAdvisorAgent:
             m for m in context["lane_meta"] if m["champion_name"].lower() not in unavailable_low
         ]
 
+        lane_read = context.get("lane_matchup_read", {})
+        allies_low = {a.lower() for a in context.get("ally_champions", [])}
+        enemies_low = {e.lower() for e in context.get("enemy_champions", [])}
+        pred_enemies_low = {
+            str(p.get("champion", "")).lower()
+            for p in lane_read.get("predicted_lane_opponents", [])
+            if isinstance(p, dict) and p.get("champion")
+        }
+        target_enemies_low = enemies_low | pred_enemies_low
+
+        shortlisted = DraftAdvisorAgent._shortlist_draft_candidates(
+            available_meta=available_meta,
+            context=context,
+            target_enemies_low=target_enemies_low,
+            allies_low=allies_low,
+            max_candidates=14,
+        )
+        shortlisted_lows = {m["champion_name"].lower() for m in shortlisted}
+
         compact_meta = []
-        for m in available_meta:
-            row = {
+        for m in shortlisted:
+            row: dict[str, Any] = {
                 "c": m["champion_name"],
-                "wr": m["win_rate"],
+                "wr": round(float(m["win_rate"]), 1),
                 "rk": m.get("win_rate_rank", 0),
-                "pr": m["pick_rate"],
-                "br": m["ban_rate"],
-                "t": m["tier"],
+                "pr": round(float(m["pick_rate"]), 1),
             }
-            if m.get("strong_against"):
-                row["vs+"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["strong_against"][:5]]
-            if m.get("weak_against"):
-                row["vs-"] = [f"{e['opponent']}({e['win_rate']}%)" for e in m["weak_against"][:4]]
-            if m.get("synergies"):
-                row["syn"] = [f"{s['ally']}({s['win_rate']}%)" for s in m["synergies"][:4]]
+            if context.get("turn_type") == "ban":
+                row["br"] = round(float(m.get("ban_rate", 0.0)), 1)
+            # Emit ONLY edges relevant to actual/predicted enemies & allies (zero unrelated noise)
+            if target_enemies_low:
+                rel_strong = [
+                    f"{e['opponent']}({e['win_rate']}%)"
+                    for e in m.get("strong_against", [])
+                    if str(e.get("opponent", "")).lower() in target_enemies_low
+                ][:3]
+                if rel_strong:
+                    row["vs+"] = rel_strong
+                rel_weak = [
+                    f"{e['opponent']}({e['win_rate']}%)"
+                    for e in m.get("weak_against", [])
+                    if str(e.get("opponent", "")).lower() in target_enemies_low
+                ][:2]
+                if rel_weak:
+                    row["vs-"] = rel_weak
+            if allies_low:
+                rel_syn = [
+                    f"{s['ally']}({s['win_rate']}%)"
+                    for s in m.get("synergies", [])
+                    if str(s.get("ally", "")).lower() in allies_low
+                ][:2]
+                if rel_syn:
+                    row["syn"] = rel_syn
             compact_meta.append(row)
 
-        compact_personal = [
-            {
-                "c": c["champion_name"],
-                "g": c["games"],
-                "wr": c["win_rate"],
-                "kda": c["kda"],
-                "role": c.get("primary_role", ""),
-            }
-            for c in context["recent_champions"]
-        ]
+        # Keep compact lane_read with only populated tactical fields
+        compact_lane: dict[str, Any] = {}
+        if lane_read.get("ally_lane_partner"):
+            compact_lane["ally_duo"] = lane_read["ally_lane_partner"]
+        if lane_read.get("enemy_lane_partner"):
+            compact_lane["enemy_duo"] = lane_read["enemy_lane_partner"]
+        if lane_read.get("enemy_lane_opponent"):
+            compact_lane["enemy_lane"] = (
+                f"{lane_read['enemy_lane_opponent']}({lane_read.get('enemy_lane_status', '')})"
+            )
+        if lane_read.get("predicted_lane_opponents"):
+            compact_lane["guessed_enemy"] = [
+                f"{p['champion']}({p.get('likelihood', '')})"
+                for p in lane_read["predicted_lane_opponents"][:3]
+                if isinstance(p, dict) and p.get("champion")
+            ]
 
-        compact_mastery = [
-            {"c": m["champion_name"], "lvl": m["mastery_level"], "pts": m["mastery_points"]}
-            for m in context["masteries"]
-        ]
+        board: dict[str, Any] = {}
+        if context["ally_board_slots"]:
+            board["allies"] = [
+                f"{s['role']}:{s['champion']}({s['damage_type']}{',h' if s['status'] == 'hovered' else ''})"
+                for s in context["ally_board_slots"]
+            ]
+        if context["enemy_board_slots"]:
+            board["enemies"] = [
+                f"{s['role']}:{s['champion']}({s['damage_type']})"
+                for s in context["enemy_board_slots"]
+            ]
+        if context["banned_champions"]:
+            board["bans"] = context["banned_champions"]
+        if context["team_comp_needs"].get("gap_summary"):
+            board["gap"] = context["team_comp_needs"]["gap_summary"]
+        if context["enemy_comp_threats"].get("threat_tags"):
+            board["threats"] = context["enemy_comp_threats"]["threat_tags"]
 
-        compact_allies = [
-            f"{s['role']}:{s['champion']}({s['damage_type']}{',hover' if s['status'] == 'hovered' else ''})"
-            for s in context["ally_board_slots"]
-        ]
-        compact_enemies = [
-            f"{s['role']}:{s['champion']}({s['damage_type']})"
-            for s in context["enemy_board_slots"]
-        ]
         compact_enemy_weak = {
-            enemy: [f"{w['opponent']}({w['win_rate']}%)" for w in edges[:6]]
+            enemy: [
+                f"{w['opponent']}({w['win_rate']}%)"
+                for w in edges
+                if str(w.get("opponent", "")).lower() not in unavailable_low
+            ][:4]
             for enemy, edges in context["enemy_board_weaknesses"].items()
             if edges
         }
+        compact_enemy_weak = {k: v for k, v in compact_enemy_weak.items() if v}
+        if compact_enemy_weak:
+            board["enemy_weak"] = compact_enemy_weak
+
         compact_pred_weak = {
-            enemy: [f"{w['opponent']}({w['win_rate']}%)" for w in edges[:5]]
+            enemy: [
+                f"{w['opponent']}({w['win_rate']}%)"
+                for w in edges
+                if str(w.get("opponent", "")).lower() not in unavailable_low
+            ][:3]
             for enemy, edges in context.get("predicted_enemy_weaknesses", {}).items()
             if edges
         }
+        compact_pred_weak = {k: v for k, v in compact_pred_weak.items() if v}
+        if compact_pred_weak:
+            board["pred_weak"] = compact_pred_weak
+
         compact_ally_syn = {
-            ally: [f"{s['ally']}({s['win_rate']}%)" for s in edges[:8]]
+            ally: [
+                f"{s['ally']}({s['win_rate']}%)"
+                for s in edges
+                if str(s.get("ally", "")).lower() not in unavailable_low
+            ][:5]
             for ally, edges in context["ally_board_synergies"].items()
             if edges
         }
+        compact_ally_syn = {k: v for k, v in compact_ally_syn.items() if v}
+        if compact_ally_syn:
+            board["ally_syn"] = compact_ally_syn
 
-        lane_read = context.get("lane_matchup_read", {})
+        # Trim personal stats to top 5 role-relevant or shortlisted entries (strict tie-breaker only)
+        compact_recent = [
+            f"{c['champion_name']}({c['games']}g,{c['win_rate']}%)"
+            for c in context["recent_champions"]
+            if c["champion_name"].lower() in shortlisted_lows
+            or (c.get("primary_role", "").upper() == context["role"])
+        ][:5]
+        compact_mastery = [
+            f"{m['champion_name']}({m['mastery_points'] // 1000}k)"
+            for m in context["masteries"]
+            if m["champion_name"].lower() in shortlisted_lows
+        ][:5]
+
         prompt_obj = {
-            "task": (
-                f"Recommend 4 diverse {context['turn_type'].upper()} options for {context['role']} "
-                f"({context['my_side'].upper()} side). Prioritize direct/guessed lane opponent counters, "
-                "duo partner synergy (e.g. Bot+Support), full enemy team counters, and OP.GG WR (over tier) "
-                "FIRST; treat personal mastery strictly as a tie-breaker."
-            ),
-            "lane_matchup_read": lane_read,
-            "board": {
-                "allies": compact_allies,
-                "enemies": compact_enemies,
-                "bans": context["banned_champions"],
-                "unavailable": context["unavailable_champions"],
-                "ally_comp": context["team_comp_needs"]["gap_summary"],
-                "enemy_threats": context["enemy_comp_threats"]["threat_tags"],
-                "enemy_weak_to": compact_enemy_weak,
-                "predicted_lane_enemy_weak_to": compact_pred_weak,
-                "ally_synergies": compact_ally_syn,
-            },
-            "all_available_candidates_wr_sorted": compact_meta,
-            "player_tiebreaker": {
-                "role": context["role"],
-                "recent_wr": profile.recent_win_rate,
-                "recent": compact_personal,
-                "mastery": compact_mastery,
-            },
+            "turn": context["turn_type"],
+            "role": context["role"],
+            "side": context["my_side"],
+            "board": board,
+            "cands": compact_meta,
         }
+        if compact_lane:
+            prompt_obj["lane"] = compact_lane
+        if compact_recent or compact_mastery:
+            tie: dict[str, Any] = {}
+            if compact_recent:
+                tie["recent"] = compact_recent
+            if compact_mastery:
+                tie["mastery"] = compact_mastery
+            prompt_obj["tie"] = tie
         return json.dumps(prompt_obj, separators=(",", ":"))

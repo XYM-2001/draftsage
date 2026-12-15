@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 
 interface ChampionPortraitProps {
   name: string;
@@ -6,8 +6,13 @@ interface ChampionPortraitProps {
   size?: "sm" | "md" | "lg";
 }
 
-export function ChampionPortrait({ name, iconUrl, size = "md" }: ChampionPortraitProps) {
-  const [imgFailed, setImgFailed] = useState(false);
+export const ChampionPortrait = memo(function ChampionPortrait({
+  name,
+  iconUrl,
+  size = "md",
+}: ChampionPortraitProps) {
+  const [failedUrl, setFailedUrl] = useState("");
+  const imgFailed = Boolean(iconUrl && failedUrl === iconUrl);
   const initials = name
     ? name
         .split(/[\s']+/)
@@ -31,11 +36,12 @@ export function ChampionPortrait({ name, iconUrl, size = "md" }: ChampionPortrai
           src={iconUrl}
           alt={name}
           loading="lazy"
-          onError={() => setImgFailed(true)}
+          decoding="async"
+          onError={() => setFailedUrl(iconUrl)}
         />
       ) : (
         <span>{initials}</span>
       )}
     </div>
   );
-}
+});

@@ -118,14 +118,19 @@ class MayhemAugmentEvaluation(BaseModel):
     compliance_verified: bool = True
 
 
+_NORM_KEY_RE = re.compile(r"[^a-z0-9]+")
+_WIN_RATE_RE = re.compile(r"\bwin\s*rate\b", re.I)
+
+
 def _norm_key(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (text or "").strip().lower())
+    return _NORM_KEY_RE.sub("", (text or "").strip().lower())
 
 
 def match_augment_in_catalog(
     query: str,
     catalog: list[AramAugmentInfo],
     preferred_rarity: str = "auto",
+    _index: dict[str, tuple[dict[str, AramAugmentInfo], dict[str, AramAugmentInfo], list[tuple[str, AramAugmentInfo]]]] | None = None,
 ) -> AramAugmentInfo | None:
     """Resolve an augment name, key, or partial typing to its catalog entry."""
     raw = (query or "").strip()
@@ -134,7 +139,48 @@ def match_augment_in_catalog(
     low = raw.lower()
     nk = _norm_key(raw)
 
-    # Prefer entries matching requested rarity when specified, else full catalog
+    def _search_indexed(
+        exact_map: dict[str, AramAugmentInfo],
+        norm_map: dict[str, AramAugmentInfo],
+        lowered_items: list[tuple[str, AramAugmentInfo]],
+    ) -> AramAugmentInfo | None:
+        # 1. O(1) exact name or key match
+        hit_exact = exact_map.get(low)
+        if hit_exact is not None:
+            return hit_exact
+        # 2. O(1) normalized alphanumeric exact match
+        if nk:
+            hit_norm = norm_map.get(nk)
+            if hit_norm is not None:
+                return hit_norm
+        # 3. Prefix match (sorted by strongest tier first so fast typing resolves cleanly)
+        for name_low, aug in lowered_items:
+            if name_low.startswith(low):
+                return aug
+        # 4. Substring match
+        if len(low) >= 3:
+            for name_low, aug in lowered_items:
+                if low in name_low:
+                    return aug
+        # 5. Fuzzy fallback
+        names_map = {name_low: aug for name_low, aug in lowered_items}
+        close = difflib.get_close_matches(low, list(names_map.keys()), n=1, cutoff=0.68)
+        if close:
+            return names_map[close[0]]
+        return None
+
+    if _index is not None:
+        pref_key = preferred_rarity if preferred_rarity in {"silver", "gold", "prismatic"} else "all"
+        bucket = _index.get(pref_key) or _index.get("all")
+        if bucket is not None:
+            hit = _search_indexed(*bucket)
+            if hit is not None:
+                return hit
+            if pref_key != "all" and "all" in _index:
+                return _search_indexed(*_index["all"])
+        return None
+
+    # Fallback path for direct standalone callers without a pre-built index
     pool = catalog
     if preferred_rarity in {"silver", "gold", "prismatic"}:
         filtered = [a for a in catalog if a.rarity == preferred_rarity]
@@ -142,26 +188,22 @@ def match_augment_in_catalog(
             pool = filtered
 
     def _search_in(items: list[AramAugmentInfo]) -> AramAugmentInfo | None:
-        # 1. Exact name or key match
-        for aug in items:
-            if aug.name.lower() == low or (aug.key and aug.key.lower() == low):
+        lowered = [(a.name.lower(), a) for a in items]
+        for name_low, aug in lowered:
+            if name_low == low or (aug.key and aug.key.lower() == low):
                 return aug
-        # 2. Normalized alphanumeric exact match (handles punctuation/spaces)
         if nk:
-            for aug in items:
+            for _, aug in lowered:
                 if _norm_key(aug.name) == nk or (aug.key and _norm_key(aug.key) == nk):
                     return aug
-        # 3. Prefix match (sorted by strongest tier first so fast typing resolves cleanly)
-        for aug in items:
-            if aug.name.lower().startswith(low):
+        for name_low, aug in lowered:
+            if name_low.startswith(low):
                 return aug
-        # 4. Substring match
         if len(low) >= 3:
-            for aug in items:
-                if low in aug.name.lower():
+            for name_low, aug in lowered:
+                if low in name_low:
                     return aug
-        # 5. Fuzzy fallback
-        names_map = {a.name.lower(): a for a in items}
+        names_map = {name_low: aug for name_low, aug in lowered}
         close = difflib.get_close_matches(low, list(names_map.keys()), n=1, cutoff=0.68)
         if close:
             return names_map[close[0]]
@@ -171,6 +213,51 @@ def match_augment_in_catalog(
     if hit is None and pool is not catalog:
         hit = _search_in(catalog)
     return hit
+
+
+def _build_catalog_index(
+    catalog: list[AramAugmentInfo],
+) -> dict[str, tuple[dict[str, AramAugmentInfo], dict[str, AramAugmentInfo], list[tuple[str, AramAugmentInfo]]]]:
+    """Build O(1) exact/normalized lookup maps partitioned by rarity for fast repeated matching."""
+    buckets: dict[str, list[AramAugmentInfo]] = {"all": catalog}
+    for aug in catalog:
+        if aug.rarity in {"silver", "gold", "prismatic"}:
+            buckets.setdefault(aug.rarity, []).append(aug)
+    result: dict[str, tuple[dict[str, AramAugmentInfo], dict[str, AramAugmentInfo], list[tuple[str, AramAugmentInfo]]]] = {}
+    for bkey, items in buckets.items():
+        exact_map: dict[str, AramAugmentInfo] = {}
+        norm_map: dict[str, AramAugmentInfo] = {}
+        lowered: list[tuple[str, AramAugmentInfo]] = []
+        for aug in items:
+            nl = aug.name.lower()
+            lowered.append((nl, aug))
+            exact_map.setdefault(nl, aug)
+            if aug.key:
+                kl = aug.key.lower()
+                exact_map.setdefault(kl, aug)
+                norm_map.setdefault(_norm_key(aug.key), aug)
+            norm_map.setdefault(_norm_key(aug.name), aug)
+        result[bkey] = (exact_map, norm_map, lowered)
+    return result
+
+
+_CATALOG_INDEX_CACHE: dict[tuple[int, int, str, str], dict[str, tuple[dict[str, AramAugmentInfo], dict[str, AramAugmentInfo], list[tuple[str, AramAugmentInfo]]]]] = {}
+
+
+def _get_cached_catalog_index(
+    catalog: list[AramAugmentInfo],
+) -> dict[str, tuple[dict[str, AramAugmentInfo], dict[str, AramAugmentInfo], list[tuple[str, AramAugmentInfo]]]]:
+    if not catalog:
+        return {}
+    key = (id(catalog), len(catalog), catalog[0].name, catalog[-1].name)
+    cached = _CATALOG_INDEX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_CATALOG_INDEX_CACHE) >= 24:
+        _CATALOG_INDEX_CACHE.pop(next(iter(_CATALOG_INDEX_CACHE)))
+    built = _build_catalog_index(catalog)
+    _CATALOG_INDEX_CACHE[key] = built
+    return built
 
 
 def _hypergeom_at_least_one(pool_size: int, target_count: int, draws: int) -> float:
@@ -224,7 +311,9 @@ def _infer_active_rarity(
 
 
 def _scrub_compliance_text(text: str) -> str:
-    return re.sub(r"\bwin\s*rate\b", "strength", text, flags=re.I)
+    if not text or ("win" not in text and "Win" not in text and "WIN" not in text):
+        return text
+    return _WIN_RATE_RE.sub("strength", text)
 
 
 def evaluate_augment_offer(
@@ -268,9 +357,11 @@ def evaluate_augment_offer(
         else:
             slot_refresh_map[screen_idx] = True
 
-    # Match offered cards against catalog
+    # Match offered cards against catalog using O(1) cached index
+    cat_index = _get_cached_catalog_index(catalog)
     matched_list: list[AramAugmentInfo | None] = [
-        match_augment_in_catalog(q, catalog, preferred_rarity=rarity) for _, q in indexed_offered
+        match_augment_in_catalog(q, catalog, preferred_rarity=rarity, _index=cat_index)
+        for _, q in indexed_offered
     ]
     active_rarity = _infer_active_rarity(matched_list, rarity)
 
@@ -306,7 +397,9 @@ def evaluate_augment_offer(
         if not s_clean:
             continue
         excluded_keys.add(s_clean.lower())
-        seen_hit = match_augment_in_catalog(s_clean, catalog, preferred_rarity="auto")
+        seen_hit = match_augment_in_catalog(
+            s_clean, catalog, preferred_rarity="auto", _index=cat_index
+        )
         if seen_hit is not None:
             excluded_keys.add(seen_hit.name.lower())
 
