@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DraftSage
+Comment=Riot-Compliant AI Ban/Pick, ARAM & Mayhem Tactical Assistant
+Exec=DraftSage
+Icon=draftsage
+Terminal=false
+Categories=Game;Utility;
+StartupNotify=true

@@ -57,7 +57,8 @@ def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
             status_msg = ws.receive_json()
             assert status_msg["type"] == "provider_status"
 
-            # Jump directly to Mid Pick Turn (Step 2) -> must auto-push recommendation & failover event!
+            # Jump directly to Mid Pick Turn (Step 2) -> must push instant non-LLM FIRST,
+            # then run background LLM chain and push failover + finalized answer over WS!
             step_resp = client.post(
                 "/api/simulator/select",
                 json={"scenario_id": "mid_ranked_draft", "step_index": 2, "auto_recommend": True},
@@ -68,23 +69,36 @@ def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
             assert rec is not None
             assert rec["turn_type"] == "pick"
             assert rec["auto_pushed"] is True
+            assert rec["provider_used"] == "instant_opgg_engine"
+            assert rec["is_preliminary"] is True
             assert len(rec["recommendations"]) >= 3
-            assert any(
-                evt["from_provider"] == "antigravity_cli"
-                and evt["reason"] == "simulated_quota_exhausted"
-                for evt in rec["failover_events"]
-            )
 
-            # Drain WS events to verify live push arrived
+            # Drain WS events to verify BOTH Stage 1 instant push AND Stage 2 background failover + AI push!
             seen_types = set()
-            for _ in range(6):
+            pushed_recs = []
+            failover_events = []
+            for _ in range(10):
                 msg = ws.receive_json()
                 seen_types.add(msg["type"])
-                if "recommendation_pushed" in seen_types and "provider_failover" in seen_types:
+                if msg["type"] == "recommendation_pushed":
+                    pushed_recs.append(msg["payload"])
+                elif msg["type"] == "provider_failover":
+                    failover_events.append(msg["payload"])
+                if (
+                    "provider_failover" in seen_types
+                    and any(not r.get("is_preliminary") for r in pushed_recs)
+                ):
                     break
             assert "draft_state" in seen_types
             assert "provider_failover" in seen_types
             assert "recommendation_pushed" in seen_types
+            assert any(r.get("is_preliminary") is True for r in pushed_recs)
+            final_rec = next(r for r in pushed_recs if not r.get("is_preliminary"))
+            assert any(
+                evt["from_provider"] == "antigravity_cli"
+                and evt["reason"] == "simulated_quota_exhausted"
+                for evt in (final_rec.get("failover_events") or failover_events)
+            )
 
 
 def test_opgg_meta_leaderboard_and_interactive_board_editing(tmp_path):

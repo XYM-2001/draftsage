@@ -1,4 +1,4 @@
-name: Build & Publish Standalone Executables
+name: Build & Publish Native Desktop Apps
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v0.1.0) — leave blank to upload build artifacts only"
+        description: "Release tag (e.g. v0.3.0) — leave blank to upload build artifacts only"
         required: false
         default: ""
 
@@ -39,16 +39,13 @@ jobs:
         include:
           - os: windows-latest
             artifact_name: DraftSage-windows-x64
-            binary_name: DraftSage.exe
-            release_asset: DraftSage-windows-x64.exe
+            smoke_binary: dist/DraftSage/DraftSage.exe
           - os: macos-latest
             artifact_name: DraftSage-macos-arm64
-            binary_name: DraftSage
-            release_asset: DraftSage-macos-arm64.zip
+            smoke_binary: dist/DraftSage.app/Contents/MacOS/DraftSage
           - os: ubuntu-latest
             artifact_name: DraftSage-linux-x64
-            binary_name: DraftSage
-            release_asset: DraftSage-linux-x64.tar.gz
+            smoke_binary: dist/DraftSage/DraftSage
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -71,23 +68,28 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python backend & PyInstaller
+      - name: Install Python backend, Native WebView & PyInstaller
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          if [[ "${{ matrix.os }}" == "windows-latest" || "${{ matrix.os }}" == "macos-latest" ]]; then
+            pip install -e ".[desktop]"
+          else
+            pip install -e .
+          fi
           pip install "pyinstaller>=6.10.0"
 
-      - name: Build standalone executable
+      - name: Build native GUI desktop app
         run: python packaging/build_exe.py
 
-      - name: Smoke-test standalone executable (UI + Health + 12/12 Riot Compliance)
+      - name: Smoke-test compiled desktop app (Headless UI + Health + 12/12 Riot Compliance + ARAM Mayhem)
         shell: python
         run: |
           import json, os, subprocess, time, urllib.request
           from pathlib import Path
 
-          binary = Path("dist") / "${{ matrix.binary_name }}"
-          assert binary.is_file(), f"Missing built binary: {binary}"
+          binary = Path("${{ matrix.smoke_binary }}")
+          assert binary.is_file(), f"Missing built desktop binary: {binary}"
 
           env = os.environ.copy()
           env["DRAFTSAGE_NO_OPEN"] = "1"
@@ -113,8 +115,13 @@ jobs:
 
               with urllib.request.urlopen("http://127.0.0.1:18765/api/compliance/report", timeout=5) as r:
                   report = json.loads(r.read().decode("utf-8"))
-                  assert report["passed"] is True, f"Compliance audit failed inside executable: {report}"
+                  assert report["passed"] is True, f"Compliance audit failed inside desktop app: {report}"
                   print(f"Smoke test PASSED: {report['passed_count']}/{report['total_count']} compliance checks OK")
+
+              with urllib.request.urlopen("http://127.0.0.1:18765/api/opgg/meta?game_mode=aram_mayhem", timeout=10) as r:
+                  meta = json.loads(r.read().decode("utf-8"))
+                  assert meta.get("game_mode") == "aram_mayhem" and len(meta.get("champions", [])) >= 10
+                  print(f"Mayhem meta check PASSED: {len(meta['champions'])} champions")
           finally:
               proc.terminate()
               try:
@@ -122,19 +129,95 @@ jobs:
               except subprocess.TimeoutExpired:
                   proc.kill()
 
-      - name: Package release asset
+      - name: Sign Windows app & build Inno Setup Windows Installer
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.3.0" }
+
+          # Optional Authenticode signing of DraftSage.exe when cert secrets are configured
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
+          $pfxPath = "$env:RUNNER_TEMP\draftsage_sign.pfx"
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)
+          if ($hasCert -and $signtool) {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\DraftSage\DraftSage.exe"
+          }
+
+          # Build zero-admin Windows Setup Installer via Inno Setup 6 (pre-installed on windows-latest)
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DMyAppVersion=$ver" "packaging\windows\draftsage.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installer build failed" }
+
+          if ($hasCert -and $signtool -and (Test-Path "release_assets\DraftSage-Setup-windows-x64.exe")) {
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "release_assets\DraftSage-Setup-windows-x64.exe"
+          }
+          if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+
+          # Also package portable zip for users who prefer no installer
+          Compress-Archive -Path "dist\DraftSage\*" -DestinationPath "release_assets\DraftSage-windows-x64-portable.zip" -Force
+
+      - name: Sign/Notarize macOS .app & build .dmg installer
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          mkdir -p release_assets
+          if [[ -n "$APPLE_CERTIFICATE_BASE64" && -n "$APPLE_CODESIGN_IDENTITY" ]]; then
+            KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+            P12_PATH="$RUNNER_TEMP/cert.p12"
+            echo "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "ci-temp" "$KEYCHAIN"
+            security default-keychain -s "$KEYCHAIN"
+            security unlock-keychain -p "ci-temp" "$KEYCHAIN"
+            security import "$P12_PATH" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "ci-temp" "$KEYCHAIN"
+            codesign --deep --force --options runtime --timestamp --sign "$APPLE_CODESIGN_IDENTITY" "dist/DraftSage.app"
+            rm -f "$P12_PATH"
+          fi
+
+          # Create drag-to-Applications .dmg disk image
+          mkdir -p dmg_stage
+          cp -R "dist/DraftSage.app" dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "DraftSage" -srcfolder dmg_stage -ov -format UDZO "release_assets/DraftSage-macos-arm64.dmg"
+
+          if [[ -n "$APPLE_ID" && -n "$APPLE_APP_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            xcrun notarytool submit "release_assets/DraftSage-macos-arm64.dmg" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            xcrun stapler staple "release_assets/DraftSage-macos-arm64.dmg"
+          fi
+
+      - name: Package Linux desktop bundle
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           mkdir -p release_assets
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            cp "dist/DraftSage.exe" "release_assets/DraftSage-windows-x64.exe"
-          elif [[ "${{ matrix.os }}" == "macos-latest" ]]; then
-            chmod +x "dist/DraftSage"
-            (cd dist && zip -q "../release_assets/DraftSage-macos-arm64.zip" DraftSage)
-          else
-            chmod +x "dist/DraftSage"
-            tar -czf "release_assets/DraftSage-linux-x64.tar.gz" -C dist DraftSage
-          fi
+          cp packaging/linux/draftsage.desktop dist/DraftSage/
+          cp packaging/assets/draftsage.png dist/DraftSage/
+          chmod +x dist/DraftSage/DraftSage
+          tar -czf "release_assets/DraftSage-linux-x64.tar.gz" -C dist DraftSage
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -162,16 +245,12 @@ jobs:
             gh release upload "$TAG" artifacts/* -R "$REPO" --clobber
           else
             gh release create "$TAG" artifacts/* -R "$REPO" \
-              --title "DraftSage $TAG — Standalone Desktop App" \
-              --notes "## Zero-Setup Standalone Executables
+              --title "DraftSage $TAG — Native Desktop App" \
+              --notes "## Native Desktop App (Zero Terminal · Zero Virtual Environment)
 
-          Download and double-click — **no Python, no Node.js, and no virtual environment required!**
-
-          - **Windows**: Download \`DraftSage-windows-x64.exe\` and double-click it.
-          - **macOS (Apple Silicon)**: Download \`DraftSage-macos-arm64.zip\`, unzip, and run \`DraftSage\`.
-          - **Linux**: Download \`DraftSage-linux-x64.tar.gz\`, extract, and run \`./DraftSage\`.
-
-          DraftSage automatically opens the War-Room UI at \`http://127.0.0.1:8765\`. Click **Quick Setup** inside the app to save your optional Gemini / Riot API keys locally (never committed to git).
+          - **Windows 10 / 11 (Recommended):** Download and run \`DraftSage-Setup-windows-x64.exe\` (per-user installer, no Admin UAC prompt, installs to Start Menu with native Edge WebView2 window and zero terminal). Portable zip also included: \`DraftSage-windows-x64-portable.zip\`.
+          - **macOS (Apple Silicon):** Download \`DraftSage-macos-arm64.dmg\`, open it, and drag **DraftSage.app** into Applications.
+          - **Linux:** Download \`DraftSage-linux-x64.tar.gz\`, extract, and run \`./DraftSage/DraftSage\`.
 
           ---
           *DraftSage isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.*"

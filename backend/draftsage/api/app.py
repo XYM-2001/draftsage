@@ -179,6 +179,8 @@ class AppStateContainer:
         if prewarm and not prewarm.done():
             prewarm.cancel()
         await self.lcu_watcher.stop()
+        await self.opgg.aclose()
+        await self.riot.aclose()
 
     def _cancel_background_llm(self) -> None:
         self._rec_generation += 1
@@ -341,7 +343,11 @@ class AppStateContainer:
 
         if auto_push and self.config.notifications.auto_push_on_turn:
             try:
-                await self.trigger_recommendation(auto_pushed=True)
+                # Always push instant non-LLM recommendation first (<30ms), then run LLM in background!
+                await self.push_instant_then_background_llm(
+                    auto_pushed=True,
+                    run_llm=draft.is_my_turn,
+                )
             except Exception as exc:
                 logger.exception("Auto-pushed recommendation failed: %s", exc)
 
@@ -505,6 +511,18 @@ def create_app(
             "ddragon_patch": state.ddragon.patch,
             "legal_disclaimer": RIOT_LEGAL_DISCLAIMER,
         }
+
+    @app.post("/api/desktop/focus")
+    async def focus_desktop_window() -> dict[str, Any]:
+        """Bring the native desktop window to front when a second launch detects DraftSage running."""
+        fn = getattr(app.state, "focus_window", None)
+        focused = False
+        if callable(fn):
+            try:
+                focused = bool(fn())
+            except Exception:
+                focused = False
+        return {"focused": focused}
 
     @app.get("/api/bootstrap")
     async def bootstrap() -> dict[str, Any]:

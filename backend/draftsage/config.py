@@ -47,22 +47,33 @@ def app_storage_dir() -> Path:
     """Return writable local directory for `.env`, `config.yaml`, and `data/cache.db`.
 
     - Source mode: repository root (or current working directory).
-    - Frozen executable mode: directory alongside `DraftSage.exe` if writable,
-      otherwise per-user app config folder (`%APPDATA%/DraftSage`, etc.).
+    - Frozen desktop app mode: standard per-user OS app data folder (`%APPDATA%\\DraftSage`,
+      `~/Library/Application Support/DraftSage`, `~/.config/draftsage`) so API keys survive
+      app updates and signed/MSIX installs stay clean. Respects legacy portable `.env` /
+      `config.yaml` if already present beside the executable.
     """
     if is_frozen():
         exe_dir = Path(sys.executable).resolve().parent
-        if _dir_is_writable(exe_dir):
+        # Preserve portable mode if user already placed .env or config.yaml beside the binary
+        if (
+            ".app/Contents/MacOS" not in str(exe_dir).replace("\\", "/")
+            and ((exe_dir / ".env").is_file() or (exe_dir / "config.yaml").is_file())
+            and _dir_is_writable(exe_dir)
+        ):
             return exe_dir
         if os.name == "nt":
             base = Path(os.getenv("APPDATA") or Path.home() / "AppData" / "Roaming")
-            fallback = base / "DraftSage"
+            target = base / "DraftSage"
         elif sys.platform == "darwin":
-            fallback = Path.home() / "Library" / "Application Support" / "DraftSage"
+            target = Path.home() / "Library" / "Application Support" / "DraftSage"
         else:
-            fallback = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "draftsage"
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+            target = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "draftsage"
+        if _dir_is_writable(target):
+            return target
+        if _dir_is_writable(exe_dir):
+            return exe_dir
+        target.mkdir(parents=True, exist_ok=True)
+        return target
 
     if (REPO_ROOT / "pyproject.toml").exists():
         return REPO_ROOT

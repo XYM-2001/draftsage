@@ -1,0 +1,229 @@
+"""Native lightweight GUI desktop shell for DraftSage (Zero Terminal Window).
+
+Uses OS-native WebView via `pywebview`:
+  - Windows 10/11: Microsoft Edge WebView2 (pre-installed on Windows — ~45MB RAM vs 300MB Electron)
+  - macOS:         Native WKWebView inside `DraftSage.app`
+  - Linux:         WebKitGTK (with seamless browser fallback if headless)
+
+Features:
+  - Zero black console window (`console=False`) with safe stdout/stderr log redirection
+  - Single-instance detection: re-launching focuses the already-open DraftSage window
+  - Clean graceful shutdown of Uvicorn, LCU watcher, and HTTP pools when the window closes
+  - Full headless/CI support (`--no-open` / `--headless` / `DRAFTSAGE_NO_OPEN=1` / `CI=1`)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from draftsage import APP_NAME, __version__
+from draftsage.config import app_storage_dir, bundle_root
+
+logger = logging.getLogger(__name__)
+
+
+def ensure_windowed_stdio() -> None:
+    """Prevent crashes on Windows `console=False` builds where sys.stdout/sys.stderr are None."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_dir = app_storage_dir() / "logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "draftsage.log"
+        # Rotate log if it exceeds 512 KB so disk usage stays negligible
+        if log_file.is_file() and log_file.stat().st_size > 512 * 1024:
+            backup = log_dir / "draftsage.prev.log"
+            try:
+                log_file.replace(backup)
+            except OSError:
+                pass
+        handle = open(log_file, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        handle = open(os.devnull, "w", encoding="utf-8")
+
+    if sys.stdout is None:
+        sys.stdout = handle
+    if sys.stderr is None:
+        sys.stderr = handle
+
+
+def _resolve_icon_path() -> str | None:
+    base = bundle_root()
+    candidates = [
+        base / "packaging" / "assets" / "draftsage.png",
+        base / "assets" / "draftsage.png",
+        base / "draftsage.png",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _check_existing_instance(host: str, port: int) -> bool:
+    """Return True if another DraftSage instance is already healthy on host:port."""
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    try:
+        with urllib.request.urlopen(f"http://{connect_host}:{port}/api/health", timeout=0.6) as resp:
+            if resp.status == 200:
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload.get("app") == APP_NAME
+    except Exception:
+        return False
+    return False
+
+
+def _focus_existing_instance(host: str, port: int) -> None:
+    """Ask an already-running DraftSage desktop instance to restore and focus its window."""
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    url = f"http://{connect_host}:{port}"
+    try:
+        req = urllib.request.Request(f"{url}/api/desktop/focus", data=b"{}", method="POST")
+        req.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            if body.get("focused"):
+                return
+    except Exception:
+        pass
+    try:
+        webbrowser.open(url, new=2)
+    except Exception:
+        pass
+
+
+def _is_port_available(host: str, port: int) -> bool:
+    bind_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind((bind_host, port))
+            return True
+        except OSError:
+            return False
+
+
+def _pick_free_port(host: str) -> int:
+    bind_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((bind_host, 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_for_server(host: str, port: int, timeout_seconds: float = 15.0) -> bool:
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    url = f"http://{connect_host}:{port}/api/health"
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.12)
+    return False
+
+
+def launch_desktop_app(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    prefer_browser: bool = False,
+) -> None:
+    """Start the embedded DraftSage backend and display the native OS WebView window."""
+    ensure_windowed_stdio()
+
+    # Single-instance guard: focus the already-running app instead of failing on port bind
+    if _check_existing_instance(host, port):
+        _focus_existing_instance(host, port)
+        return
+
+    actual_port = port if _is_port_available(host, port) else _pick_free_port(host)
+
+    import uvicorn
+    from draftsage.api.app import app as fastapi_app
+
+    uv_config = uvicorn.Config(
+        fastapi_app,
+        host=host,
+        port=actual_port,
+        reload=False,
+        access_log=False,
+        log_level="warning",
+    )
+    server = uvicorn.Server(uv_config)
+    # Prevent Uvicorn from installing main-thread signal handlers when running in a worker thread
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+    server_thread = threading.Thread(
+        target=server.run,
+        name="draftsage-backend",
+        daemon=True,
+    )
+    server_thread.start()
+
+    connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    url = f"http://{connect_host}:{actual_port}"
+    _wait_for_server(host, actual_port, timeout_seconds=15.0)
+
+    if not prefer_browser:
+        try:
+            import webview  # type: ignore[import-not-found]
+
+            window = webview.create_window(
+                title=f"{APP_NAME} v{__version__} — LoL Tactical Assistant",
+                url=url,
+                width=1420,
+                height=880,
+                min_size=(1024, 680),
+                background_color="#0b0f14",
+                text_select=True,
+            )
+
+            def _focus_native_window() -> bool:
+                try:
+                    window.restore()
+                except Exception:
+                    pass
+                try:
+                    window.show()
+                except Exception:
+                    pass
+                return True
+
+            fastapi_app.state.focus_window = _focus_native_window
+
+            start_kwargs: dict[str, Any] = {"debug": False}
+            if sys.platform.startswith("win"):
+                start_kwargs["gui"] = "edgechromium"
+            icon_path = _resolve_icon_path()
+            if icon_path and not sys.platform.startswith("win") and sys.platform != "darwin":
+                start_kwargs["icon"] = icon_path
+
+            webview.start(**start_kwargs)
+            # Native window closed cleanly -> shut down FastAPI + LCU watcher gracefully
+            server.should_exit = True
+            server_thread.join(timeout=3.5)
+            return
+        except Exception as exc:
+            logger.warning("Native WebView unavailable (%s); falling back to default browser.", exc)
+
+    # Graceful fallback: open default browser and keep server alive until interrupted
+    try:
+        webbrowser.open(url, new=2)
+    except Exception:
+        pass
+    try:
+        while server_thread.is_alive():
+            server_thread.join(timeout=0.5)
+    except KeyboardInterrupt:
+        server.should_exit = True
+        server_thread.join(timeout=3.0)

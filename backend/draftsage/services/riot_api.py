@@ -91,6 +91,23 @@ class RiotApiClient:
         self.secrets = secrets
         self.ddragon = ddragon
         self.cache = cache
+        self._http: httpx.AsyncClient | None = None
+
+    def _get_http(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(
+                timeout=12.0,
+                limits=httpx.Limits(max_connections=6, max_keepalive_connections=3, keepalive_expiry=30.0),
+            )
+        return self._http
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+        self._http = None
 
     async def _get(self, host: str, path: str, params: dict[str, Any] | None = None) -> Any:
         assert_riot_api_path_compliant(path)
@@ -101,24 +118,24 @@ class RiotApiClient:
         url = f"https://{host}{path}"
         headers = {"X-Riot-Token": api_key}
 
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            for attempt in range(3):
-                resp = await client.get(url, headers=headers, params=params)
-                if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "2"))
-                    wait = min(retry_after, 10.0) * (attempt + 1)
-                    logger.warning("Riot API rate-limited (429); backing off %.1fs.", wait)
-                    await asyncio.sleep(wait)
-                    continue
-                if resp.status_code == 401 or resp.status_code == 403:
-                    raise RiotApiError(
-                        f"Riot API authentication failed (HTTP {resp.status_code}). "
-                        "Verify your RIOT_API_KEY on https://developer.riotgames.com/."
-                    )
-                if resp.status_code == 404:
-                    raise RiotApiError(f"Riot API resource not found: {path}")
-                resp.raise_for_status()
-                return resp.json()
+        client = self._get_http()
+        for attempt in range(3):
+            resp = await client.get(url, headers=headers, params=params)
+            if resp.status_code == 429:
+                retry_after = float(resp.headers.get("Retry-After", "2"))
+                wait = min(retry_after, 10.0) * (attempt + 1)
+                logger.warning("Riot API rate-limited (429); backing off %.1fs.", wait)
+                await asyncio.sleep(wait)
+                continue
+            if resp.status_code == 401 or resp.status_code == 403:
+                raise RiotApiError(
+                    f"Riot API authentication failed (HTTP {resp.status_code}). "
+                    "Verify your RIOT_API_KEY on https://developer.riotgames.com/."
+                )
+            if resp.status_code == 404:
+                raise RiotApiError(f"Riot API resource not found: {path}")
+            resp.raise_for_status()
+            return resp.json()
         raise RiotApiError("Riot API rate limit persisted after retries.")
 
     async def get_player_profile(

@@ -29,6 +29,7 @@
 | [**Features & UX Guide**](./docs/FEATURES.md) | Win-rate-over-tier OP.GG logic, enemy lane prediction, ARAM & ARAM: Mayhem bench/augment advisor, war-room layout, click-to-edit board, simulator scenarios, and keyboard shortcuts. |
 | [**LLM Routing & Config**](./docs/LLM_ROUTING.md) | Provider failover state machine (`Antigravity → Gemini API → Fallback`), soft token budgets, heuristic scoring math, `config.yaml` & `.env` reference. |
 | [**API & WebSocket Reference**](./docs/API_REFERENCE.md) | Complete CLI flags, all REST endpoints (including ARAM bench & mode meta), `/ws/draft` real-time push event contract, and example JSON payloads. |
+| [**Distribution, Signing & Store Guide**](./docs/DISTRIBUTION.md) | Native GUI desktop app architecture, Microsoft Store MSIX free signing, Windows/macOS GitHub Actions code signing, and low-CPU/RAM tuning. |
 | [**Riot Compliance Dossier**](./RIOT_COMPLIANCE.md) | Official Riot Developer Portal submission dossier, 4-endpoint read-only LCU allowlist, Champ Select Anonymity, zero augment win-rate enforcement, and Oct 6, 2026 memory policy attestation. |
 
 ---
@@ -46,9 +47,9 @@ flowchart LR
     Cache --> Agent
 
     Agent --> Router["Instant Engine + LLMRouter<br/>Background AI & Auto Failover"]
-    Router --> Chain["Instant Non-LLM (<50ms)<br/>→ Antigravity CLI / SDK<br/>→ Gemini 4 API<br/>→ OpenAI / Ollama"]
+    Router --> Chain["Instant Non-LLM (<30ms)<br/>→ Antigravity CLI / SDK<br/>→ Gemini 4 API<br/>→ OpenAI / Ollama"]
     Chain --> WS["FastAPI + /ws/draft"]
-    WS <--> UI["React War-Room UI<br/>Auto-Push · AI Ready Alert · Bench"]
+    WS <--> UI["Native Desktop App (WebView2 / WKWebView)<br/>Auto-Push · AI Ready Alert · Bench"]
 ```
 
 ---
@@ -57,30 +58,29 @@ flowchart LR
 
 | Capability | Highlights |
 | :--- | :--- |
-| **Instant Push + Background AI Ready Alerts** | Pushes an instant statistical recommendation (`<50ms`) the moment your turn or pick-order swap opens, then runs your configured LLM in the background and alerts you when the upgraded AI answer arrives via an **AI Agent Pushed banner**, distinct **rising arpeggio chime**, **OS desktop notification**, and card highlight flash. |
+| **Native Desktop App (Zero Terminal · Low RAM/CPU)** | Ships as a windowed desktop app with a custom hextech icon, zero black console window, OS-native **Edge WebView2** (~45–60 MB RAM vs. 300+ MB Electron), single-instance window focus, and **6s power-saving LCU polling while in-game** for zero League FPS impact. |
+| **Instant Push (<30ms) + Background AI Ready Alerts** | Pushes an instant statistical recommendation (`<30ms`) the moment your turn, pick-order swap, or ARAM bench update occurs across **Draft**, **ARAM**, and **ARAM: Mayhem**, then runs your configured LLM in the background and alerts you via an **AI Agent Pushed banner**, **rising arpeggio chime**, **OS desktop notification**, and card highlight pulse. |
 | **Enemy Role Inference & Lane Prediction** | Automatically infers enemy roles even when live LCU sends blank enemy `assignedPosition` fields. If your direct lane opponent hasn't picked yet (e.g., playing **BOT** after enemies reveal **Nautilus** Support), DraftSage **guesses their top likely lane opponents** via live OP.GG duo synergies & meta pick/win rates, then scores **counters against their inferred/guessed opponent + enemy Support/team** alongside **duo synergy with your Support/ADC**. |
-| **ARAM & ARAM: Mayhem Support** | Auto-detects **ARAM** (`queueId=450`) and **ARAM: Mayhem** (`queueId=2400`/`3270`, `KIWI`) via read-only gameflow metadata. Tracks your current roll + **Shared Team Bench**, ranks **Keep Current vs Swap from Bench** to fix 5v5 Howling Abyss comp gaps (missing frontline/tank, all-AP/all-AD skew), and in **ARAM: Mayhem** surfaces Riot-compliant **Target Augments (`S+`/`S`/`A` tier & tooltip descriptions — zero augment win rates)**. |
+| **ARAM & ARAM: Mayhem Support** | Auto-detects **ARAM** (`queueId=450`) and **ARAM: Mayhem** (`queueId=2400`/`3270`, `KIWI`) via read-only gameflow metadata. Tracks your current roll + **Shared Team Bench**, ranks **Keep Current vs Swap from Bench** to fix 5v5 Howling Abyss comp gaps, and in **ARAM: Mayhem** surfaces Riot-compliant **Target Augments (`S+`/`S`/`A` tier & tooltip descriptions — zero augment win rates)**. |
 | **OP.GG Win Rate > Tier** | Streams all role & ARAM rows from OP.GG's official MCP (`https://mcp-api.op.gg/mcp`) without top-25 truncation, strictly prioritizing **patch win rate** over tier labels, plus live **OP.GG Win-Rate Meta** tabs for Ranked Draft, ARAM, and ARAM: Mayhem. |
-| **Full 10-Pick Board Awareness** | Evaluates every candidate against **all allies (locked & hovered)**, **all 5 enemies across all roles**, **all 10 bans**, allied comp gaps, and enemy threat profiles (`Heavy AD`, `Heavy AP`, `Multi-Tank`, `Heavy Dive/Mobility`, `Assassin Threat`, `Poke/Siege`) — strictly prioritizing **counters, duo/team synergy, and OP.GG win rate** ahead of mastery. |
 | **Personal Riot API Profile** | Syncs your Riot ID (`GameName#TagLine`) through `ACCOUNT-V1`, `CHAMPION-MASTERY-V4`, and `MATCH-V5` (cached in SQLite with `HTTP 429` backoff) as a **secondary tie-breaker** among top-performing picks. |
 | **Automatic Quota Failover** | Starts on your personal **Antigravity CLI (`agy`)** quota (with `agy usage --json` pre-checks & soft token caps) and seamlessly switches to **Gemini Developer API** (`google-genai` Interactions API · `gemini-4-hydrogen`), **OpenAI-compatible / Ollama**, or the **Zero-Token Statistical Engine**. |
-| **Interactive War-Room & Simulator** | Includes 6 built-in simulator scenarios (Mid Ranked, Top Heavy AD, Bot Synergy, **Bot Guess Enemy ADC**, **ARAM Bench Swap**, and **ARAM: Mayhem Augments**), click-to-edit slots/bans/bench, and 1-click failover testing. |
 | **Riot Compliance Built-In** | Runtime 4-endpoint LCU `GET`-only allowlist, Ranked Champ Select Anonymity (`You`, `Ally 1–4`, `Enemy 1–5`), multi-choice diversity enforcement, zero game memory access, zero augment win-rate displays, and automated 12/12 CI compliance auditing. |
 
 ---
 
-## Quick Start (Zero Virtual Environment Required)
+## Quick Start (Zero Virtual Environment · Zero Terminal)
 
-### Option 1 — Download Standalone App *(Easiest · Zero Setup)*
+### Option 1 — Install Native Desktop App *(Easiest · Zero Setup)*
 
 No Python, no Node.js, and no terminal required:
 
-1. Download the latest executable from [**GitHub Releases**](https://github.com/XYM-2001/draftsage/releases/latest):
-   - **Windows**: `DraftSage-windows-x64.exe`
-   - **macOS (Apple Silicon)**: `DraftSage-macos-arm64.zip`
+1. Download the latest installer from [**GitHub Releases**](https://github.com/XYM-2001/draftsage/releases/latest):
+   - **Windows 10 / 11 (Recommended)**: `DraftSage-Setup-windows-x64.exe` *(per-user installer — zero Admin UAC prompt, installs to Start Menu with native Edge WebView2 window; portable zip `DraftSage-windows-x64-portable.zip` also available)*
+   - **macOS (Apple Silicon)**: `DraftSage-macos-arm64.dmg` *(open and drag `DraftSage.app` into Applications)*
    - **Linux**: `DraftSage-linux-x64.tar.gz`
-2. **Double-click `DraftSage.exe`** (or run `./DraftSage`) — it automatically launches and opens the War-Room UI at `http://127.0.0.1:8765`.
-3. Click **Quick Setup** in the top bar to optionally enter your Gemini API key or Riot ID/API key (saved privately to a local `.env` beside the app so you never need to re-enter them).
+2. **Launch DraftSage** from your Start Menu / Applications — it opens directly in a sleek native desktop window with zero terminal pop-ups.
+3. Click **Setup** in the top bar if you want to add an optional Gemini API key or Riot ID (stored safely in `%APPDATA%\DraftSage` so settings survive updates). See [Distribution & Signing](./docs/DISTRIBUTION.md) for Microsoft Store MSIX & Authenticode signing setup.
 
 ---
 

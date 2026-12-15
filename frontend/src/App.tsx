@@ -307,22 +307,29 @@ export default function App() {
     [pushToast]
   );
 
-  // Ticking countdown timer synced cleanly via interval callbacks (avoids synchronous setState in effect)
+  // Visibility-aware 1s countdown timer (0 React renders while idle or tabbed into fullscreen LoL)
   useEffect(() => {
     const targetMs = draft?.is_my_turn && draft.time_left_ms ? draft.time_left_ms : 0;
     const deadline = Date.now() + targetMs;
     const syncRemaining = () => {
       const next = targetMs > 0 ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
-      setSecondsLeft(next);
+      setSecondsLeft((prev) => (prev === next ? prev : next));
     };
     const initTimer = window.setTimeout(syncRemaining, 0);
     if (targetMs <= 0) {
       return () => window.clearTimeout(initTimer);
     }
-    const interval = window.setInterval(syncRemaining, 500);
+    const interval = window.setInterval(() => {
+      if (!document.hidden) syncRemaining();
+    }, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) syncRemaining();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.clearTimeout(initTimer);
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [draft?.draft_fingerprint, draft?.time_left_ms, draft?.is_my_turn]);
 
@@ -421,7 +428,7 @@ export default function App() {
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send("ping");
           }
-        }, 25_000);
+        }, 45_000);
       };
       ws.onclose = () => {
         setWsConnected(false);
@@ -1012,36 +1019,60 @@ export default function App() {
           </div>
           <div>
             <h1 className="brand-title">DraftSage</h1>
-            <div className="brand-subtitle">AI Tactical Ban &amp; Pick Advisor</div>
+            <div className="brand-subtitle">Live Draft · ARAM · Mayhem</div>
           </div>
         </div>
 
-        <div className="header-controls">
-          <div
-            className={`status-chip ${
-              inSimulator
-                ? "status-chip--sim"
-                : draft?.lcu_connected
-                ? "status-chip--live"
-                : ""
-            }`}
+        {/* Clean 1-Click Mode Switcher */}
+        <nav className="mode-nav-group" aria-label="Mode Switcher">
+          <button
+            type="button"
+            className={`mode-nav-btn ${!inSimulator ? "mode-nav-btn--active mode-nav-btn--live" : ""}`}
+            onClick={handleReturnToLive}
+            disabled={loadingRec}
             title={
-              inSimulator
-                ? "Interactive Draft Simulator active — automatically switches to Live when Champion Select starts"
-                : draft?.lcu_connected
-                ? `Read-only League Client connected (${draft.gameflow_phase})`
-                : "Waiting for League of Legends Client to open"
+              draft?.lcu_connected
+                ? `Connected to League Client (${draft.gameflow_phase})`
+                : "Sync with live League of Legends Client"
             }
           >
             <span className="status-dot" />
-            {inSimulator
-              ? "Simulator Mode"
-              : draft?.lcu_connected
-              ? `LCU Live · ${liveStatus.short}`
-              : "Waiting for League Client"}
-            {wsConnected ? " · WS" : ""}
-          </div>
+            {draft?.lcu_connected && !inSimulator ? `Live · ${liveStatus.short}` : "Live Client"}
+          </button>
+          <button
+            type="button"
+            className={`mode-nav-btn ${inSimulator && !isAramMode ? "mode-nav-btn--active" : ""}`}
+            onClick={() =>
+              handleScenarioChange(
+                activeScenario.startsWith("aram") ? "bot_guess_enemy_adc" : activeScenario
+              )
+            }
+            disabled={loadingRec}
+            title="Practice Summoner's Rift Draft (Counters, Lane Guess & Duo Synergy)"
+          >
+            Draft
+          </button>
+          <button
+            type="button"
+            className={`mode-nav-btn ${inSimulator && draft?.game_mode === "aram" ? "mode-nav-btn--active" : ""}`}
+            onClick={() => handleScenarioChange("aram_bench_swap")}
+            disabled={loadingRec}
+            title="Practice Classic ARAM Shared Bench Swaps"
+          >
+            ARAM
+          </button>
+          <button
+            type="button"
+            className={`mode-nav-btn ${inSimulator && isMayhemMode ? "mode-nav-btn--active mode-nav-btn--mayhem" : ""}`}
+            onClick={() => handleScenarioChange("aram_mayhem_augments")}
+            disabled={loadingRec}
+            title="Practice ARAM: Mayhem Bench & Target Augments"
+          >
+            Mayhem
+          </button>
+        </nav>
 
+        <div className="header-controls">
           <button
             id="provider-status-pill"
             className={`status-chip ${config?.llm.simulate_antigravity_exhausted ? "status-chip--failover" : ""}`}
@@ -1049,57 +1080,73 @@ export default function App() {
             title="Configure LLM provider priority and Antigravity -> Gemini API failover"
           >
             <Cpu size={13} />
-            <span>{activeProvider?.display_name.split(" (")[0] ?? "LLM Router"}</span>
-            {recommendation?.model_used && (
-              <span className="mono" style={{ opacity: 0.78 }}>
-                · {recommendation.model_used}
-              </span>
-            )}
-          </button>
-
-          <button id="open-compliance-btn" className="btn btn--emerald" onClick={openCompliance}>
-            <ShieldCheck size={14} /> Riot Compliant
+            <span>{activeProvider?.display_name.split(" (")[0] ?? "Instant Engine"}</span>
+            {wsConnected && <span className="mono" style={{ opacity: 0.65 }}>· WS</span>}
           </button>
 
           <button
-            id="toggle-desktop-notifs-btn"
-            className={`btn btn--ghost btn--icon ${desktopNotifsEnabled ? "btn--icon-active" : ""}`}
-            onClick={handleToggleDesktopAlerts}
-            title={
-              desktopNotifsEnabled
-                ? "Mute OS desktop turn & AI Agent push alerts"
-                : "Enable OS desktop turn & AI Agent push alerts"
-            }
-            aria-label="Toggle desktop notifications"
+            id="open-compliance-btn"
+            className="btn btn--emerald"
+            style={{ padding: "6px 10px", fontSize: 12 }}
+            onClick={openCompliance}
+            title="View automated 12/12 Riot Games Compliance Audit"
           >
-            {desktopNotifsEnabled ? <Bell size={15} /> : <BellOff size={15} />}
+            <ShieldCheck size={14} /> Riot Safe
           </button>
 
-          <button
-            id="toggle-sound-btn"
-            className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
-            onClick={() => setSoundEnabled((s) => !s)}
-            title={
-              soundEnabled
-                ? "Mute turn & AI Agent ready chimes"
-                : "Enable turn & AI Agent ready chimes"
-            }
-            aria-label="Toggle audio alerts"
-          >
-            {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
-          </button>
+          <div className="toolbar-icon-group">
+            <button
+              id="toggle-desktop-notifs-btn"
+              className={`btn btn--ghost btn--icon ${desktopNotifsEnabled ? "btn--icon-active" : ""}`}
+              onClick={handleToggleDesktopAlerts}
+              title={
+                desktopNotifsEnabled
+                  ? "Mute OS desktop turn & AI Agent push alerts"
+                  : "Enable OS desktop turn & AI Agent push alerts"
+              }
+              aria-label="Toggle desktop notifications"
+            >
+              {desktopNotifsEnabled ? <Bell size={14} /> : <BellOff size={14} />}
+            </button>
+
+            <button
+              id="toggle-sound-btn"
+              className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
+              onClick={() => setSoundEnabled((s) => !s)}
+              title={
+                soundEnabled
+                  ? "Mute turn & AI Agent ready chimes"
+                  : "Enable turn & AI Agent ready chimes"
+              }
+              aria-label="Toggle audio alerts"
+            >
+              {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            </button>
+          </div>
 
           <button
             id="open-wizard-btn"
-            className="btn"
+            className={`btn ${
+              !secretsStatus.gemini_api_key_configured &&
+              activeProvider?.provider_id === "statistical_fallback"
+                ? "btn--primary"
+                : ""
+            }`}
+            style={{ padding: "6px 11px", fontSize: 12 }}
             onClick={() => setWizardOpen(true)}
-            title="Guided 3-step setup for AI failover, Riot ID, and turn alerts"
+            title="Fast setup for Gemini AI key, Riot ID, and turn alerts"
           >
-            <Sparkles size={14} /> Quick Setup
+            <Sparkles size={13} /> Setup
           </button>
 
-          <button id="open-settings-btn" className="btn" onClick={() => setSettingsOpen(true)}>
-            <Settings size={14} /> Settings
+          <button
+            id="open-settings-btn"
+            className="btn btn--ghost btn--icon"
+            onClick={() => setSettingsOpen(true)}
+            title="Advanced Settings (Shortcut: ,)"
+            aria-label="Settings"
+          >
+            <Settings size={15} />
           </button>
         </div>
       </header>
@@ -1921,43 +1968,80 @@ export default function App() {
                     })}
                   </div>
                 ) : (
-                  <div className="loading-state" style={{ padding: "32px 24px", gap: 12 }}>
-                    <div
-                      className={`status-chip ${draft?.lcu_connected ? "status-chip--live" : ""}`}
-                      style={{ fontSize: 12 }}
-                    >
-                      <span className="status-dot" />
-                      {draft?.lcu_connected ? `Live Client: ${liveStatus.short}` : "Waiting for League Client"}
-                    </div>
-                    <strong style={{ fontSize: 15, color: "var(--text-primary)" }}>{liveStatus.headline}</strong>
-                    <span style={{ maxWidth: 520, lineHeight: 1.55 }}>{liveStatus.detail}</span>
-                    <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", justifyContent: "center" }}>
-                      <button
-                        className="btn btn--primary"
-                        onClick={() => setCenterTab("opgg_meta")}
+                  <div className="standby-hub">
+                    <div className="standby-hero">
+                      <div
+                        className={`status-chip ${draft?.lcu_connected ? "status-chip--live" : ""}`}
+                        style={{ fontSize: 12 }}
                       >
-                        <TrendingUp size={13} /> Browse OP.GG Win-Rate Meta
+                        <span className="status-dot" />
+                        {draft?.lcu_connected ? `Live Client: ${liveStatus.short}` : "Waiting for League Client"}
+                      </div>
+                      <h3 className="standby-title">{liveStatus.headline}</h3>
+                      <p className="standby-desc">{liveStatus.detail}</p>
+                    </div>
+
+                    <div className="standby-tiles">
+                      <div className="standby-tile">
+                        <span className="kpi-label">League Sync</span>
+                        <strong style={{ color: draft?.lcu_connected ? "var(--emerald)" : "var(--text-primary)" }}>
+                          {draft?.lcu_connected ? `Connected · ${liveStatus.short}` : "Auto-Detect Armed"}
+                        </strong>
+                        <span className="field-hint">Read-only LCU · Zero FPS impact in-game</span>
+                      </div>
+                      <div className="standby-tile">
+                        <span className="kpi-label">Recommendation Pipeline</span>
+                        <strong style={{ color: "var(--gold-bright)" }}>
+                          &lt;30ms Instant → Background AI
+                        </strong>
+                        <span className="field-hint">
+                          {activeProvider && activeProvider.provider_id !== "statistical_fallback"
+                            ? `AI Ready: ${activeProvider.display_name.split(" (")[0]}`
+                            : "OP.GG Instant Engine (Add Gemini in Setup)"}
+                        </span>
+                      </div>
+                      <div className="standby-tile">
+                        <span className="kpi-label">Supported Modes</span>
+                        <strong>Draft · ARAM · ARAM: Mayhem</strong>
+                        <span className="field-hint">Auto-detects queue, bench &amp; lane opponents</span>
+                      </div>
+                    </div>
+
+                    <div className="standby-quick-grid">
+                      <button
+                        type="button"
+                        className="standby-quick-card"
+                        onClick={() => handleScenarioChange("bot_guess_enemy_adc")}
+                        disabled={loadingRec}
+                      >
+                        <strong>Bot Lane Counter &amp; Guess</strong>
+                        <span>Predict unrevealed Enemy ADC + Lulu duo synergy</span>
                       </button>
                       <button
-                        className="btn"
+                        type="button"
+                        className="standby-quick-card"
                         onClick={() => handleScenarioChange("aram_bench_swap")}
                         disabled={loadingRec}
                       >
-                        Try ARAM
+                        <strong>Classic ARAM Bench</strong>
+                        <span>Rank Keep Current vs Swap from Shared Bench</span>
                       </button>
                       <button
-                        className="btn"
+                        type="button"
+                        className="standby-quick-card"
                         onClick={() => handleScenarioChange("aram_mayhem_augments")}
                         disabled={loadingRec}
                       >
-                        Try Mayhem
+                        <strong>ARAM: Mayhem + Augments</strong>
+                        <span>Bench pool + Riot-compliant S+/S/A target augments</span>
                       </button>
                       <button
-                        className="btn"
-                        onClick={() => handleScenarioChange(activeScenario)}
-                        disabled={loadingRec}
+                        type="button"
+                        className="standby-quick-card standby-quick-card--gold"
+                        onClick={() => setCenterTab("opgg_meta")}
                       >
-                        Try Draft Simulator
+                        <strong>OP.GG Win-Rate Meta</strong>
+                        <span>Live patch leaderboard sorted strictly WR &gt; Tier</span>
                       </button>
                     </div>
                   </div>

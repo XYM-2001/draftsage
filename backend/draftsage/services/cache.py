@@ -18,10 +18,16 @@ class SqliteCache:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        # Keep memory footprint tiny (~2MB max page cache) while staying fast on reads/writes
+        conn.execute("PRAGMA cache_size = -2000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cache_entries (
@@ -32,6 +38,8 @@ class SqliteCache:
                 )
                 """
             )
+            # Prune expired cache rows on startup so cache.db stays compact over time
+            conn.execute("DELETE FROM cache_entries WHERE expires_at < ?", (time.time(),))
             conn.commit()
 
     def get(self, key: str) -> Any | None:

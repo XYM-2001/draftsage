@@ -33,25 +33,41 @@ def _open_browser_when_ready(host: str, port: int, timeout_seconds: float = 15.0
 
 
 def main(argv: list[str] | None = None) -> None:
+    from draftsage.desktop import ensure_windowed_stdio, launch_desktop_app
+
+    ensure_windowed_stdio()
     cfg = load_config()
     parser = argparse.ArgumentParser(
-        description="DraftSage — Riot-compliant AI LoL Ban & Pick Draft Assistant"
+        description="DraftSage — Riot-compliant AI LoL Draft, ARAM & Mayhem Assistant"
     )
     parser.add_argument("--host", default=cfg.host, help=f"Bind host (default: {cfg.host})")
     parser.add_argument("--port", type=int, default=cfg.port, help=f"Bind port (default: {cfg.port})")
     parser.add_argument("--reload", action="store_true", help="Enable hot reload for development")
     parser.add_argument(
+        "--desktop",
+        action="store_true",
+        default=None,
+        help="Launch inside the native lightweight desktop app window (default for packaged desktop app).",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        default=False,
+        help="Open in your default web browser instead of the native desktop window.",
+    )
+    parser.add_argument(
         "--open",
         dest="open_browser",
         action="store_true",
         default=None,
-        help="Automatically open the DraftSage UI in your default browser (default behavior).",
+        help="Automatically open the DraftSage UI on startup (default behavior).",
     )
     parser.add_argument(
         "--no-open",
+        "--headless",
         dest="open_browser",
         action="store_false",
-        help="Do not automatically launch a browser window.",
+        help="Run headless local API server only without launching a UI window.",
     )
     args = parser.parse_args(argv)
 
@@ -59,13 +75,23 @@ def main(argv: list[str] | None = None) -> None:
         os.getenv("CI")
     )
     should_open = (not env_no_open) if args.open_browser is None else args.open_browser
+    use_native_desktop = (
+        should_open
+        and not args.reload
+        and not args.browser
+        and (args.desktop is True or (args.desktop is None and is_frozen()))
+    )
+
+    if use_native_desktop:
+        launch_desktop_app(host=args.host, port=args.port, prefer_browser=False)
+        return
 
     display_host = "127.0.0.1" if args.host in {"0.0.0.0", "::", ""} else args.host
     url = f"http://{display_host}:{args.port}"
     storage = app_storage_dir()
-    print(f"\n  ============================================================")
-    print(f"   {APP_NAME} v{__version__} — AI League of Legends Ban & Pick Advisor")
-    print(f"  ============================================================")
+    print("\n  ============================================================")
+    print(f"   {APP_NAME} v{__version__} — AI League of Legends Draft & ARAM Advisor")
+    print("  ============================================================")
     print(f"   War-Room UI : {url}")
     print(f"   Local Data  : {storage}")
     print("   Stop App    : Close this window or press Ctrl+C")
@@ -94,6 +120,7 @@ def main(argv: list[str] | None = None) -> None:
             host=args.host,
             port=args.port,
             reload=False,
+            access_log=False,
         )
 
 

@@ -22,7 +22,7 @@ const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1
 const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 
 const RIOT_APP_DESCRIPTION =
-  "Personal, read-only League of Legends draft assistant running locally on my machine. Uses Riot API (ACCOUNT-V1 by Riot ID, CHAMPION-MASTERY-V4, MATCH-V5 excluding Custom/Arena/Brawl) to summarize my own mastery and match history, OP.GG's official MCP server for aggregate win rates/counters/synergies, and a strict GET-only LCU allowlist (/lol-gameflow/v1/gameflow-phase, /lol-champ-select/v1/session, /lol-summoner/v1/current-summoner) to detect my Ban/Pick turn. Enforces Ranked Champion Select anonymity (Ally 1-4, Enemy 1-5), presents 3-5 diverse options per turn (never auto-picks/auto-bans/dictates), and performs zero game memory access.";
+  "Personal, read-only League of Legends draft & ARAM assistant running locally on my machine. Uses Riot API (ACCOUNT-V1 by Riot ID, CHAMPION-MASTERY-V4, MATCH-V5 excluding Custom/Arena/Brawl) to summarize my own mastery and match history, OP.GG's official MCP server for aggregate win rates/counters/synergies/qualitative Mayhem augment tiers (never augment win rates), and a strict GET-only 4-endpoint LCU allowlist (/lol-gameflow/v1/gameflow-phase, /lol-gameflow/v1/session sanitized to queue/mode IDs only, /lol-champ-select/v1/session, /lol-summoner/v1/current-summoner) to detect my Ban/Pick or ARAM bench state. Enforces Ranked Champion Select anonymity (Ally 1-4, Enemy 1-5), presents 3-5 diverse options per turn (never auto-picks/auto-bans/dictates), and performs zero game memory access.";
 
 export function SetupWizardModal({
   config,
@@ -63,6 +63,11 @@ export function SetupWizardModal({
 
   const agyHealth = providers.find((p) => p.provider_id === "antigravity_cli");
   const geminiHealth = providers.find((p) => p.provider_id === "gemini_api");
+  const aiReady =
+    agyHealth?.status === "ready" ||
+    agyHealth?.status === "active" ||
+    secretsStatus.gemini_api_key_configured ||
+    Boolean(geminiApiKey.trim());
 
   const handleCopyRiotDesc = async () => {
     try {
@@ -147,15 +152,21 @@ export function SetupWizardModal({
   };
 
   return (
-    <div className="backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="DraftSage Quick Setup">
+    <div
+      className="backdrop backdrop--center"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="DraftSage Quick Setup"
+    >
       <div className="modal wizard-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div className="wizard-title-group">
-            <Sparkles size={17} style={{ color: "var(--gold)" }} />
+            <Sparkles size={17} style={{ color: "var(--gold-bright)" }} />
             <div>
               <h2>DraftSage Quick Setup</h2>
               <p className="wizard-subtitle">
-                Everything saves locally — no terminal commands or manual file editing needed.
+                Works out of the box with OP.GG Instant Engine — optionally add Gemini AI or Riot ID below.
               </p>
             </div>
           </div>
@@ -164,13 +175,29 @@ export function SetupWizardModal({
           </button>
         </div>
 
+        {/* Live System Readiness Strip */}
+        <div className="wizard-readiness-bar">
+          <span className="wizard-readiness-pill wizard-readiness-pill--ok">✓ Instant OP.GG Engine</span>
+          <span className="wizard-readiness-pill wizard-readiness-pill--ok">✓ Read-Only LCU Sync</span>
+          <span className={`wizard-readiness-pill ${aiReady ? "wizard-readiness-pill--ok" : ""}`}>
+            {aiReady ? "✓ AI Upgrade Armed" : "○ AI Key Optional"}
+          </span>
+          <span
+            className={`wizard-readiness-pill ${
+              secretsStatus.riot_api_key_configured || riotApiKey.trim() ? "wizard-readiness-pill--ok" : ""
+            }`}
+          >
+            {secretsStatus.riot_api_key_configured || riotApiKey.trim() ? "✓ Riot Mastery Linked" : "○ Riot ID Optional"}
+          </span>
+        </div>
+
         {/* Stepper Bar */}
         <div className="wizard-steps">
           <button
             className={`wizard-step-tab ${step === 1 ? "wizard-step-tab--active" : step > 1 ? "wizard-step-tab--done" : ""}`}
             onClick={() => setStep(1)}
           >
-            <Cpu size={13} /> 1. AI Failover
+            <Cpu size={13} /> 1. AI Engine
           </button>
           <button
             className={`wizard-step-tab ${step === 2 ? "wizard-step-tab--active" : step > 2 ? "wizard-step-tab--done" : ""}`}
@@ -182,7 +209,7 @@ export function SetupWizardModal({
             className={`wizard-step-tab ${step === 3 ? "wizard-step-tab--active" : ""}`}
             onClick={() => setStep(3)}
           >
-            <KeyRound size={13} /> 3. Alerts &amp; Save
+            <KeyRound size={13} /> 3. Alerts &amp; Preferences
           </button>
         </div>
 
@@ -364,7 +391,7 @@ export function SetupWizardModal({
                   </button>
                 </div>
                 <p className="field-hint">
-                  Copies a Riot-compliant product summary listing all 3 read-only LCU endpoints and official Riot API routes.
+                  Copies a Riot-compliant product summary listing all 4 read-only LCU endpoints and official Riot API routes.
                 </p>
               </div>
             </div>
@@ -384,11 +411,11 @@ export function SetupWizardModal({
 
               <label className="wizard-checkbox">
                 <input type="checkbox" checked={autoPush} onChange={(e) => setAutoPush(e.target.checked)} />
-                Automatically push Ban/Pick advice the moment it is my turn in Champion Select
+                Automatically push instant advice + background AI upgrades on every turn
               </label>
               <label className="wizard-checkbox">
                 <input type="checkbox" checked={soundAlerts} onChange={(e) => setSoundAlerts(e.target.checked)} />
-                Play subtle audio chime when my turn arrives
+                Play subtle audio chimes when turns open &amp; AI upgrades arrive
               </label>
               <label className="wizard-checkbox">
                 <input
@@ -412,7 +439,7 @@ export function SetupWizardModal({
 
         <div className="modal-footer wizard-footer">
           <button className="btn btn--ghost" onClick={onClose}>
-            Skip for Now
+            Close
           </button>
           <div style={{ display: "flex", gap: 8 }}>
             {step > 1 && (
@@ -420,20 +447,19 @@ export function SetupWizardModal({
                 Back
               </button>
             )}
-            {step < 3 ? (
-              <button className="btn btn--primary" onClick={() => setStep((s) => (s === 1 ? 2 : 3))}>
-                Next Step
-              </button>
-            ) : (
-              <button
-                id="wizard-save-btn"
-                className="btn btn--primary"
-                onClick={handleFinish}
-                disabled={saving}
-              >
-                {saving ? "Saving..." : "Save & Launch War Room"}
+            {step < 3 && (
+              <button className="btn" onClick={() => setStep((s) => (s === 1 ? 2 : 3))}>
+                Next
               </button>
             )}
+            <button
+              id="wizard-save-btn"
+              className="btn btn--primary"
+              onClick={handleFinish}
+              disabled={saving}
+            >
+              {saving ? "Saving..." : "Save & Apply"}
+            </button>
           </div>
         </div>
       </div>

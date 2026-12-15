@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
@@ -200,6 +201,16 @@ def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
     try:
         if sys_name == "windows":
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Fast native check (~15ms, <2MB RAM) so we NEVER spawn PowerShell when League isn't running!
+            check = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq LeagueClientUx.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                creationflags=creation_flags,
+            )
+            if "LeagueClientUx.exe" not in (check.stdout or ""):
+                return None
             proc = subprocess.run(
                 [
                     "powershell",
@@ -250,9 +261,9 @@ def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
 
 def discover_lockfile_candidates(
     custom_path: str = "",
-    include_process_fallback: bool = True,
+    include_process_fallback: bool = False,
 ) -> list[LockfileInfo]:
-    """Return discovered read-only League Client connection candidates (lockfiles + optional process args)."""
+    """Return discovered read-only League Client connection candidates (disk lockfiles; optional process args)."""
     candidates: list[Path] = []
     if custom_path:
         candidates.append(Path(custom_path))
@@ -306,12 +317,9 @@ def discover_lockfile_candidates(
 
 
 def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
-    """Locate and parse the local League Client `lockfile` (read-only)."""
-    found = discover_lockfile_candidates(custom_path, include_process_fallback=False)
-    if found:
-        return found[0]
-    proc_found = discover_lockfile_candidates(custom_path, include_process_fallback=True)
-    return proc_found[0] if proc_found else None
+    """Locate and parse the local League Client `lockfile` on disk (read-only, zero subprocesses)."""
+    found = discover_lockfile_candidates(custom_path)
+    return found[0] if found else None
 
 
 _ORDERED_ROLES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
@@ -771,6 +779,7 @@ class ReadOnlyLcuClient:
             verify=False,
             timeout=2.5,
             headers={"Authorization": self.lockfile.auth_header},
+            limits=httpx.Limits(max_connections=4, max_keepalive_connections=2, keepalive_expiry=30.0),
         )
 
     async def get(self, path: str) -> Any:
@@ -792,10 +801,14 @@ DraftUpdateCallback = Callable[[DraftState, bool], Awaitable[None]]
 
 
 class LcuWatcher:
-    """Background task polling the local League Client read-only endpoints with adaptive speed."""
+    """Background task polling the local League Client read-only endpoints with adaptive CPU-friendly speed."""
 
     CHAMP_SELECT_POLL_SECONDS = 0.35
-    READY_CHECK_POLL_SECONDS = 0.75
+    READY_CHECK_POLL_SECONDS = 0.85
+    LOBBY_POLL_SECONDS = 2.5
+    IN_GAME_POLL_SECONDS = 6.0
+    OFFLINE_MAX_POLL_SECONDS = 6.0
+    PROCESS_SCAN_COOLDOWN_SECONDS = 30.0
 
     def __init__(
         self,
@@ -816,6 +829,8 @@ class LcuWatcher:
         self._last_fingerprint = ""
         self._last_turn_key = ""
         self._gameflow_meta: dict[str, Any] | None = None
+        self._last_process_scan_at: float = 0.0
+        self._offline_streak: int = 0
         self.connected = False
         self.gameflow_phase: str = "Offline"
         self.latest_live_state: DraftState = build_non_draft_state(
@@ -849,27 +864,35 @@ class LcuWatcher:
             await client.aclose()
 
     def _next_poll_delay(self) -> float:
-        """Poll rapidly (350ms) during active Champ Select so pick-order swaps feel instant."""
+        """Adaptive polling: ultra-responsive (350ms) in Champ Select, near-0% CPU in-game & idle."""
         if not self.connected:
-            return max(self.poll_interval, 2.5)
+            # Smooth backoff from 3.0s -> 6.0s when League Client is closed
+            return min(
+                self.OFFLINE_MAX_POLL_SECONDS,
+                max(self.poll_interval, 3.0) + min(self._offline_streak, 4) * 0.75,
+            )
         if self.gameflow_phase == "ChampSelect":
             return min(self.poll_interval, self.CHAMP_SELECT_POLL_SECONDS)
         if self.gameflow_phase in {"ReadyCheck", "Matchmaking"}:
             return min(self.poll_interval, self.READY_CHECK_POLL_SECONDS)
-        return self.poll_interval
+        if self.gameflow_phase in {"InProgress", "Reconnect", "PreEndOfGame"}:
+            # Player is actively in a League match — back off to 6s for zero FPS/CPU impact
+            return max(self.poll_interval, self.IN_GAME_POLL_SECONDS)
+        return max(self.poll_interval, self.LOBBY_POLL_SECONDS)
 
     async def _connect_and_get_phase(self) -> tuple[ReadOnlyLcuClient | None, Any]:
-        """Reuse the live LCU keep-alive connection when healthy; rediscover only on failure."""
+        """Reuse the live LCU keep-alive connection when healthy; rediscover cheaply on failure."""
         if self._active_client is not None:
             try:
                 raw_phase = await self._active_client.get("/lol-gameflow/v1/gameflow-phase")
+                self._offline_streak = 0
                 return self._active_client, raw_phase
             except Exception:
                 await self._reset_active_client()
 
         tried: set[tuple[int, str]] = set()
 
-        # Fast path: try primary disk lockfile first without spawning PowerShell/ps
+        # Fast path: primary disk lockfile (0 subprocesses, <0.2ms)
         primary = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
         if primary is not None:
             tried.add((primary.port, primary.password))
@@ -877,13 +900,14 @@ class LcuWatcher:
             try:
                 raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                 self._active_client = trial
+                self._offline_streak = 0
                 return trial, raw_phase
             except Exception:
                 await trial.aclose()
 
-        # Fallback path: try all remaining lockfiles & live process command-line args
-        all_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
-        for lockfile in all_candidates:
+        # Secondary disk lockfile candidates (0 subprocesses)
+        disk_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
+        for lockfile in disk_candidates:
             key = (lockfile.port, lockfile.password)
             if key in tried:
                 continue
@@ -892,10 +916,29 @@ class LcuWatcher:
             try:
                 raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                 self._active_client = trial
+                self._offline_streak = 0
                 return trial, raw_phase
             except Exception:
                 await trial.aclose()
 
+        # Throttled process-args fallback (max once every 30s) so idle Windows never spawns shells repeatedly
+        now = time.monotonic()
+        if now - self._last_process_scan_at >= self.PROCESS_SCAN_COOLDOWN_SECONDS:
+            self._last_process_scan_at = now
+            proc_info = await asyncio.to_thread(
+                _discover_from_process_args, platform.system().lower()
+            )
+            if proc_info is not None and (proc_info.port, proc_info.password) not in tried:
+                trial = ReadOnlyLcuClient(proc_info)
+                try:
+                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                    self._active_client = trial
+                    self._offline_streak = 0
+                    return trial, raw_phase
+                except Exception:
+                    await trial.aclose()
+
+        self._offline_streak = min(self._offline_streak + 1, 10)
         return None, None
 
     async def poll_once(self, emit: bool = True, force_emit: bool = False) -> DraftState:

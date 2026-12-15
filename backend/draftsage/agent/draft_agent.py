@@ -162,6 +162,7 @@ class DraftAdvisorAgent:
         self,
         draft: DraftState,
         profile: PlayerProfile,
+        enrich_live_matchups: bool = True,
     ) -> dict[str, Any]:
         """Build complete ARAM or ARAM: Mayhem context from current roll, bench pool, allies, and OP.GG."""
         is_mayhem = draft.game_mode == "aram_mayhem"
@@ -216,6 +217,7 @@ class DraftAdvisorAgent:
         aram_meta_all = await self.opgg.get_aram_meta(
             mayhem=is_mayhem,
             extra_champions=extra_tuples,
+            fetch_live=enrich_live_matchups,
         )
         aram_lookup = {m.champion_name.lower(): m for m in aram_meta_all}
         opgg_source = next(
@@ -376,7 +378,9 @@ class DraftAdvisorAgent:
         enrich_live_matchups: bool = True,
     ) -> dict[str, Any]:
         if draft.game_mode in {"aram", "aram_mayhem"}:
-            return await self._prepare_aram_context(draft, profile)
+            return await self._prepare_aram_context(
+                draft, profile, enrich_live_matchups=enrich_live_matchups
+            )
 
         role = (draft.local_role or profile.primary_role or "MIDDLE").upper()
         if role not in _ROLES:
@@ -522,8 +526,11 @@ class DraftAdvisorAgent:
             # Priority A: If you're BOT/SUP and enemy already revealed their lane partner (e.g. Enemy Support),
             # predict the top unbanned ADCs/Supports that pair best with their revealed partner via OP.GG!
             if is_bot_duo and enemy_lane_partner:
-                partner_syns: list[Any] = []
-                if enrich_live_matchups:
+                partner_syns: list[Any] = (
+                    self.opgg.get_cached_champion_synergies(enemy_lane_partner, partner_role, role)
+                    or []
+                )
+                if not partner_syns and enrich_live_matchups:
                     try:
                         partner_syns = await asyncio.wait_for(
                             self.opgg.get_champion_synergies(enemy_lane_partner, partner_role, role),
@@ -600,45 +607,65 @@ class DraftAdvisorAgent:
                 enemy_lane_status = "predicted"
                 enemy_lane_reason = predicted_lane_opponents[0]["reason"]
 
-        # 6. Dynamic Live OP.GG Counter & Duo-Synergy Enrichment (parallel, fast timeout cap!)
+        # 6. Dynamic Live OP.GG Counter & Duo-Synergy Enrichment (0ms cache seed + parallel live fetch!)
         enemy_board_weaknesses: dict[str, list[dict[str, Any]]] = {}
         enemy_board_strengths: dict[str, list[dict[str, Any]]] = {}
         predicted_enemy_weaknesses: dict[str, list[dict[str, Any]]] = {}
         predicted_enemy_strengths: dict[str, list[dict[str, Any]]] = {}
         ally_board_synergies: dict[str, list[dict[str, Any]]] = {}
 
-        # Seed from cached/offline lane stats first so we always have instant baseline data
+        # Seed from 0ms cached live OP.GG data & lane snapshots first so Stage 1 non-LLM push is instant!
+        enemy_role_by_name = {
+            info_dict["champion"].lower(): r_key
+            for r_key, info_dict in enemy_role_assignments.items()
+        }
         for enemy_name in enemy_champs:
-            e_meta = cross_role_lookup.get(enemy_name.lower())
+            erole = enemy_role_by_name.get(enemy_name.lower(), role)
+            cached_live = self.opgg.get_cached_champion_analysis(enemy_name, erole)
+            e_meta = cached_live or cross_role_lookup.get(enemy_name.lower())
             if e_meta:
                 if e_meta.weak_against:
                     enemy_board_weaknesses[enemy_name] = [
-                        w.model_dump(mode="json") for w in e_meta.weak_against[:8]
+                        w.model_dump(mode="json") for w in e_meta.weak_against[:10]
                     ]
                 if e_meta.strong_against:
                     enemy_board_strengths[enemy_name] = [
-                        s.model_dump(mode="json") for s in e_meta.strong_against[:8]
+                        s.model_dump(mode="json") for s in e_meta.strong_against[:10]
                     ]
 
         for pred in predicted_lane_opponents:
             pname = pred["champion"]
-            p_meta = cross_role_lookup.get(pname.lower())
+            cached_live = self.opgg.get_cached_champion_analysis(pname, role)
+            p_meta = cached_live or cross_role_lookup.get(pname.lower())
             if p_meta:
                 if p_meta.weak_against:
                     predicted_enemy_weaknesses[pname] = [
-                        w.model_dump(mode="json") for w in p_meta.weak_against[:8]
+                        w.model_dump(mode="json") for w in p_meta.weak_against[:10]
                     ]
                 if p_meta.strong_against:
                     predicted_enemy_strengths[pname] = [
-                        s.model_dump(mode="json") for s in p_meta.strong_against[:8]
+                        s.model_dump(mode="json") for s in p_meta.strong_against[:10]
                     ]
 
+        ally_role_by_name = {
+            info_dict["champion"].lower(): r_key
+            for r_key, info_dict in ally_role_assignments.items()
+        }
         for ally_name in ally_champs:
-            a_meta = cross_role_lookup.get(ally_name.lower())
-            if a_meta and a_meta.synergies:
-                ally_board_synergies[ally_name] = [
-                    s.model_dump(mode="json") for s in a_meta.synergies[:10]
-                ]
+            arole = ally_role_by_name.get(ally_name.lower(), "")
+            cached_syns = (
+                self.opgg.get_cached_champion_synergies(ally_name, arole, role)
+                if arole and arole != role
+                else None
+            )
+            if cached_syns:
+                ally_board_synergies[ally_name] = [s.model_dump(mode="json") for s in cached_syns[:12]]
+            else:
+                a_meta = cross_role_lookup.get(ally_name.lower())
+                if a_meta and a_meta.synergies:
+                    ally_board_synergies[ally_name] = [
+                        s.model_dump(mode="json") for s in a_meta.synergies[:10]
+                    ]
 
         # Live OP.GG MCP parallel enrichment for revealed/guessed lane opponents + ally Support/allies!
         if enrich_live_matchups:
@@ -1046,10 +1073,18 @@ class DraftAdvisorAgent:
         auto_pushed: bool = False,
         refining_with_ai: bool = False,
     ) -> DraftRecommendationResponse:
-        """Compute an instant (0-token) non-LLM recommendation using ALL draft/ARAM & OP.GG info."""
+        """Compute an instant (0-token) non-LLM recommendation using ALL draft/ARAM & OP.GG info.
+
+        When `refining_with_ai=True` (Stage 1 of two-stage push), uses 0ms cached OP.GG meta,
+        counters, duo synergies & augments so the instant recommendation lands in <30ms while
+        Stage 2 enriches fresh live OP.GG matchups and runs the LLM in the background.
+        """
         t0 = time.perf_counter()
         prep = await self._prepare_context(
-            draft, profile, turn_override=turn_override, enrich_live_matchups=True
+            draft,
+            profile,
+            turn_override=turn_override,
+            enrich_live_matchups=not refining_with_ai,
         )
         instant_result = await self._fallback_engine.generate_recommendations(
             prep["system_instruction"], "", prep["context"]
