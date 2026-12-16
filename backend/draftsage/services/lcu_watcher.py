@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -70,11 +71,15 @@ class DraftSlot(BaseModel):
     display_label: str  # "You", "Ally 1..4", "Enemy 1..5" (strictly anonymized!)
     is_self: bool = False
     assigned_role: str = ""
+    inferred_role: str = ""
+    inferred_role_reason: str = ""
     champion_id: int = 0
     champion_name: str = ""
     champion_key: str = ""
     icon_url: str = ""
     intent_champion_name: str = ""
+    banned_champion_id: int = 0
+    banned_champion_name: str = ""
     is_acting_now: bool = False
     action_type: str = ""  # "ban" | "pick" | ""
     locked_in: bool = False
@@ -85,6 +90,7 @@ class BanEntry(BaseModel):
     champion_name: str = ""
     champion_key: str = ""
     icon_url: str = ""
+    actor_cell_id: int = -1
 
 
 class BenchChampion(BaseModel):
@@ -539,6 +545,192 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return default
 
 
+def champion_role_affinity(
+    champion_name: str,
+    target_role: str,
+    ddragon: DataDragonService,
+    opgg_pr: dict[str, dict[str, float]] | None = None,
+) -> tuple[float, float]:
+    """Return `(affinity_0_to_1, raw_pick_rate)` for how strongly `champion_name` belongs to `target_role`.
+
+    Blends live OP.GG multi-role pick-rate share (72%) with Riot Data Dragon role metadata (28%),
+    falling back cleanly to Data Dragon priors when OP.GG multi-role stats are unavailable.
+    """
+    if not champion_name:
+        return (0.0, 0.0)
+    low = champion_name.strip().lower()
+    role_u = target_role.upper()
+
+    pr_map = (opgg_pr or {}).get(low, {})
+    total_pr = sum(pr_map.values())
+    raw_pr = float(pr_map.get(role_u, 0.0))
+
+    info = ddragon.get_by_name(champion_name)
+    info_roles = info.roles if info else ()
+    dd_score = 0.0
+    if role_u in info_roles:
+        idx = info_roles.index(role_u)
+        dd_score = 1.0 if idx == 0 else (0.62 if idx == 1 else 0.42)
+
+    if total_pr > 0.0:
+        opgg_share = raw_pr / total_pr
+        if info_roles:
+            return (0.72 * opgg_share + 0.28 * dd_score, raw_pr)
+        return (opgg_share, raw_pr)
+    return (dd_score, 0.0)
+
+
+def infer_team_role_assignments(
+    slots: list[DraftSlot],
+    ddragon: DataDragonService,
+    all_roles_meta: dict[str, list[Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Solve optimal joint 1-to-1 role assignments across ALL team slots using picks, hovers, AND bans.
+
+    Crucial for live LCU Ranked Champ Select where enemy `assignedPosition` is blank:
+    - Each enemy player's ban (`banned_champion_name`) provides a strong prior for their role
+      (e.g., an enemy banning Darius is likely TOP; banning Caitlyn is likely BOT).
+    - Solving all 5 slots jointly resolves flex picks (Ziggs/Lux/Aurora/Gragas/Pantheon) BOTH from
+      that player's own ban AND by elimination against other enemies' bans and locked picks.
+    - Pure picked champions never get overridden by an off-role comfort ban (e.g., Jinx banning Darius
+      still resolves to BOTTOM).
+    """
+    if not slots:
+        return {}
+
+    active_slots = slots[: len(_ORDERED_ROLES)]
+    k = len(active_slots)
+
+    needed_lows: set[str] = set()
+    for s in active_slots:
+        for nm in (s.champion_name, s.intent_champion_name, s.banned_champion_name):
+            if nm:
+                needed_lows.add(nm.strip().lower())
+
+    opgg_pr: dict[str, dict[str, float]] = {}
+    if all_roles_meta and needed_lows:
+        for role_name, stats in all_roles_meta.items():
+            r_u = role_name.upper()
+            if r_u not in _ORDERED_ROLES:
+                continue
+            for entry in stats:
+                if isinstance(entry, dict):
+                    cname = str(entry.get("champion_name", "") or "")
+                    pr = float(entry.get("pick_rate", 0.0) or 0.0)
+                else:
+                    cname = str(getattr(entry, "champion_name", "") or "")
+                    pr = float(getattr(entry, "pick_rate", 0.0) or 0.0)
+                low = cname.strip().lower()
+                if low in needed_lows and pr > 0.0:
+                    opgg_pr.setdefault(low, {})[r_u] = pr
+
+    score_matrix: list[list[float]] = []
+    meta_matrix: list[list[tuple[float, float, str]]] = []
+    for s in active_slots:
+        explicit_role = (s.assigned_role or "").upper()
+        if explicit_role not in _ORDERED_ROLES:
+            explicit_role = ""
+        picked_champ = s.champion_name or s.intent_champion_name
+        banned_champ = s.banned_champion_name
+
+        row_scores: list[float] = []
+        row_meta: list[tuple[float, float, str]] = []
+        for target_role in _ORDERED_ROLES:
+            sc = 0.0
+            if explicit_role:
+                sc += 50.0 if explicit_role == target_role else -25.0
+
+            pick_aff = 0.0
+            if picked_champ:
+                pick_aff, pick_pr = champion_role_affinity(picked_champ, target_role, ddragon, opgg_pr)
+                if pick_aff > 0.0:
+                    sc += 26.0 * pick_aff + min(pick_pr, 20.0) * 0.15
+                else:
+                    sc -= 16.0
+
+            ban_aff = 0.0
+            if banned_champ:
+                ban_aff, ban_pr = champion_role_affinity(banned_champ, target_role, ddragon, opgg_pr)
+                if ban_aff > 0.0:
+                    sc += 9.5 * ban_aff + min(ban_pr, 15.0) * 0.05
+                    if picked_champ and pick_aff >= 0.12 and ban_aff >= 0.55:
+                        sc += 3.0
+
+            row_scores.append(sc)
+            row_meta.append((pick_aff, ban_aff, explicit_role))
+        score_matrix.append(row_scores)
+        meta_matrix.append(row_meta)
+
+    best_perm: tuple[int, ...] | None = None
+    best_total = float("-inf")
+    for perm in itertools.permutations(range(len(_ORDERED_ROLES)), k):
+        total = 0.0
+        for i in range(k):
+            total += score_matrix[i][perm[i]]
+        if total > best_total:
+            best_total = total
+            best_perm = perm
+
+    if not best_perm:
+        return {}
+
+    # Identify confident slots first (explicit role, picked/hovered champ, or matching role ban)
+    confident_indices: set[int] = set()
+    for i in range(k):
+        r_idx = best_perm[i]
+        s = active_slots[i]
+        picked_champ = s.champion_name or s.intent_champion_name
+        pick_aff, ban_aff, explicit_role = meta_matrix[i][r_idx]
+        if explicit_role or picked_champ or (s.banned_champion_name and ban_aff >= 0.25):
+            confident_indices.add(i)
+
+    # Process of elimination: if 4 of 5 slots are already confident, the 5th remaining role is determined!
+    can_eliminate_last = k == len(_ORDERED_ROLES) and len(confident_indices) == k - 1
+
+    assignments: dict[str, dict[str, Any]] = {}
+    for i in range(k):
+        r_idx = best_perm[i]
+        role = _ORDERED_ROLES[r_idx]
+        s = active_slots[i]
+        picked_champ = s.champion_name or s.intent_champion_name
+        banned_champ = s.banned_champion_name
+        pick_aff, ban_aff, explicit_role = meta_matrix[i][r_idx]
+
+        if i not in confident_indices and not can_eliminate_last:
+            continue
+
+        if explicit_role == role:
+            source = "assigned"
+            reason = f"Assigned {role}"
+        elif picked_champ:
+            if banned_champ and ban_aff >= 0.35:
+                source = "inferred_pick_and_ban"
+                reason = f"Inferred {role} from {picked_champ} pick + {banned_champ} ban"
+            else:
+                source = "inferred_pick"
+                reason = f"Inferred {role} from {picked_champ} pick"
+        elif banned_champ and ban_aff >= 0.25:
+            source = "inferred_from_ban"
+            reason = f"Inferred {role} from {banned_champ} ban"
+        else:
+            source = "inferred_by_elimination"
+            reason = f"Inferred {role} by elimination (other 4 roles accounted for)"
+
+        assignments[role] = {
+            "cell_id": s.cell_id,
+            "display_label": s.display_label,
+            "champion": picked_champ,
+            "banned_champion": banned_champ,
+            "ban_role_affinity": round(ban_aff, 3),
+            "role": role,
+            "status": "locked" if s.champion_name else ("hovered" if s.intent_champion_name else "unpicked"),
+            "source": source,
+            "reason": reason,
+        }
+
+    return assignments
+
+
 def parse_champ_select_session(
     raw_session: dict[str, Any],
     ddragon: DataDragonService,
@@ -568,8 +760,11 @@ def parse_champ_select_session(
     )
     is_aram_mode = game_mode in {"aram", "aram_mayhem"}
 
-    # Flatten action groups to inspect active turns, bans/picks, and live pick-order sequence
+    # Flatten action groups to inspect active turns, bans/picks, per-cell bans, and live pick-order sequence
     active_by_cell: dict[int, tuple[str, int]] = {}
+    ban_by_cell: dict[int, int] = {}
+    my_ban_actor_by_cid: dict[int, int] = {}
+    their_ban_actor_by_cid: dict[int, int] = {}
     pick_order_rank: dict[int, tuple[int, int]] = {}
     pick_order_signature: list[tuple[int, int, str, bool, bool, int]] = []
     my_turn = False
@@ -609,10 +804,16 @@ def parse_champ_select_session(
                     turn_action_id = aid
 
             if completed and atype == "ban" and cid > 0:
+                if actor >= 0:
+                    ban_by_cell[actor] = cid
                 if actor in my_team_cells:
                     completed_my_bans.append(cid)
+                    if actor >= 0:
+                        my_ban_actor_by_cid.setdefault(cid, actor)
                 else:
                     completed_their_bans.append(cid)
+                    if actor >= 0:
+                        their_ban_actor_by_cid.setdefault(cid, actor)
 
     # Also read top-level `bans` field if populated
     bans_obj = clean.get("bans") if isinstance(clean.get("bans"), dict) else {}
@@ -623,13 +824,14 @@ def parse_champ_select_session(
         _safe_int(x, 0) for x in (bans_obj.get("theirTeamBans") or []) if _safe_int(x, 0) > 0
     ] or completed_their_bans
 
-    def _to_ban(cid: int) -> BanEntry:
+    def _to_ban(cid: int, actor_lookup: dict[int, int]) -> BanEntry:
         info = ddragon.get_by_id(cid)
         return BanEntry(
             champion_id=cid,
             champion_name=info.name if info else f"Champion {cid}",
             champion_key=info.key if info else str(cid),
             icon_url=info.icon_url if info else "",
+            actor_cell_id=actor_lookup.get(cid, -1),
         )
 
     def _to_bench(cid: int) -> BenchChampion:
@@ -657,6 +859,8 @@ def parse_champ_select_session(
 
             champ = ddragon.get_by_id(cid) if cid > 0 else None
             intent = ddragon.get_by_id(intent_id) if intent_id > 0 else None
+            ban_cid = ban_by_cell.get(cell_id, 0)
+            ban_champ = ddragon.get_by_id(ban_cid) if ban_cid > 0 else None
             acting = active_by_cell.get(cell_id)
 
             slots.append(
@@ -670,6 +874,8 @@ def parse_champ_select_session(
                     champion_key=champ.key if champ else "",
                     icon_url=champ.icon_url if champ else (intent.icon_url if intent else ""),
                     intent_champion_name=intent.name if intent else "",
+                    banned_champion_id=ban_cid,
+                    banned_champion_name=ban_champ.name if ban_champ else "",
                     is_acting_now=(is_self and is_aram_mode) or (acting is not None),
                     action_type="pick" if (is_self and is_aram_mode) else (acting[0] if acting else ""),
                     locked_in=cid > 0 and (acting is None or acting[0] != "pick"),
@@ -683,6 +889,15 @@ def parse_champ_select_session(
     my_slots = _to_slots(my_team_raw)
     their_slots = _to_slots(their_team_raw)
     bench_entries = [_to_bench(cid) for cid in dict.fromkeys(bench_ids)]
+
+    # Populate baseline ban+pick inferred roles on enemy slots immediately when Riot hides assignedPosition
+    if not is_aram_mode and any(not s.assigned_role for s in their_slots):
+        inferred_enemy = infer_team_role_assignments(their_slots, ddragon)
+        by_cell_inf = {v["cell_id"]: v for v in inferred_enemy.values()}
+        for slot in their_slots:
+            if not slot.assigned_role and slot.cell_id in by_cell_inf:
+                slot.inferred_role = by_cell_inf[slot.cell_id]["role"]
+                slot.inferred_role_reason = by_cell_inf[slot.cell_id]["reason"]
 
     raw_timer = clean.get("timer")
     timer = raw_timer if isinstance(raw_timer, dict) else {}
@@ -726,6 +941,7 @@ def parse_champ_select_session(
                     s.assigned_role,
                     s.champion_id,
                     s.intent_champion_name,
+                    s.banned_champion_id,
                     s.is_acting_now,
                     s.action_type,
                     s.locked_in,
@@ -736,8 +952,10 @@ def parse_champ_select_session(
                 (
                     s.cell_id,
                     s.assigned_role,
+                    s.inferred_role,
                     s.champion_id,
                     s.intent_champion_name,
+                    s.banned_champion_id,
                     s.is_acting_now,
                     s.action_type,
                     s.locked_in,
@@ -769,8 +987,8 @@ def parse_champ_select_session(
         time_left_ms=time_left,
         my_team=my_slots,
         their_team=their_slots,
-        my_bans=[_to_ban(cid) for cid in my_ban_ids],
-        their_bans=[_to_ban(cid) for cid in their_ban_ids],
+        my_bans=[_to_ban(cid, my_ban_actor_by_cid) for cid in my_ban_ids],
+        their_bans=[_to_ban(cid, their_ban_actor_by_cid) for cid in their_ban_ids],
         bench_enabled=bench_enabled or is_aram_mode,
         bench_champions=bench_entries,
         rerolls_remaining=rerolls_remaining,

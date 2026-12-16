@@ -107,6 +107,14 @@ class ConnectionManager:
         for ws in stale:
             self.disconnect(ws)
 
+    async def close_all(self) -> None:
+        for ws in list(self._connections):
+            try:
+                await ws.close(code=1001)
+            except Exception:
+                pass
+            self.disconnect(ws)
+
 
 class AppStateContainer:
     """Holds live services and runtime draft state."""
@@ -713,6 +721,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         def _invoke_desktop_shutdown() -> None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(state.ws_manager.close_all())
+            except RuntimeError:
+                pass
             fn = getattr(_app.state, "request_shutdown", None)
             if callable(fn):
                 try:
@@ -794,7 +807,7 @@ def create_app(
 
     @app.post("/api/updates/install")
     async def install_update() -> dict[str, Any]:
-        status = await state.updater.apply_update()
+        status = await state.updater.apply_update(wait_for_download=False)
         return status.model_dump(mode="json")
 
     @app.post("/api/updates/defer")

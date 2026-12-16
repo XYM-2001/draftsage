@@ -374,6 +374,25 @@
   letter-spacing: 0.04em;
 }
 
+.role-tag--inferred {
+  background: rgba(234, 179, 8, 0.12);
+  color: #fde047;
+  border: 1px dashed rgba(234, 179, 8, 0.4);
+}
+
+.slot-ban-clue {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(248, 113, 113, 0.25);
+  color: #fca5a5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 105px;
+}
+
 .acting-badge {
   font-size: 10px;
   font-weight: 700;

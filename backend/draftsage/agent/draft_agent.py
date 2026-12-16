@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 import logging
 import time
@@ -22,7 +21,11 @@ from draftsage.llm.schemas import (
     FailoverEvent,
 )
 from draftsage.services.ddragon import DataDragonService
-from draftsage.services.lcu_watcher import DraftState
+from draftsage.services.lcu_watcher import (
+    DraftState,
+    champion_role_affinity,
+    infer_team_role_assignments,
+)
 from draftsage.services.opgg_mcp import (
     AramAugmentInfo,
     ChampionMetaStats,
@@ -67,72 +70,17 @@ def _infer_team_role_assignments(
     slots: list[Any],
     all_roles_meta: dict[str, list[ChampionMetaStats]],
     ddragon: DataDragonService,
+    include_unpicked: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Infer optimal 1-to-1 role assignments for revealed/hovered champions on a team.
+    """Infer optimal 1-to-1 role assignments using picks, hovers, AND per-player bans.
 
     Handles live LCU sessions where enemy `assignedPosition` is blank, solving the
-    global maximum-likelihood assignment across TOP/JUNGLE/MIDDLE/BOTTOM/UTILITY.
+    joint 5-slot assignment across TOP/JUNGLE/MIDDLE/BOTTOM/UTILITY.
     """
-    revealed: list[tuple[str, str, bool]] = []
-    for s in slots:
-        cname = s.champion_name or s.intent_champion_name
-        if not cname:
-            continue
-        revealed.append((cname, (s.assigned_role or "").upper(), bool(s.champion_name)))
-    if not revealed:
-        return {}
-
-    needed_lows = {cname.lower() for cname, _, _ in revealed}
-    opgg_pr: dict[str, dict[str, float]] = {}
-    for role_name, stats in all_roles_meta.items():
-        for entry in stats:
-            low = entry.champion_name.lower()
-            if low in needed_lows:
-                opgg_pr.setdefault(low, {})[role_name] = float(entry.pick_rate)
-
-    # Pre-compute the tiny k x 5 affinity matrix once (at most 25 entries vs 5,400 calls!)
-    k = min(len(revealed), len(_ROLES))
-    aff_matrix: list[list[float]] = []
-    for i in range(k):
-        cname, explicit_role, _ = revealed[i]
-        low = cname.lower()
-        pr_map = opgg_pr.get(low, {})
-        total_pr = sum(pr_map.values()) or 1.0
-        info = ddragon.get_by_name(cname)
-        info_roles = info.roles if info else ()
-        row_scores: list[float] = []
-        for target_role in _ROLES:
-            score = 24.0 if explicit_role == target_role else 0.0
-            pr = pr_map.get(target_role)
-            if pr is not None:
-                score += 12.0 * (pr / total_pr) + min(pr, 25.0) * 0.4
-            if target_role in info_roles:
-                score += 7.0 if info_roles[0] == target_role else 4.0
-            row_scores.append(score)
-        aff_matrix.append(row_scores)
-
-    best_perm: tuple[int, ...] | None = None
-    best_score = -1.0
-    for perm in itertools.permutations(range(5), k):
-        total = 0.0
-        for i in range(k):
-            total += aff_matrix[i][perm[i]]
-        if total > best_score:
-            best_score = total
-            best_perm = perm
-
-    assignments: dict[str, dict[str, Any]] = {}
-    if best_perm:
-        for i in range(k):
-            cname, explicit_role, is_locked = revealed[i]
-            role = _ROLES[best_perm[i]]
-            assignments[role] = {
-                "champion": cname,
-                "role": role,
-                "status": "locked" if is_locked else "hovered",
-                "source": "assigned" if explicit_role == role else "inferred",
-            }
-    return assignments
+    full = infer_team_role_assignments(slots, ddragon, all_roles_meta)
+    if include_unpicked:
+        return full
+    return {role: info for role, info in full.items() if info.get("champion")}
 
 
 class DraftAdvisorAgent:
@@ -477,10 +425,18 @@ class DraftAdvisorAgent:
         }
         unavailable_low = {u.lower() for u in unavailable}
 
-        # 4. Optimal 1-to-1 Role Inference for BOTH teams (critical for live LCU where enemy roles are blank!)
-        enemy_role_assignments = _infer_team_role_assignments(draft.their_team, all_roles_meta, self.ddragon)
+        # 4. Optimal Joint 5-Slot Role Inference for BOTH teams using picks, hovers, AND per-player bans!
+        # (Critical for live LCU where enemy assignedPosition is blank: e.g., an enemy banning Darius is likely TOP!)
+        enemy_slot_inferences = _infer_team_role_assignments(
+            draft.their_team, all_roles_meta, self.ddragon, include_unpicked=True
+        )
+        enemy_role_assignments = {
+            r: v for r, v in enemy_slot_inferences.items() if v.get("champion")
+        }
         ally_non_self_slots = [s for s in draft.my_team if not s.is_self]
-        ally_role_assignments = _infer_team_role_assignments(ally_non_self_slots, all_roles_meta, self.ddragon)
+        ally_role_assignments = _infer_team_role_assignments(
+            ally_non_self_slots, all_roles_meta, self.ddragon, include_unpicked=False
+        )
 
         partner_role = _DUO_PARTNER_ROLE.get(role, "")
         is_bot_duo = role in {"BOTTOM", "UTILITY"}
@@ -491,27 +447,84 @@ class DraftAdvisorAgent:
 
         # 5. Identify direct enemy lane opponent OR intelligently GUESS their most likely pick in your lane!
         direct_enemy_entry = enemy_role_assignments.get(role)
+        inferred_role_slot = enemy_slot_inferences.get(role)
         predicted_lane_opponents: list[dict[str, Any]] = []
         enemy_lane_opponent = ""
         enemy_lane_status = "none"
         enemy_lane_reason = ""
+        enemy_lane_ban_clue: dict[str, Any] = {}
 
         if direct_enemy_entry:
             enemy_lane_opponent = direct_enemy_entry["champion"]
-            enemy_lane_status = (
-                "revealed_assigned"
-                if direct_enemy_entry.get("source") == "assigned"
-                else "revealed_inferred"
-            )
-            enemy_lane_reason = (
-                f"Enemy locked {enemy_lane_opponent} (inferred {role} lane opponent)"
-                if enemy_lane_status == "revealed_inferred"
-                else f"Enemy locked {enemy_lane_opponent} in {role}"
-            )
+            src = str(direct_enemy_entry.get("source", "") or "")
+            enemy_lane_status = "revealed_assigned" if src == "assigned" else "revealed_inferred"
+            banned_by_opp = str(direct_enemy_entry.get("banned_champion", "") or "")
+            if src == "inferred_pick_and_ban" and banned_by_opp:
+                enemy_lane_reason = (
+                    f"Enemy locked {enemy_lane_opponent} (inferred {role} via pick + {banned_by_opp} ban)"
+                )
+            elif enemy_lane_status == "revealed_inferred":
+                enemy_lane_reason = f"Enemy locked {enemy_lane_opponent} (inferred {role} lane opponent)"
+            else:
+                enemy_lane_reason = f"Enemy locked {enemy_lane_opponent} in {role}"
+            if banned_by_opp:
+                enemy_lane_ban_clue = {
+                    "slot_label": direct_enemy_entry.get("display_label", ""),
+                    "banned_champion": banned_by_opp,
+                    "inferred_role": role,
+                    "reason": direct_enemy_entry.get("reason", ""),
+                }
         else:
-            # Enemy has NOT picked your lane yet — guess their most likely pick(s)!
-            # Priority A: If you're BOT/SUP and enemy already revealed their lane partner (e.g. Enemy Support),
-            # predict the top unbanned ADCs/Supports that pair best with their revealed partner via OP.GG!
+            # Enemy has NOT picked your lane yet — combine:
+            #   Signal A: Enemy duo partner synergy (BOT <-> SUP when enemy partner is revealed)
+            #   Signal B: Enemy laner's own ban counter-clue (e.g., enemy TOP banned Malphite -> likely wants Jax/Fiora/Jayce!)
+            #   Signal C: Top unbanned meta pick-rate & win-rate threats
+            role_valid_names = {m.champion_name.lower(): m for m in full_lane_meta}
+            min_pred_pr = max(self.opgg.min_pick_rate, 1.5)
+
+            # Determine if our inferred enemy lane slot banned a champion belonging to our role
+            enemy_lane_ban = ""
+            enemy_lane_ban_per_slot = False
+            if (
+                inferred_role_slot
+                and not inferred_role_slot.get("champion")
+                and inferred_role_slot.get("banned_champion")
+                and float(inferred_role_slot.get("ban_role_affinity", 0.0) or 0.0) >= 0.35
+            ):
+                enemy_lane_ban = str(inferred_role_slot["banned_champion"])
+                enemy_lane_ban_per_slot = True
+                enemy_lane_ban_clue = {
+                    "slot_label": inferred_role_slot.get("display_label", ""),
+                    "banned_champion": enemy_lane_ban,
+                    "inferred_role": role,
+                    "reason": inferred_role_slot.get("reason", f"Banned {enemy_lane_ban} ({role})"),
+                }
+            elif not any(s.banned_champion_name for s in draft.their_team) and draft.their_bans:
+                # Flat-ban fallback ONLY when LCU session lacked per-cell ban actions
+                opgg_pr_ban: dict[str, dict[str, float]] = {}
+                for r_name, r_stats in all_roles_meta.items():
+                    for st in r_stats:
+                        opgg_pr_ban.setdefault(st.champion_name.lower(), {})[r_name.upper()] = float(st.pick_rate)
+                best_flat_ban = ""
+                best_flat_aff = 0.0
+                for b_entry in draft.their_bans:
+                    if not b_entry.champion_name:
+                        continue
+                    aff, _ = champion_role_affinity(b_entry.champion_name, role, self.ddragon, opgg_pr_ban)
+                    if aff >= 0.75 and aff > best_flat_aff:
+                        best_flat_aff = aff
+                        best_flat_ban = b_entry.champion_name
+                if best_flat_ban:
+                    enemy_lane_ban = best_flat_ban
+                    enemy_lane_ban_clue = {
+                        "slot_label": f"Enemy {role}",
+                        "banned_champion": enemy_lane_ban,
+                        "inferred_role": role,
+                        "reason": f"Enemy team banned {role} staple {enemy_lane_ban}",
+                    }
+
+            # Signal A: Duo synergy candidates (BOT <-> SUP)
+            duo_scores: dict[str, tuple[float, str, float, float, str]] = {}
             if is_bot_duo and enemy_lane_partner:
                 partner_syns: list[Any] = (
                     self.opgg.get_cached_champion_synergies(enemy_lane_partner, partner_role, role)
@@ -521,7 +534,7 @@ class DraftAdvisorAgent:
                     try:
                         partner_syns = await asyncio.wait_for(
                             self.opgg.get_champion_synergies(enemy_lane_partner, partner_role, role),
-                            timeout=1.1,
+                            timeout=1.0,
                         )
                     except Exception:
                         partner_syns = []
@@ -530,14 +543,13 @@ class DraftAdvisorAgent:
                     if p_meta:
                         partner_syns = list(p_meta.synergies)
 
-                role_valid_names = {m.champion_name.lower(): m for m in full_lane_meta}
-                for syn in partner_syns:
+                for rank_i, syn in enumerate(partner_syns[:10]):
                     cand_low = syn.ally.lower()
-                    if cand_low in unavailable_low:
+                    if cand_low in unavailable_low or cand_low in duo_scores:
                         continue
                     cm = role_valid_names.get(cand_low)
                     if cm is not None:
-                        if cm.pick_rate < max(self.opgg.min_pick_rate, 1.5):
+                        if cm.pick_rate < min_pred_pr:
                             continue
                         pred_name = cm.champion_name
                         pred_wr = cm.win_rate
@@ -551,19 +563,105 @@ class DraftAdvisorAgent:
                         pred_name = d_info.name
                         pred_wr = syn.win_rate
                         pred_pr = 4.0
-                    predicted_lane_opponents.append(
+                    duo_pts = 42.0 + max(0.0, float(syn.win_rate) - 49.0) * 2.5 - rank_i * 1.5
+                    duo_scores[cand_low] = (
+                        duo_pts,
+                        pred_name,
+                        pred_wr,
+                        pred_pr,
+                        f"High-synergy {role} pairing with enemy {enemy_lane_partner} ({syn.win_rate:.1f}% duo WR)",
+                    )
+
+            # Signal B: Ban-counter clue — players ban champions that counter the pick they want!
+            ban_clue_scores: dict[str, tuple[float, str, float, float, str]] = {}
+            if enemy_lane_ban:
+                ban_meta = self.opgg.get_cached_champion_analysis(enemy_lane_ban, role)
+                if not ban_meta and enrich_live_matchups:
+                    try:
+                        ban_meta = await asyncio.wait_for(
+                            self.opgg.get_champion_analysis(enemy_lane_ban, role),
+                            timeout=0.9,
+                        )
+                    except Exception:
+                        ban_meta = None
+                if not ban_meta:
+                    ban_meta = cross_role_lookup.get(enemy_lane_ban.lower())
+
+                ban_victim_severity: dict[str, float] = {}
+                if ban_meta and ban_meta.strong_against:
+                    for edge in ban_meta.strong_against[:10]:
+                        v_low = edge.opponent.lower()
+                        if v_low in unavailable_low:
+                            continue
+                        sev = max(1.0, abs(float(edge.delta or (edge.win_rate - 50.0))))
+                        ban_victim_severity[v_low] = max(ban_victim_severity.get(v_low, 0.0), sev)
+
+                # Reverse lookup from lane meta: champions whose weak_against lists enemy_lane_ban
+                ban_low = enemy_lane_ban.lower()
+                for m in full_lane_meta:
+                    m_low = m.champion_name.lower()
+                    if m_low in unavailable_low or m.pick_rate < min_pred_pr:
+                        continue
+                    for w_edge in m.weak_against:
+                        if w_edge.opponent.lower() == ban_low:
+                            sev = max(1.0, abs(float(w_edge.delta or (50.0 - w_edge.win_rate))))
+                            ban_victim_severity[m_low] = max(ban_victim_severity.get(m_low, 0.0), sev)
+                            break
+
+                ban_base = 30.0 if enemy_lane_ban_per_slot else 18.0
+                for v_low, sev in ban_victim_severity.items():
+                    cm = role_valid_names.get(v_low)
+                    if cm is None or cm.pick_rate < min_pred_pr:
+                        continue
+                    # Blend counter severity with mainstream pick rate so we favor realistic lane picks
+                    ban_pts = ban_base + min(sev, 6.0) * 2.8 + min(cm.pick_rate, 18.0) * 0.65 + max(0.0, cm.win_rate - 49.0) * 0.8
+                    ban_clue_scores[v_low] = (
+                        ban_pts,
+                        cm.champion_name,
+                        cm.win_rate,
+                        cm.pick_rate,
+                        f"Enemy {role} banned {enemy_lane_ban} (counters {cm.champion_name} · {cm.pick_rate:.1f}% PR)",
+                    )
+
+            # Merge Signal A (duo synergy) + Signal B (ban counter clue) so dual-confirmed picks rank #1!
+            merged_candidates: list[tuple[float, dict[str, Any]]] = []
+            for cand_low in set(duo_scores.keys()) | set(ban_clue_scores.keys()):
+                d_entry = duo_scores.get(cand_low)
+                b_entry = ban_clue_scores.get(cand_low)
+                if d_entry and b_entry:
+                    total_pts = d_entry[0] + b_entry[0] + 10.0
+                    _, pred_name, pred_wr, pred_pr, _ = d_entry
+                    reason = (
+                        f"Pairs with enemy {enemy_lane_partner} + enemy {role} banned {enemy_lane_ban} "
+                        f"(counters {pred_name})"
+                    )
+                    signal = "duo+ban"
+                elif d_entry:
+                    total_pts, pred_name, pred_wr, pred_pr, reason = d_entry
+                    signal = "duo"
+                else:
+                    assert b_entry is not None
+                    total_pts, pred_name, pred_wr, pred_pr, reason = b_entry
+                    signal = "ban"
+                merged_candidates.append(
+                    (
+                        total_pts,
                         {
                             "champion": pred_name,
                             "role": role,
                             "win_rate": pred_wr,
                             "pick_rate": pred_pr,
-                            "reason": f"High-synergy {role} pairing with enemy {enemy_lane_partner} ({syn.win_rate:.1f}% duo WR)",
-                        }
+                            "signal": signal,
+                            "reason": reason,
+                        },
                     )
-                    if len(predicted_lane_opponents) >= 3:
-                        break
+                )
 
-            # Priority B: Fill remaining predictions with highest pick-rate & win-rate unbanned meta threats in your lane
+            merged_candidates.sort(key=lambda pair: (pair[0], pair[1]["pick_rate"]), reverse=True)
+            for _, entry in merged_candidates[:3]:
+                predicted_lane_opponents.append(entry)
+
+            # Signal C: Fill remaining slots (up to 3) with top unbanned meta threats in your lane
             seen_pred = {p["champion"].lower() for p in predicted_lane_opponents}
             meta_threats = sorted(
                 [
@@ -571,7 +669,7 @@ class DraftAdvisorAgent:
                     for m in full_lane_meta
                     if m.champion_name.lower() not in unavailable_low
                     and m.champion_name.lower() not in seen_pred
-                    and m.pick_rate >= max(self.opgg.min_pick_rate, 1.5)
+                    and m.pick_rate >= min_pred_pr
                 ],
                 key=lambda m: (m.pick_rate * 0.7 + max(0.0, m.win_rate - 48.0) * 1.4, m.win_rate),
                 reverse=True,
@@ -585,6 +683,7 @@ class DraftAdvisorAgent:
                         "role": role,
                         "win_rate": m.win_rate,
                         "pick_rate": m.pick_rate,
+                        "signal": "meta",
                         "reason": f"Top unbanned {role} meta threat ({m.pick_rate:.1f}% PR · {m.win_rate:.1f}% WR)",
                     }
                 )
@@ -811,9 +910,20 @@ class DraftAdvisorAgent:
             "enemy_lane_opponent": enemy_lane_opponent,
             "enemy_lane_status": enemy_lane_status,
             "enemy_lane_reason": enemy_lane_reason,
+            "enemy_lane_ban_clue": enemy_lane_ban_clue,
             "predicted_lane_opponents": predicted_lane_opponents,
             "enemy_role_assignments": {
                 r: v["champion"] for r, v in enemy_role_assignments.items()
+            },
+            "enemy_slot_inferences": {
+                str(v["cell_id"]): {
+                    "role": r,
+                    "champion": v.get("champion", ""),
+                    "banned_champion": v.get("banned_champion", ""),
+                    "source": v.get("source", ""),
+                    "reason": v.get("reason", ""),
+                }
+                for r, v in enemy_slot_inferences.items()
             },
         }
 
@@ -1657,9 +1767,12 @@ class DraftAdvisorAgent:
             compact_lane["enemy_lane"] = (
                 f"{lane_read['enemy_lane_opponent']}({lane_read.get('enemy_lane_status', '')})"
             )
+        ban_clue = lane_read.get("enemy_lane_ban_clue") or {}
+        if isinstance(ban_clue, dict) and ban_clue.get("banned_champion"):
+            compact_lane["enemy_ban"] = str(ban_clue["banned_champion"])
         if lane_read.get("predicted_lane_opponents"):
             compact_lane["guessed_enemy"] = [
-                f"{p['champion']}({p.get('likelihood', '')})"
+                f"{p['champion']}({p.get('signal') or p.get('likelihood') or 'meta'})"
                 for p in lane_read["predicted_lane_opponents"][:3]
                 if isinstance(p, dict) and p.get("champion")
             ]

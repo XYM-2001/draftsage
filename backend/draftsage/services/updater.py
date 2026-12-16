@@ -111,7 +111,7 @@ def validate_download_url(url: str) -> bool:
     if parsed.scheme != "https":
         return False
     host = (parsed.hostname or "").lower()
-    return host in ALLOWED_DOWNLOAD_HOSTS
+    return host in ALLOWED_DOWNLOAD_HOSTS or host.endswith(".githubusercontent.com")
 
 
 def parse_sha256sums(text: str) -> dict[str, str]:
@@ -308,6 +308,7 @@ class AutoUpdater:
         self._loop_task: asyncio.Task[None] | None = None
         self._download_task: asyncio.Task[None] | None = None
         self._countdown_task: asyncio.Task[None] | None = None
+        self._apply_after_download: bool = False
 
     def set_shutdown_callback(self, cb: Callable[[], None] | None) -> None:
         self._request_shutdown = cb
@@ -528,11 +529,13 @@ class AutoUpdater:
                 await self._emit()
                 return self.status
 
-    def _schedule_download(self, auto_apply: bool) -> None:
+    def _schedule_download(self, auto_apply: bool, skip_countdown: bool = False) -> None:
+        if skip_countdown:
+            self._apply_after_download = True
         if self._download_task and not self._download_task.done():
             return
         self._download_task = asyncio.create_task(
-            self.download_update(auto_apply=auto_apply),
+            self.download_update(auto_apply=auto_apply, skip_countdown=skip_countdown),
             name="draftsage-update-download",
         )
 
@@ -550,7 +553,11 @@ class AutoUpdater:
             logger.debug("Could not fetch SHA256SUMS.txt (%s); proceeding without checksum.", exc)
             return ""
 
-    async def download_update(self, auto_apply: bool = False) -> UpdateStatus:
+    async def download_update(
+        self,
+        auto_apply: bool = False,
+        skip_countdown: bool = False,
+    ) -> UpdateStatus:
         """Stream the release installer/archive to local app storage and verify SHA-256."""
         if not self.status.update_available or not self.status.asset_url:
             await self.check_for_updates(force=True, trigger_auto_download=False)
@@ -580,8 +587,13 @@ class AutoUpdater:
                     self.status.progress_pct = 100.0
                     self.status.state = "ready_to_install"
                     await self._emit()
-                    if auto_apply:
-                        await self._maybe_start_auto_install()
+                    immediate = skip_countdown or self._apply_after_download
+                    self._apply_after_download = False
+                    if auto_apply or immediate:
+                        if immediate:
+                            await self.apply_update()
+                        else:
+                            await self._maybe_start_auto_install()
                     return self.status
                 final_path.unlink(missing_ok=True)
 
@@ -644,21 +656,41 @@ class AutoUpdater:
                 else:
                     self.status.sha256_verified = False
 
-                part_path.replace(final_path)
+                # Retry rename briefly to survive Windows Defender real-time scan locks on freshly written .exe files
+                last_replace_err: OSError | None = None
+                for attempt in range(6):
+                    try:
+                        part_path.replace(final_path)
+                        last_replace_err = None
+                        break
+                    except OSError as os_err:
+                        last_replace_err = os_err
+                        if attempt < 5:
+                            await asyncio.sleep(0.35)
+                if last_replace_err is not None:
+                    raise last_replace_err
+
                 self._downloaded_path = final_path
                 self.status.downloaded_bytes = downloaded
                 self.status.progress_pct = 100.0
                 self.status.state = "ready_to_install"
                 await self._emit()
 
-                if auto_apply:
-                    await self._maybe_start_auto_install()
+                immediate = skip_countdown or self._apply_after_download
+                self._apply_after_download = False
+                if auto_apply or immediate:
+                    if immediate:
+                        await self.apply_update()
+                    else:
+                        await self._maybe_start_auto_install()
                 return self.status
 
             except asyncio.CancelledError:
+                self._apply_after_download = False
                 part_path.unlink(missing_ok=True)
                 raise
             except Exception as exc:
+                self._apply_after_download = False
                 part_path.unlink(missing_ok=True)
                 logger.warning("Update download failed: %s", exc)
                 self.status.state = "error"
@@ -718,6 +750,7 @@ class AutoUpdater:
     async def defer_update(self) -> UpdateStatus:
         """Cancel any active auto-restart countdown for this session (user can still install manually)."""
         self._user_deferred = True
+        self._apply_after_download = False
         if self._countdown_task and not self._countdown_task.done():
             self._countdown_task.cancel()
         self._countdown_task = None
@@ -727,45 +760,80 @@ class AutoUpdater:
         await self._emit()
         return self.status
 
+    def _windows_update_log_path(self) -> Path:
+        log_dir = app_storage_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return log_dir / "updater.log"
+
+    @staticmethod
+    def _windows_popen_flags() -> int:
+        # IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS — Win32 CreateProcessW
+        # rejects that combination with WinError 87 (The parameter is incorrect).
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+
     def _spawn_windows_installer(self, installer_path: Path) -> None:
         pid = os.getpid()
         exe_str = _sanitize_cmd_path(self._exe_path)
         exe_dir_str = _sanitize_cmd_path(self._exe_path.parent)
         inst_str = _sanitize_cmd_path(installer_path)
+        log_str = _sanitize_cmd_path(self._windows_update_log_path())
+        inno_log_str = _sanitize_cmd_path(self._windows_update_log_path().with_name("inno_update.log"))
         script_path = self._updates_dir / "apply_update.cmd"
 
+        # Linear, parenthesis-free batch script (safe even for Program Files (x86) & Unicode usernames!):
+        # - chcp 65001 for UTF-8 paths
+        # - ping instead of timeout (timeout exits immediately when stdin=DEVNULL)
+        # - exact CSV PID check + fallback taskkill if WebView2 lingers
+        # - start "" /wait + /CURRENTUSER + /SP- so Inno Setup completes before DraftSage relaunches
         script = (
             "@echo off\r\n"
+            "chcp 65001 >NUL\r\n"
             "setlocal\r\n"
             f'set "TARGET_PID={pid}"\r\n'
+            f'set "EXE_PATH={exe_str}"\r\n'
+            f'set "EXE_DIR={exe_dir_str}"\r\n'
+            f'set "INST_PATH={inst_str}"\r\n'
+            f'set "UPD_LOG={log_str}"\r\n'
+            f'set "INNO_LOG={inno_log_str}"\r\n'
+            f'echo [%DATE% %TIME%] Starting DraftSage v{self.status.latest_version} installer update (PID %TARGET_PID%) > "%UPD_LOG%"\r\n'
             "set /a RETRIES=0\r\n"
             ":waitloop\r\n"
-            'tasklist /FI "PID eq %TARGET_PID%" 2>NUL | find /I "%TARGET_PID%" >NUL\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  set /a RETRIES+=1\r\n"
-            "  if %RETRIES% GEQ 25 goto runinstall\r\n"
-            "  timeout /t 1 /nobreak >NUL\r\n"
-            "  goto waitloop\r\n"
-            ")\r\n"
-            ":runinstall\r\n"
-            f'"{inst_str}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR="{exe_dir_str}"\r\n'
-            f'if exist "{exe_str}" start "" "{exe_str}"\r\n'
-            f'del /f /q "{inst_str}" >NUL 2>&1\r\n'
+            'tasklist /NH /FO CSV /FI "PID eq %TARGET_PID%" 2>NUL | findstr /C:",\\"%TARGET_PID%\\"," >NUL\r\n'
+            "if errorlevel 1 goto afterwait\r\n"
+            "set /a RETRIES+=1\r\n"
+            "if %RETRIES% GEQ 15 goto forcekill\r\n"
+            "ping -n 2 127.0.0.1 >NUL\r\n"
+            "goto waitloop\r\n"
+            ":forcekill\r\n"
+            'echo [%DATE% %TIME%] Graceful exit timed out; force-closing old PID %TARGET_PID% >> "%UPD_LOG%"\r\n'
+            "taskkill /F /T /PID %TARGET_PID% >NUL 2>&1\r\n"
+            "ping -n 3 127.0.0.1 >NUL\r\n"
+            ":afterwait\r\n"
+            "ping -n 2 127.0.0.1 >NUL\r\n"
+            'echo [%DATE% %TIME%] Running Inno Setup silently to "%EXE_DIR%" >> "%UPD_LOG%"\r\n'
+            'start "" /wait "%INST_PATH%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /SP- /DIR="%EXE_DIR%" /LOG="%INNO_LOG%"\r\n'
+            'set "INST_RC=%ERRORLEVEL%"\r\n'
+            'echo [%DATE% %TIME%] Inno Setup exited with code %INST_RC% >> "%UPD_LOG%"\r\n'
+            "ping -n 3 127.0.0.1 >NUL\r\n"
+            'if not exist "%EXE_PATH%" goto cleanup\r\n'
+            'echo [%DATE% %TIME%] Relaunching "%EXE_PATH%" >> "%UPD_LOG%"\r\n'
+            'start "" "%EXE_PATH%"\r\n'
+            ":cleanup\r\n"
+            'del /f /q "%INST_PATH%" >NUL 2>&1\r\n'
             'del /f /q "%~f0" >NUL 2>&1\r\n'
         )
         script_path.write_text(script, encoding="utf-8")
 
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
         subprocess.Popen(
-            ["cmd.exe", "/c", str(script_path)],
+            ["cmd.exe", "/d", "/c", str(script_path)],
             cwd=str(self._updates_dir),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            creationflags=creation_flags,
+            creationflags=self._windows_popen_flags(),
         )
 
     def _spawn_windows_portable(self, zip_path: Path) -> None:
@@ -784,41 +852,57 @@ class AutoUpdater:
         src_str = _sanitize_cmd_path(source_dir)
         stage_str = _sanitize_cmd_path(stage_dir)
         zip_str = _sanitize_cmd_path(zip_path)
+        log_str = _sanitize_cmd_path(self._windows_update_log_path())
         script_path = self._updates_dir / "apply_update.cmd"
 
         script = (
             "@echo off\r\n"
+            "chcp 65001 >NUL\r\n"
             "setlocal\r\n"
             f'set "TARGET_PID={pid}"\r\n'
+            f'set "EXE_PATH={exe_str}"\r\n'
+            f'set "EXE_DIR={exe_dir_str}"\r\n'
+            f'set "SRC_DIR={src_str}"\r\n'
+            f'set "STAGE_DIR={stage_str}"\r\n'
+            f'set "ZIP_PATH={zip_str}"\r\n'
+            f'set "UPD_LOG={log_str}"\r\n'
+            f'echo [%DATE% %TIME%] Starting DraftSage v{self.status.latest_version} portable update (PID %TARGET_PID%) > "%UPD_LOG%"\r\n'
             "set /a RETRIES=0\r\n"
             ":waitloop\r\n"
-            'tasklist /FI "PID eq %TARGET_PID%" 2>NUL | find /I "%TARGET_PID%" >NUL\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  set /a RETRIES+=1\r\n"
-            "  if %RETRIES% GEQ 25 goto copyfiles\r\n"
-            "  timeout /t 1 /nobreak >NUL\r\n"
-            "  goto waitloop\r\n"
-            ")\r\n"
-            ":copyfiles\r\n"
-            f'robocopy "{src_str}" "{exe_dir_str}" /E /IS /IT /R:5 /W:1 >NUL\r\n'
-            f'if exist "{exe_str}" start "" "{exe_str}"\r\n'
-            f'rmdir /s /q "{stage_str}" >NUL 2>&1\r\n'
-            f'del /f /q "{zip_str}" >NUL 2>&1\r\n'
+            'tasklist /NH /FO CSV /FI "PID eq %TARGET_PID%" 2>NUL | findstr /C:",\\"%TARGET_PID%\\"," >NUL\r\n'
+            "if errorlevel 1 goto afterwait\r\n"
+            "set /a RETRIES+=1\r\n"
+            "if %RETRIES% GEQ 15 goto forcekill\r\n"
+            "ping -n 2 127.0.0.1 >NUL\r\n"
+            "goto waitloop\r\n"
+            ":forcekill\r\n"
+            'echo [%DATE% %TIME%] Graceful exit timed out; force-closing old PID %TARGET_PID% >> "%UPD_LOG%"\r\n'
+            "taskkill /F /T /PID %TARGET_PID% >NUL 2>&1\r\n"
+            "ping -n 3 127.0.0.1 >NUL\r\n"
+            ":afterwait\r\n"
+            "ping -n 2 127.0.0.1 >NUL\r\n"
+            'robocopy "%SRC_DIR%" "%EXE_DIR%" /E /IS /IT /R:8 /W:1 >NUL\r\n'
+            'set "COPY_RC=%ERRORLEVEL%"\r\n'
+            'echo [%DATE% %TIME%] Robocopy finished with code %COPY_RC% >> "%UPD_LOG%"\r\n'
+            "ping -n 2 127.0.0.1 >NUL\r\n"
+            'if not exist "%EXE_PATH%" goto cleanup\r\n'
+            'echo [%DATE% %TIME%] Relaunching "%EXE_PATH%" >> "%UPD_LOG%"\r\n'
+            'start "" "%EXE_PATH%"\r\n'
+            ":cleanup\r\n"
+            'rmdir /s /q "%STAGE_DIR%" >NUL 2>&1\r\n'
+            'del /f /q "%ZIP_PATH%" >NUL 2>&1\r\n'
             'del /f /q "%~f0" >NUL 2>&1\r\n'
         )
         script_path.write_text(script, encoding="utf-8")
 
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
         subprocess.Popen(
-            ["cmd.exe", "/c", str(script_path)],
+            ["cmd.exe", "/d", "/c", str(script_path)],
             cwd=str(self._updates_dir),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             close_fds=True,
-            creationflags=creation_flags,
+            creationflags=self._windows_popen_flags(),
         )
 
     def _spawn_linux_tarball(self, tar_path: Path) -> None:
@@ -837,9 +921,10 @@ class AutoUpdater:
             "i=0\n"
             "while kill -0 \"$TARGET_PID\" 2>/dev/null; do\n"
             "  i=$((i + 1))\n"
-            "  [ \"$i\" -ge 25 ] && break\n"
+            "  [ \"$i\" -ge 20 ] && kill -9 \"$TARGET_PID\" 2>/dev/null && break\n"
             "  sleep 1\n"
             "done\n"
+            "sleep 1\n"
             f"cp -Rf {shlex.quote(str(source_dir))}/. {shlex.quote(str(self._exe_path.parent))}/\n"
             f"chmod +x {shlex.quote(str(self._exe_path))}\n"
             f"nohup {shlex.quote(str(self._exe_path))} >/dev/null 2>&1 &\n"
@@ -876,9 +961,10 @@ class AutoUpdater:
             "i=0\n"
             "while kill -0 \"$TARGET_PID\" 2>/dev/null; do\n"
             "  i=$((i + 1))\n"
-            "  [ \"$i\" -ge 25 ] && break\n"
+            "  [ \"$i\" -ge 20 ] && kill -9 \"$TARGET_PID\" 2>/dev/null && break\n"
             "  sleep 1\n"
             "done\n"
+            "sleep 1\n"
             f"mkdir -p {shlex.quote(str(mount_point))}\n"
             f"if hdiutil attach -nobrowse -quiet -mountpoint {shlex.quote(str(mount_point))} {shlex.quote(str(dmg_path))}; then\n"
             f"  if [ -d {shlex.quote(str(mount_point / 'DraftSage.app'))} ]; then\n"
@@ -903,12 +989,22 @@ class AutoUpdater:
             start_new_session=True,
         )
 
-    async def apply_update(self) -> UpdateStatus:
-        """Download (if needed), spawn detached OS updater, and trigger graceful app exit."""
+    async def apply_update(self, wait_for_download: bool = True) -> UpdateStatus:
+        """Download (if needed), spawn detached OS updater, and trigger graceful app exit.
+
+        When `wait_for_download=False` (used by the REST button click), if the package is not
+        downloaded yet, kicks off a background download with live WebSocket progress and applies
+        immediately once SHA-256 verification finishes (avoiding HTTP timeouts on slow networks).
+        """
+        if self.status.state == "installing":
+            return self.status
+
+        self._user_deferred = False
         if self._countdown_task and not self._countdown_task.done():
             self._countdown_task.cancel()
             self._countdown_task = None
         self.status.auto_install_countdown = 0
+        self.status.deferred_reason = ""
 
         if not self.status.can_auto_install:
             if not self.status.update_available:
@@ -922,6 +1018,10 @@ class AutoUpdater:
                 return self.status
 
         if not self._downloaded_path or not self._downloaded_path.is_file():
+            if not wait_for_download:
+                self._schedule_download(auto_apply=True, skip_countdown=True)
+                await asyncio.sleep(0)
+                return self.status
             await self.download_update(auto_apply=False)
             if self.status.state != "ready_to_install" or not self._downloaded_path:
                 return self.status

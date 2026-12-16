@@ -210,6 +210,16 @@ def launch_desktop_app(
 
             def _request_graceful_shutdown() -> None:
                 server.should_exit = True
+
+                def _failsafe_exit() -> None:
+                    time.sleep(3.5)
+                    os._exit(0)
+
+                threading.Thread(
+                    target=_failsafe_exit,
+                    name="draftsage-update-exit-watchdog",
+                    daemon=True,
+                ).start()
                 try:
                     window.destroy()
                 except Exception:
@@ -237,6 +247,16 @@ def launch_desktop_app(
     # Graceful fallback: open default browser and keep server alive until interrupted
     def _request_server_shutdown() -> None:
         server.should_exit = True
+
+        def _failsafe_exit() -> None:
+            time.sleep(3.5)
+            os._exit(0)
+
+        threading.Thread(
+            target=_failsafe_exit,
+            name="draftsage-update-exit-watchdog",
+            daemon=True,
+        ).start()
 
     fastapi_app.state.request_shutdown = _request_server_shutdown
     try:

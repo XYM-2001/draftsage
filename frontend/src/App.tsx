@@ -850,6 +850,8 @@ export default function App() {
       setUpdateStatus(st);
       if (st.state === "installing") {
         pushToast(`Installing DraftSage v${st.latest_version} — relaunching automatically...`, "success");
+      } else if (st.state === "downloading" || st.state === "verifying") {
+        pushToast(`Downloading DraftSage v${st.latest_version} — will install & relaunch automatically`, "info");
       } else if (st.error) {
         pushToast(st.error, "warn");
       }
@@ -1272,9 +1274,10 @@ export default function App() {
       {/* Non-Intrusive Auto-Update Banner (Hidden when up to date) */}
       {updateStatus &&
         !updateBannerDismissed &&
-        ["available", "downloading", "verifying", "ready_to_install", "installing"].includes(
+        (["available", "downloading", "verifying", "ready_to_install", "installing"].includes(
           updateStatus.state
-        ) && (
+        ) ||
+          (updateStatus.state === "error" && Boolean(updateStatus.error))) && (
           <div
             id="app-update-banner"
             className={`update-banner ${
@@ -1304,6 +1307,8 @@ export default function App() {
                         ? ` — restarting to update in ${updateStatus.auto_install_countdown}s`
                         : ""}
                     </span>
+                  ) : updateStatus.state === "error" ? (
+                    <span>DraftSage update needs attention</span>
                   ) : (
                     <span>DraftSage v{updateStatus.latest_version} is available</span>
                   )}
@@ -1321,10 +1326,12 @@ export default function App() {
                   </div>
                 ) : (
                   <div className="update-banner-sub">
-                    {updateStatus.deferred_reason ||
-                      (updateStatus.can_auto_install
-                        ? "Updates automatically while idle — your API keys and settings in AppData are preserved."
-                        : "Running from source — download the latest release or run git pull.")}
+                    {updateStatus.state === "error"
+                      ? updateStatus.error
+                      : updateStatus.deferred_reason ||
+                        (updateStatus.can_auto_install
+                          ? "Updates automatically while idle — your API keys and settings in AppData are preserved."
+                          : "Running from source — download the latest release or run git pull.")}
                   </div>
                 )}
               </div>
@@ -1332,7 +1339,9 @@ export default function App() {
 
             <div className="update-banner-actions">
               {updateStatus.can_auto_install &&
-                (updateStatus.state === "available" || updateStatus.state === "ready_to_install") && (
+                (updateStatus.state === "available" ||
+                  updateStatus.state === "ready_to_install" ||
+                  updateStatus.state === "error") && (
                   <button
                     id="banner-install-update-btn"
                     type="button"
@@ -1341,19 +1350,23 @@ export default function App() {
                     onClick={handleInstallUpdate}
                   >
                     <Download size={13} />
-                    {updateStatus.state === "ready_to_install" ? "Restart & Update Now" : "Download & Install"}
+                    {updateStatus.state === "ready_to_install"
+                      ? "Restart & Update Now"
+                      : updateStatus.state === "error"
+                      ? "Retry Update"
+                      : "Download & Install"}
                   </button>
                 )}
 
-              {!updateStatus.can_auto_install && updateStatus.release_url && (
+              {(!updateStatus.can_auto_install || updateStatus.state === "error") && updateStatus.release_url && (
                 <a
                   href={updateStatus.release_url}
                   target="_blank"
                   rel="noreferrer"
-                  className="btn btn--primary"
+                  className={updateStatus.can_auto_install ? "btn btn--ghost" : "btn btn--primary"}
                   style={{ padding: "5px 11px", fontSize: 12 }}
                 >
-                  <ExternalLink size={13} /> View Release
+                  <ExternalLink size={13} /> {updateStatus.state === "error" ? "Manual Download" : "View Release"}
                 </a>
               )}
 
@@ -1973,13 +1986,29 @@ export default function App() {
                                       </strong>
                                     </span>
                                   ) : laneRead.enemy_lane_opponent ? (
-                                    <span className="lane-read-chip lane-read-chip--enemy">
+                                    <span
+                                      className="lane-read-chip lane-read-chip--enemy"
+                                      title={laneRead.enemy_lane_reason || "Inferred enemy lane opponent"}
+                                    >
                                       {laneRead.enemy_lane_status === "revealed_inferred"
                                         ? `Inferred Enemy ${laneRead.my_role || recommendation.role}:`
                                         : `Enemy ${laneRead.my_role || recommendation.role}:`}{" "}
                                       <strong>{laneRead.enemy_lane_opponent}</strong>
                                     </span>
                                   ) : null}
+
+                                  {laneRead.enemy_lane_ban_clue?.banned_champion && (
+                                    <span
+                                      className="lane-read-chip"
+                                      title={
+                                        laneRead.enemy_lane_ban_clue.reason ||
+                                        `Enemy ${shortRole(laneRead.my_role)} banned ${laneRead.enemy_lane_ban_clue.banned_champion}`
+                                      }
+                                    >
+                                      Enemy {shortRole(laneRead.my_role || recommendation.role)} Ban:{" "}
+                                      <strong>{laneRead.enemy_lane_ban_clue.banned_champion}</strong>
+                                    </span>
+                                  )}
 
                                   {laneRead.ally_lane_partner && (
                                     <span className="lane-read-chip lane-read-chip--ally">
@@ -2319,6 +2348,7 @@ export default function App() {
                 isEnemyComp={true}
                 isAram={isAramMode}
                 anonymized={draft.anonymized}
+                slotInferences={laneRead?.enemy_slot_inferences}
               />
             )}
 

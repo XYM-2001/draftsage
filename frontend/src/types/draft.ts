@@ -6,11 +6,15 @@ export interface DraftSlot {
   display_label: string;
   is_self: boolean;
   assigned_role: string;
+  inferred_role?: string;
+  inferred_role_reason?: string;
   champion_id: number;
   champion_name: string;
   champion_key: string;
   icon_url: string;
   intent_champion_name: string;
+  banned_champion_id?: number;
+  banned_champion_name?: string;
   is_acting_now: boolean;
   action_type: string;
   locked_in: boolean;
@@ -21,6 +25,7 @@ export interface BanEntry {
   champion_name: string;
   champion_key: string;
   icon_url: string;
+  actor_cell_id?: number;
 }
 
 export interface BenchChampion {
@@ -125,7 +130,23 @@ export interface PredictedOpponent {
   role: string;
   win_rate: number;
   pick_rate: number;
+  signal?: string;
   reason: string;
+}
+
+export interface EnemyLaneBanClue {
+  slot_label?: string;
+  banned_champion?: string;
+  inferred_role?: string;
+  reason?: string;
+}
+
+export interface EnemySlotInference {
+  role: string;
+  champion?: string;
+  banned_champion?: string;
+  source?: string;
+  reason?: string;
 }
 
 export interface LaneMatchupRead {
@@ -139,8 +160,10 @@ export interface LaneMatchupRead {
   enemy_lane_opponent?: string;
   enemy_lane_status?: "revealed_assigned" | "revealed_inferred" | "predicted" | "none" | string;
   enemy_lane_reason?: string;
+  enemy_lane_ban_clue?: EnemyLaneBanClue;
   predicted_lane_opponents?: PredictedOpponent[];
   enemy_role_assignments?: Record<string, string>;
+  enemy_slot_inferences?: Record<string, EnemySlotInference>;
   current_champion?: string;
   bench_count?: number;
   bench_champions?: string[];

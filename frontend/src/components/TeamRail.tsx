@@ -1,6 +1,6 @@
 import { AlertTriangle, Lock, ShieldCheck } from "lucide-react";
 import { memo } from "react";
-import type { BanEntry, DraftSlot, TeamCompSummary } from "../types/draft";
+import type { BanEntry, DraftSlot, EnemySlotInference, TeamCompSummary } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
 interface TeamRailProps {
@@ -12,6 +12,7 @@ interface TeamRailProps {
   isEnemyComp?: boolean;
   isAram?: boolean;
   anonymized: boolean;
+  slotInferences?: Record<string, EnemySlotInference>;
 }
 
 const ROLE_SHORT: Record<string, string> = {
@@ -32,6 +33,7 @@ export const TeamRail = memo(function TeamRail({
   isEnemyComp = false,
   isAram = false,
   anonymized,
+  slotInferences,
 }: TeamRailProps) {
   const paddedBans: Array<BanEntry | null> = Array.from({ length: 5 }, (_, i) => bans[i] ?? null);
 
@@ -92,6 +94,12 @@ export const TeamRail = memo(function TeamRail({
           ]
             .filter(Boolean)
             .join(" ");
+          const refined = slotInferences?.[String(slot.cell_id)];
+          const resolvedInferredRole = !slot.assigned_role
+            ? refined?.role || slot.inferred_role || ""
+            : "";
+          const inferredReason =
+            refined?.reason || slot.inferred_role_reason || (resolvedInferredRole ? `Inferred ${resolvedInferredRole}` : "");
 
           return (
             <div key={slot.cell_id} className={rowClasses}>
@@ -111,10 +119,19 @@ export const TeamRail = memo(function TeamRail({
                   )}
                 </div>
                 <div className="slot-meta">
-                  {slot.assigned_role && (
+                  {slot.assigned_role ? (
                     <span className="role-tag">{ROLE_SHORT[slot.assigned_role] ?? slot.assigned_role}</span>
-                  )}
+                  ) : resolvedInferredRole ? (
+                    <span className="role-tag role-tag--inferred" title={inferredReason}>
+                      ~{ROLE_SHORT[resolvedInferredRole] ?? resolvedInferredRole}
+                    </span>
+                  ) : null}
                   <span>{slot.display_label}</span>
+                  {!isAram && slot.banned_champion_name && (
+                    <span className="slot-ban-clue" title={`${slot.display_label} banned ${slot.banned_champion_name}`}>
+                      Ban: {slot.banned_champion_name}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
