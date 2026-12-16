@@ -61,6 +61,8 @@ class LLMRouter:
         self._requests_served: dict[str, int] = {}
         self._exhausted_until: dict[str, float] = {}
         self._exhausted_reason: dict[str, str] = {}
+        self._unavailable_until: dict[str, float] = {}
+        self._unavailable_reason: dict[str, str] = {}
         self._active_provider_id: str = ""
         self._recent_failovers: list[FailoverEvent] = []
         # Semantic LRU TTL cache: key -> (expires_at, LLMCallResult, original_tokens)
@@ -84,7 +86,19 @@ class LLMRouter:
             "openai_compatible": OpenAICompatibleProvider(p["openai_compatible"], self.secrets),
             "statistical_fallback": StatisticalFallbackProvider(),
         }
+        self._unavailable_until.clear()
+        self._unavailable_reason.clear()
         self._response_cache.clear()
+
+    async def arebuild_providers(self) -> None:
+        """Rebuild providers and cleanly close replaced HTTP clients & temp directories."""
+        old_providers = list(self._providers.values())
+        self.rebuild_providers()
+        for provider in old_providers:
+            try:
+                await provider.aclose()
+            except Exception:
+                pass
 
     async def aclose(self) -> None:
         for provider in self._providers.values():
@@ -97,6 +111,8 @@ class LLMRouter:
     def register_provider(self, provider: LLMProvider) -> None:
         """Allow registering custom or mock providers (useful for plugins & unit tests)."""
         self._providers[provider.provider_id] = provider
+        self._unavailable_until.pop(provider.provider_id, None)
+        self._unavailable_reason.pop(provider.provider_id, None)
         self._response_cache.clear()
 
     def clear_response_cache(self) -> None:
@@ -106,10 +122,14 @@ class LLMRouter:
         if provider_id:
             self._exhausted_until.pop(provider_id, None)
             self._exhausted_reason.pop(provider_id, None)
+            self._unavailable_until.pop(provider_id, None)
+            self._unavailable_reason.pop(provider_id, None)
             self._session_tokens[provider_id] = 0
         else:
             self._exhausted_until.clear()
             self._exhausted_reason.clear()
+            self._unavailable_until.clear()
+            self._unavailable_reason.clear()
             self._session_tokens.clear()
             self.config.llm.simulate_antigravity_exhausted = False
         self._response_cache.clear()
@@ -131,6 +151,27 @@ class LLMRouter:
     def _mark_exhausted(self, provider_id: str, reason: str, cooldown_seconds: int = 900) -> None:
         self._exhausted_until[provider_id] = time.time() + cooldown_seconds
         self._exhausted_reason[provider_id] = reason
+
+    def _is_temporarily_unavailable(self, provider_id: str) -> bool:
+        until = self._unavailable_until.get(provider_id, 0.0)
+        if until <= time.time():
+            self._unavailable_until.pop(provider_id, None)
+            self._unavailable_reason.pop(provider_id, None)
+            return False
+        return True
+
+    def _mark_unavailable(self, provider_id: str, reason: str) -> None:
+        if provider_id == "statistical_fallback":
+            return
+        low = reason.lower()
+        if any(tok in low for tok in ("not found", "not configured", "missing", "not installed", "not signed in", "invalid api key")):
+            cooldown = 60
+        elif any(tok in low for tok in ("timed out", "timeout", "unreachable", "connection")):
+            cooldown = 30
+        else:
+            cooldown = 20
+        self._unavailable_until[provider_id] = time.time() + cooldown
+        self._unavailable_reason[provider_id] = reason
 
     def _make_cache_key(
         self,
@@ -199,6 +240,9 @@ class LLMRouter:
             elif cooldown > 0:
                 status = "exhausted"
                 reason = self._exhausted_reason.get(pid, "Quota exhausted (cooldown active).")
+            elif self._is_temporarily_unavailable(pid):
+                status = "unavailable"
+                reason = self._unavailable_reason.get(pid, "Provider temporarily unavailable.")
             else:
                 ok, msg = await provider.check_availability()
                 if not ok:
@@ -249,7 +293,11 @@ class LLMRouter:
                 return None
             if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
                 continue
-            if self._is_soft_budget_exceeded(pid) or self._is_in_cooldown(pid):
+            if (
+                self._is_soft_budget_exceeded(pid)
+                or self._is_in_cooldown(pid)
+                or self._is_temporarily_unavailable(pid)
+            ):
                 continue
             pcfg = self.config.llm.providers.get(pid)
             return pid, (pcfg.model if pcfg else "")
@@ -365,6 +413,19 @@ class LLMRouter:
                     failover_events.append(evt)
                     continue
 
+                # Fast 0ms skip for providers that recently failed availability/timeout checks
+                if self._is_temporarily_unavailable(pid):
+                    detail = self._unavailable_reason.get(pid, "Provider temporarily unavailable.")
+                    skipped_reasons.append((pid, "provider_unavailable", detail))
+                    evt = FailoverEvent(
+                        from_provider=pid,
+                        to_provider=next_pid,
+                        reason="provider_unavailable",
+                        detail=f"{detail} Routing directly to {next_pid}.",
+                    )
+                    failover_events.append(evt)
+                    continue
+
                 try:
                     result = await provider.generate_recommendations(
                         system_instruction=system_instruction,
@@ -403,6 +464,7 @@ class LLMRouter:
 
                 except ProviderUnavailableError as exc:
                     logger.info("Provider %s unavailable (%s); trying %s.", pid, exc, next_pid)
+                    self._mark_unavailable(pid, str(exc))
                     skipped_reasons.append((pid, "provider_unavailable", str(exc)))
                     evt = FailoverEvent(
                         from_provider=pid,

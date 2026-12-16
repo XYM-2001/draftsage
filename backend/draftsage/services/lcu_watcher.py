@@ -77,6 +77,7 @@ class DraftSlot(BaseModel):
     champion_name: str = ""
     champion_key: str = ""
     icon_url: str = ""
+    intent_champion_id: int = 0
     intent_champion_name: str = ""
     banned_champion_id: int = 0
     banned_champion_name: str = ""
@@ -873,6 +874,7 @@ def parse_champ_select_session(
                     champion_name=champ.name if champ else "",
                     champion_key=champ.key if champ else "",
                     icon_url=champ.icon_url if champ else (intent.icon_url if intent else ""),
+                    intent_champion_id=intent_id,
                     intent_champion_name=intent.name if intent else "",
                     banned_champion_id=ban_cid,
                     banned_champion_name=ban_champ.name if ban_champ else "",
@@ -902,6 +904,7 @@ def parse_champ_select_session(
     raw_timer = clean.get("timer")
     timer = raw_timer if isinstance(raw_timer, dict) else {}
     phase = str(timer.get("phase", "FINALIZATION" if is_aram_mode else "BAN_PICK") or "BAN_PICK")
+    phase_upper = phase.upper()
     time_left = _safe_int(
         timer.get("adjustedTimeLeftInPhase")
         if timer.get("adjustedTimeLeftInPhase") is not None
@@ -910,10 +913,21 @@ def parse_champ_select_session(
     )
     my_side: Literal["blue", "red"] = "blue" if local_cell_id < 5 else "red"
 
-    # In ARAM & ARAM: Mayhem there are no turn-by-turn actions; you can swap freely from the bench throughout Champ Select
+    # Strict turn guard:
+    # - In Draft Pick, ONLY an active ban or pick action during BAN_PICK is your turn (never PLANNING/FINALIZATION/GAME_STARTING).
+    # - In ARAM & ARAM: Mayhem there are no turn-by-turn actions; you can swap freely from the bench until GAME_STARTING.
     if is_aram_mode:
-        my_turn = True
-        turn_type = "pick"
+        if phase_upper == "GAME_STARTING":
+            my_turn = False
+            turn_type = None
+            turn_action_id = None
+        else:
+            my_turn = True
+            turn_type = "pick"
+    elif phase_upper in {"PLANNING", "FINALIZATION", "GAME_STARTING"}:
+        my_turn = False
+        turn_type = None
+        turn_action_id = None
 
     comp = compute_team_comp(my_slots, ddragon, is_enemy=False)
     enemy_comp = compute_team_comp(their_slots, ddragon, is_enemy=True)
@@ -1000,11 +1014,14 @@ def parse_champ_select_session(
     )
 
 
-def _compute_auto_push_turn_key(state: DraftState) -> str:
-    """Build a stable auto-push trigger key that fires immediately on turns, pick-order swaps,
-    or ARAM/Mayhem bench & team updates while avoiding redundant LLM spam on draft hovers.
+def _compute_auto_push_turn_key(
+    state: DraftState,
+    known_ally_intents: dict[int, int] | None = None,
+) -> str:
+    """Build a stable auto-push trigger key that fires ONLY when it is actually your turn,
+    while avoiding mid-turn LLM cancellations during simultaneous bans or hover-to-lock picks.
     """
-    if not state.is_my_turn:
+    if not state.is_my_turn or state.turn_action_type not in {"ban", "pick"}:
         return ""
     if state.game_mode in {"aram", "aram_mayhem"}:
         payload = {
@@ -1015,12 +1032,41 @@ def _compute_auto_push_turn_key(state: DraftState) -> str:
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
+    # During simultaneous Ban phase, teammates' bans must NOT repeatedly cancel & restart your in-flight ban LLM!
+    # Any newly banned champion is filtered cleanly in 0ms when the AI answer returns.
+    if state.turn_action_type == "ban":
+        ban_payload = {
+            "turn_type": "ban",
+            "turn_action_id": state.turn_action_id,
+            "local_cell_id": state.local_cell_id,
+            "local_role": state.local_role,
+        }
+        return hashlib.sha256(json.dumps(ban_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+    # During Pick phase: if an ally locks the exact champion they were ALREADY hovering when your turn began,
+    # our in-flight LLM already saw that ally champion — don't cancel it! Unexpected ally locks & enemy locks still refresh.
+    if known_ally_intents is not None:
+        my_locked_key = [
+            (s.cell_id, s.champion_id)
+            for s in state.my_team
+            if not s.is_self
+            and s.locked_in
+            and s.champion_id > 0
+            and known_ally_intents.get(s.cell_id) != s.champion_id
+        ]
+    else:
+        my_locked_key = [
+            (s.cell_id, s.champion_id)
+            for s in state.my_team
+            if not s.is_self and s.locked_in and s.champion_id > 0
+        ]
+
     payload = {
         "turn_type": state.turn_action_type,
         "turn_action_id": state.turn_action_id,
         "local_cell_id": state.local_cell_id,
         "local_role": state.local_role,
-        "my_locked": [(s.cell_id, s.champion_id) for s in state.my_team if s.locked_in],
+        "my_locked": my_locked_key,
         "their_locked": [(s.cell_id, s.champion_id) for s in state.their_team if s.locked_in],
         "my_bans": [b.champion_id for b in state.my_bans],
         "their_bans": [b.champion_id for b in state.their_bans],
@@ -1090,6 +1136,7 @@ class LcuWatcher:
         self._active_client: ReadOnlyLcuClient | None = None
         self._last_fingerprint = ""
         self._last_turn_key = ""
+        self._turn_initial_ally_intents: dict[int, int] = {}
         self._gameflow_meta: dict[str, Any] | None = None
         self._last_process_scan_at: float = 0.0
         self._offline_streak: int = 0
@@ -1212,6 +1259,7 @@ class LcuWatcher:
                 self.connected = False
                 self.gameflow_phase = "Offline"
                 self._last_turn_key = ""
+                self._turn_initial_ally_intents = {}
                 self._gameflow_meta = None
                 state = build_non_draft_state(
                     gameflow_phase="Offline",
@@ -1249,21 +1297,33 @@ class LcuWatcher:
                         queue_name=str(gf_meta.get("queue_name", "") or ""),
                     )
                     self.latest_live_state = state
-                    turn_key = _compute_auto_push_turn_key(state)
                     if not state.is_my_turn:
                         # Reset immediately so swapping away & back (or next turn) pushes instantly
                         self._last_turn_key = ""
+                        self._turn_initial_ally_intents = {}
+                        turn_key = ""
+                    else:
+                        active_intents = self._turn_initial_ally_intents if self._last_turn_key else None
+                        turn_key = _compute_auto_push_turn_key(state, active_intents)
 
-                    should_push = bool(state.is_my_turn and turn_key != self._last_turn_key)
+                    should_push = bool(state.is_my_turn and turn_key and turn_key != self._last_turn_key)
                     if emit and (force_emit or state.draft_fingerprint != self._last_fingerprint or should_push):
                         self._last_fingerprint = state.draft_fingerprint
                         if should_push:
-                            self._last_turn_key = turn_key
+                            self._turn_initial_ally_intents = {
+                                s.cell_id: (s.champion_id or s.intent_champion_id)
+                                for s in state.my_team
+                                if not s.is_self and (s.champion_id > 0 or s.intent_champion_id > 0)
+                            }
+                            self._last_turn_key = _compute_auto_push_turn_key(
+                                state, self._turn_initial_ally_intents
+                            )
                         await self.on_draft_update(state, should_push)
                     return state
 
             # Connected to League Client, but NOT currently in Champion Select (e.g. Lobby, Matchmaking, InProgress)
             self._last_turn_key = ""
+            self._turn_initial_ally_intents = {}
             self._gameflow_meta = None
             state = build_non_draft_state(
                 gameflow_phase=phase_str,
@@ -1282,6 +1342,7 @@ class LcuWatcher:
             self.connected = False
             self.gameflow_phase = "Offline"
             self._last_turn_key = ""
+            self._turn_initial_ally_intents = {}
             logger.debug("LCU poll waiting for League Client: %s", exc)
             state = build_non_draft_state(
                 gameflow_phase="Offline",

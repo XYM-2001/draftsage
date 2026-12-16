@@ -43,13 +43,47 @@ class GeminiApiProvider(LLMProvider):
     display_name = "Gemini API (Google AI Studio)"
     quota_note = (
         "Automatic fallback using official `google-genai` Interactions API "
-        "(gemini-4-hydrogen / gemini-4-neon / gemini-3.5-flash-lite). "
+        "(gemini-4-hydrogen / gemini-3.5-flash-lite / gemini-4-neon). "
         "Create a key at https://aistudio.google.com/app/api-keys."
     )
 
     def __init__(self, config: ProviderConfig, secrets: SecretStore) -> None:
         self.config = config
         self.secrets = secrets
+        self._client: Any | None = None
+        self._client_api_key: str = ""
+
+    def _get_client(self, api_key: str) -> Any:
+        """Reuse a persistent google-genai Client so HTTP/2 + TLS connections stay warm across turns."""
+        if self._client is not None and self._client_api_key == api_key:
+            return self._client
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+        from google import genai
+
+        self._client = genai.Client(api_key=api_key)
+        self._client_api_key = api_key
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        self._client = None
+        self._client_api_key = ""
+        if client is not None:
+            try:
+                aio = getattr(client, "aio", None)
+                if aio is not None and hasattr(aio, "aclose"):
+                    await aio.aclose()
+            except Exception:
+                pass
+            try:
+                if hasattr(client, "close"):
+                    client.close()
+            except Exception:
+                pass
 
     async def check_availability(self) -> tuple[bool, str]:
         if not self.secrets.has_key("GEMINI_API_KEY"):
@@ -74,30 +108,45 @@ class GeminiApiProvider(LLMProvider):
 
         model = normalize_gemini_model(self.config.model)
         schema = compact_llm_json_schema()
+        client = self._get_client(api_key)
 
-        def _invoke_sync() -> Any:
-            from google import genai
+        gen_cfg: dict[str, Any] = {
+            "thinking_level": self.config.thinking_level or "minimal",
+            "thinking_summaries": "none",
+            "max_output_tokens": 650,
+        }
+        resp_fmt: dict[str, Any] = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": schema,
+        }
 
-            client = genai.Client(api_key=api_key)
-            return client.interactions.create(
+        async def _invoke() -> Any:
+            aio = getattr(client, "aio", None)
+            aio_interactions = getattr(aio, "interactions", None) if aio is not None else None
+            if aio_interactions is not None and hasattr(aio_interactions, "create"):
+                return await aio_interactions.create(
+                    model=model,
+                    system_instruction=system_instruction,
+                    input=user_prompt,
+                    generation_config=gen_cfg,
+                    response_format=resp_fmt,
+                    store=False,
+                    timeout=self.config.timeout_seconds,
+                )
+            return await asyncio.to_thread(
+                client.interactions.create,
                 model=model,
                 system_instruction=system_instruction,
                 input=user_prompt,
-                generation_config={
-                    "thinking_level": self.config.thinking_level or "minimal",
-                    "max_output_tokens": 1100,
-                },
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": schema,
-                },
+                generation_config=gen_cfg,
+                response_format=resp_fmt,
                 store=False,
             )
 
         try:
             interaction = await asyncio.wait_for(
-                asyncio.to_thread(_invoke_sync),
+                _invoke(),
                 timeout=self.config.timeout_seconds,
             )
         except asyncio.TimeoutError as exc:

@@ -14,7 +14,7 @@
   <Identity
     Name="DraftSage.LoLTacticalAssistant"
     Publisher="CN=REPLACE_WITH_PARTNER_CENTER_PUBLISHER_ID"
-    Version="0.4.5.0"
+    Version="0.4.6.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -84,7 +84,7 @@ class OpenAICompatibleProvider(LLMProvider):
 
         body = {
             "model": self.config.model or "qwen2.5:14b",
-            "max_tokens": 1100,
+            "max_tokens": 650,
             "response_format": {"type": "json_object"},
             "messages": [
                 {

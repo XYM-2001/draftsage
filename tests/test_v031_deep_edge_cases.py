@@ -553,17 +553,14 @@ async def test_gemini_and_openai_providers_parse_fenced_json_and_wrap_malformed_
 
     # Test GeminiApiProvider markdown-fenced JSON parsing & malformed error wrapping
     class _FakeInteractions:
-        def __init__(self, text: str) -> None:
-            self._text = text
-
         def create(self, **_kw: Any) -> Any:
-            return SimpleNamespace(output_text=self._text, usage=SimpleNamespace(total_tokens=42))
+            return SimpleNamespace(output_text=_FakeClient.text_to_return, usage=SimpleNamespace(total_tokens=42))
 
     class _FakeClient:
         text_to_return = f"```json\n{valid_json}\n```"
 
         def __init__(self, **_kw: Any) -> None:
-            self.interactions = _FakeInteractions(self.text_to_return)
+            self.interactions = _FakeInteractions()
 
     import google.genai as genai_mod
 

@@ -181,7 +181,7 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
     await container._handle_lcu_update(lobby, auto_push=False)
     assert container.current_draft.source == "simulator"
 
-    # 2. Live ChampSelect PLANNING starts -> automatically takes over from Simulator & pushes 0-token preview
+    # 2. Live ChampSelect PLANNING starts -> takes over from Simulator, stays QUIET (strictly turn-only!)
     planning = lcu_watcher.parse_champ_select_session(
         _champ_select_payload(phase="PLANNING", local_cell=2, active_actor=None),
         ddragon=container.ddragon,
@@ -190,9 +190,8 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
     await container._handle_lcu_update(planning, auto_push=False)
     assert container.current_draft.source == "lcu"
     assert container.current_draft.gameflow_phase == "ChampSelect"
-    assert container.latest_recommendation is not None
-    assert container.latest_recommendation.provider_used == "instant_opgg_engine"
-    assert container.latest_recommendation.turn_type == "ban"
+    assert container.current_draft.is_my_turn is False
+    assert container.latest_recommendation is None  # Strictly no recommendations during PLANNING!
     assert len(llm_calls) == 0  # 0 LLM tokens spent during planning!
 
     # 3. Ban turn starts -> pushes instant non-LLM ban immediately, then Gemini AI answer in background
@@ -211,7 +210,7 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
     assert container.latest_recommendation.is_preliminary is False
     assert len(llm_calls) == 1
 
-    # 4. Waiting while enemy locks Sylas (517) & ally locks Jarvan IV (59) -> 0-token live preview updates
+    # 4. Waiting while enemy locks Sylas (517) & ally locks Jarvan IV (59) -> clears old ban advice, 0 pushes while waiting!
     waiting = lcu_watcher.parse_champ_select_session(
         _champ_select_payload(
             phase="BAN_PICK",
@@ -228,10 +227,8 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
         source="lcu",
     )
     await container._handle_lcu_update(waiting, auto_push=False)
-    assert container.latest_recommendation.provider_used == "instant_opgg_engine"
-    assert container.latest_recommendation.is_preliminary is False
-    assert "Sylas" in container.latest_recommendation.board_picks_considered["enemies_revealed"]
-    assert "Zed" not in [r.champion_name for r in container.latest_recommendation.recommendations]
+    assert container.latest_recommendation is None  # Strictly turn-only: cleared when your turn ends!
+    assert any(evt == "recommendation_cleared" for evt, _ in events)
     assert len(llm_calls) == 1  # Still 0 extra LLM tokens while waiting!
 
     # 5. Pick-order swap! You (cell 2) swap INTO 1st pick while action 10 is active!
@@ -258,8 +255,11 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
     assert all("Hidden" not in s.display_label for s in (*swapped_in.my_team, *swapped_in.their_team))
 
     await container._handle_lcu_update(swapped_in, auto_push=True)
+    assert container.latest_recommendation is not None
     assert container.latest_recommendation.provider_used == "instant_opgg_engine"
     assert container.latest_recommendation.is_preliminary is True
+    assert "Sylas" in container.latest_recommendation.board_picks_considered["enemies_revealed"]
+    assert "Zed" not in [r.champion_name for r in container.latest_recommendation.recommendations]
     assert container._bg_llm_task is not None
     await asyncio.wait_for(container._bg_llm_task, timeout=2.0)
     assert container.latest_recommendation.provider_used == "gemini_api"
@@ -288,8 +288,7 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
     await container._handle_lcu_update(hover_state, auto_push=False)
     assert len(llm_calls) == 2
 
-    # 7. FINALIZATION phase -> preserves final recommendation, does NOT overwrite with fresh pick suggestions
-    final_rec_before = container.latest_recommendation
+    # 7. FINALIZATION phase -> clears draft turn recommendations cleanly (no longer your ban/pick turn)
     finalization = lcu_watcher.parse_champ_select_session(
         _champ_select_payload(
             phase="FINALIZATION",
@@ -302,13 +301,13 @@ async def test_full_live_league_lifecycle_and_pick_order_swaps(tmp_path):
         source="lcu",
     )
     await container._handle_lcu_update(finalization, auto_push=False)
-    assert container.latest_recommendation is final_rec_before
+    assert container.latest_recommendation is None
+    assert any(evt == "recommendation_cleared" and p["reason"] == "FINALIZATION" for evt, p in events)
 
-    # 8. Game launches (InProgress) -> clears stale draft recommendations cleanly
+    # 8. Game launches (InProgress) -> stays cleanly cleared
     in_game = lcu_watcher.build_non_draft_state("InProgress", lcu_connected=True, default_role="MIDDLE")
     await container._handle_lcu_update(in_game, auto_push=False)
     assert container.latest_recommendation is None
-    assert any(evt == "recommendation_cleared" and p["reason"] == "InProgress" for evt, p in events)
 
     await container.shutdown()
 

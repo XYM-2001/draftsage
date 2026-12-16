@@ -26,13 +26,18 @@ interface SettingsDrawerProps {
 
 const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1", "sg2", "tw2", "vn2", "tr1"];
 const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
-const GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"];
-const ANTIGRAVITY_MODELS = [
-  "gemini-4-hydrogen-low",
-  "gemini-4-hydrogen-medium",
-  "gemini-4-hydrogen-high",
-  "gemini-4-neon-medium",
-  "gemini-4-carbon-medium",
+const GEMINI_MODELS: { id: string; label: string }[] = [
+  { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen (Fast & Balanced · Default)" },
+  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Ultra-Fast · Lowest Latency)" },
+  { id: "gemini-4-neon", label: "gemini-4-neon (Higher Reasoning)" },
+  { id: "gemini-4-carbon", label: "gemini-4-carbon (Deepest Reasoning · Slower)" },
+];
+const ANTIGRAVITY_MODELS: { id: string; label: string }[] = [
+  { id: "gemini-4-hydrogen-low", label: "gemini-4-hydrogen-low (Fastest · Default)" },
+  { id: "gemini-4-hydrogen-medium", label: "gemini-4-hydrogen-medium (Balanced)" },
+  { id: "gemini-4-hydrogen-high", label: "gemini-4-hydrogen-high (Deeper Reasoning)" },
+  { id: "gemini-4-neon-medium", label: "gemini-4-neon-medium (Higher Reasoning)" },
+  { id: "gemini-4-carbon-medium", label: "gemini-4-carbon-medium (Deepest Reasoning)" },
 ];
 
 export function SettingsDrawer({
@@ -380,8 +385,8 @@ export function SettingsDrawer({
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
                             {GEMINI_MODELS.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
+                              <option key={m.id} value={m.id}>
+                                {m.label}
                               </option>
                             ))}
                           </select>
@@ -391,8 +396,8 @@ export function SettingsDrawer({
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
                             {ANTIGRAVITY_MODELS.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
+                              <option key={m.id} value={m.id}>
+                                {m.label}
                               </option>
                             ))}
                           </select>
@@ -508,7 +513,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.4.5"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.4.6"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates

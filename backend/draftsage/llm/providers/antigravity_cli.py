@@ -61,15 +61,25 @@ class AntigravityCliProvider(LLMProvider):
         self._quota_cache_pct: float | None = None
         self._quota_cache_ts: float = 0.0
         self._schema_path: Path | None = None
+        self._scratch_dir: Path | None = None
+        self._supports_fast_flags: bool = True
+
+    def _get_scratch_dir(self) -> Path:
+        """Isolated empty working directory so `agy -p` skips workspace indexing & file discovery."""
+        if self._scratch_dir is not None and self._scratch_dir.is_dir():
+            return self._scratch_dir
+        self._scratch_dir = Path(tempfile.mkdtemp(prefix="draftsage_agy_"))
+        return self._scratch_dir
 
     def _get_schema_path(self) -> Path:
         if self._schema_path is not None and self._schema_path.is_file():
             return self._schema_path
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".json", encoding="utf-8", delete=False
-        ) as tmp:
-            json.dump(compact_llm_json_schema(), tmp, separators=(",", ":"))
-            self._schema_path = Path(tmp.name)
+        schema_file = self._get_scratch_dir() / "schema.json"
+        schema_file.write_text(
+            json.dumps(compact_llm_json_schema(), separators=(",", ":")),
+            encoding="utf-8",
+        )
+        self._schema_path = schema_file
         return self._schema_path
 
     async def aclose(self) -> None:
@@ -79,6 +89,12 @@ class AntigravityCliProvider(LLMProvider):
             except OSError:
                 pass
             self._schema_path = None
+        if self._scratch_dir is not None:
+            try:
+                shutil.rmtree(self._scratch_dir, ignore_errors=True)
+            except OSError:
+                pass
+            self._scratch_dir = None
 
     def _binary_path(self) -> str | None:
         return shutil.which(self.config.cli_binary or "agy")
@@ -88,10 +104,22 @@ class AntigravityCliProvider(LLMProvider):
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         return {"creationflags": creation_flags} if creation_flags else {}
 
+    def _resolve_effort_flag(self) -> str:
+        """Map config/model into the lightest supported Antigravity CLI `--effort` level."""
+        model_l = (self.config.model or "").lower()
+        if model_l.endswith("-high"):
+            return "high"
+        if model_l.endswith("-medium"):
+            return "medium"
+        level = (self.config.thinking_level or "minimal").lower()
+        if level in {"medium", "high"}:
+            return level
+        return "low"
+
     async def _check_remaining_quota_pct(self, binary: str, force: bool = False) -> float | None:
-        """Query `agy usage --json` (cached 30s) to check remaining Antigravity quota."""
+        """Query `agy usage --json` (cached 120s) to check remaining Antigravity quota."""
         now = time.monotonic()
-        if not force and (now - self._quota_cache_ts) < 30.0:
+        if not force and (now - self._quota_cache_ts) < 120.0:
             return self._quota_cache_pct
 
         result_pct: float | None = None
@@ -100,12 +128,13 @@ class AntigravityCliProvider(LLMProvider):
                 binary,
                 "usage",
                 "--json",
+                cwd=str(self._get_scratch_dir()),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **self._subprocess_kwargs(),
             )
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
             except asyncio.TimeoutError:
                 try:
                     proc.kill()
@@ -158,6 +187,64 @@ class AntigravityCliProvider(LLMProvider):
             return (True, f"Ready (`agy` found, ~{remaining:.0f}% quota remaining).")
         return (True, f"Ready (`agy` found at {binary}).")
 
+    def _build_cmd(
+        self,
+        binary: str,
+        combined_prompt: str,
+        schema_path: Path,
+        effective_timeout: float,
+        use_fast_flags: bool,
+    ) -> list[str]:
+        cmd = [
+            binary,
+            "-p",
+            combined_prompt,
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(schema_path),
+            "--print-timeout",
+            f"{int(effective_timeout)}s",
+        ]
+        if self.config.model:
+            cmd.extend(["--model", self.config.model])
+        if use_fast_flags:
+            cmd.extend(["--effort", self._resolve_effort_flag(), "--disable-slash-commands"])
+        return cmd
+
+    async def _run_cli(
+        self,
+        cmd: list[str],
+        effective_timeout: float,
+    ) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(self._get_scratch_dir()),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **self._subprocess_kwargs(),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=effective_timeout + 3.0,
+            )
+        except asyncio.TimeoutError as exc:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+            raise ProviderUnavailableError(
+                f"Antigravity CLI timed out after {int(effective_timeout)}s."
+            ) from exc
+
+        return (
+            proc.returncode or 0,
+            stdout_b.decode("utf-8", errors="ignore").strip(),
+            stderr_b.decode("utf-8", errors="ignore").strip(),
+        )
+
     async def generate_recommendations(
         self,
         system_instruction: str,
@@ -185,45 +272,28 @@ class AntigravityCliProvider(LLMProvider):
         schema_path = self._get_schema_path()
         combined_prompt = f"{system_instruction}\nReturn JSON only.\n{user_prompt}"
 
-        cmd = [
-            binary,
-            "-p",
-            combined_prompt,
-            "--output-format",
-            "json",
-            "--json-schema",
-            str(schema_path),
-            "--mode",
-            "plan",
-            "--print-timeout",
-            f"{int(effective_timeout)}s",
-        ]
-        if self.config.model:
-            cmd.extend(["--model", self.config.model])
+        use_fast = self._supports_fast_flags
+        cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, use_fast)
+        rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout)
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **self._subprocess_kwargs(),
-        )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=effective_timeout + 5.0,
+        # Graceful fallback if an older local `agy` binary does not recognize --effort or --disable-slash-commands
+        if (
+            use_fast
+            and rc != 0
+            and any(
+                tok in stderr_text.lower()
+                for tok in (
+                    "unknown flag",
+                    "unknown option",
+                    "flag provided but not defined",
+                    "unrecognized",
+                    "unexpected argument",
+                )
             )
-        except asyncio.TimeoutError as exc:
-            try:
-                proc.kill()
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
-            raise ProviderUnavailableError(
-                f"Antigravity CLI timed out after {int(effective_timeout)}s."
-            ) from exc
-
-        stdout_text = stdout_b.decode("utf-8", errors="ignore").strip()
-        stderr_text = stderr_b.decode("utf-8", errors="ignore").strip()
+        ):
+            self._supports_fast_flags = False
+            cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, False)
+            rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout)
 
         envelope: dict[str, Any] = {}
         if stdout_text:
@@ -237,13 +307,13 @@ class AntigravityCliProvider(LLMProvider):
         status = str(envelope.get("status", "")).upper()
         error_msg = str(envelope.get("error", "") or stderr_text)
 
-        if proc.returncode != 0 or (status and status != "SUCCESS"):
+        if rc != 0 or (status and status != "SUCCESS"):
             if looks_like_quota_error(error_msg):
                 self._quota_cache_pct = 0.0
                 self._quota_cache_ts = time.monotonic()
                 raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {error_msg}")
             raise ProviderUnavailableError(
-                f"Antigravity CLI failed (exit={proc.returncode}, status={status}): {error_msg}"
+                f"Antigravity CLI failed (exit={rc}, status={status}): {error_msg}"
             )
 
         structured = envelope.get("structured_output")
@@ -276,9 +346,6 @@ class AntigravityCliProvider(LLMProvider):
         )
         if usage.total_tokens == 0:
             usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens
-
-        # Invalidate quota cache after a live call so next check reflects updated usage
-        self._quota_cache_ts = 0.0
 
         return LLMCallResult(
             payload=payload,

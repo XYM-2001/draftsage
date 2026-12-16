@@ -180,6 +180,8 @@ class AppStateContainer:
         self._recommend_lock = asyncio.Lock()
         self._bg_llm_task: asyncio.Task[None] | None = None
         self._mayhem_prewarm_task: asyncio.Task[None] | None = None
+        self._matchup_prewarm_task: asyncio.Task[None] | None = None
+        self._last_matchup_prewarm_key: str = ""
         self._live_sync_task: asyncio.Task[None] | None = None
         self._rec_generation: int = 0
 
@@ -243,6 +245,43 @@ class AppStateContainer:
             await self.opgg.get_all_roles_meta()
         except Exception as exc:
             logger.debug("Background OP.GG prewarm skipped: %s", exc)
+
+    def _schedule_matchup_prewarm(self, draft: DraftState) -> None:
+        """Silently warm OP.GG counters/synergies for revealed picks & bans while waiting for your turn."""
+        if draft.game_mode != "draft":
+            return
+        prewarm_sig = json.dumps(
+            {
+                "role": draft.local_role,
+                "their_picks": sorted(
+                    (s.cell_id, s.champion_id, s.banned_champion_id)
+                    for s in draft.their_team
+                    if s.champion_id > 0 or s.banned_champion_id > 0
+                ),
+                "my_picks": sorted(
+                    (s.cell_id, s.champion_id or s.intent_champion_id)
+                    for s in draft.my_team
+                    if not s.is_self and (s.champion_id > 0 or s.intent_champion_id > 0)
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        if prewarm_sig == self._last_matchup_prewarm_key:
+            return
+        self._last_matchup_prewarm_key = prewarm_sig
+        existing = getattr(self, "_matchup_prewarm_task", None)
+        if existing and not existing.done():
+            return
+        snapshot = draft.model_copy(deep=True)
+
+        async def _run() -> None:
+            try:
+                await self.agent.prewarm_draft_matchups(snapshot)
+            except Exception as exc:
+                logger.debug("Background draft matchup prewarm skipped: %s", exc)
+
+        self._matchup_prewarm_task = asyncio.create_task(_run(), name="draftsage-matchup-prewarm")
 
     def _schedule_mayhem_prewarm(self, champion_name: str) -> None:
         if not champion_name:
@@ -379,6 +418,7 @@ class AppStateContainer:
         for task in (
             getattr(self, "_prewarm_task", None),
             getattr(self, "_mayhem_prewarm_task", None),
+            getattr(self, "_matchup_prewarm_task", None),
         ):
             if task and not task.done():
                 task.cancel()
@@ -435,6 +475,18 @@ class AppStateContainer:
                 auto_pushed=auto_pushed,
             )
             # Drop stale AI answers if a newer draft turn, swap, or manual Analyze superseded this run
+            if gen != self._rec_generation:
+                return
+            # Strict turn-only guard: never broadcast an auto-pushed AI answer after your turn has ended
+            if auto_pushed and (
+                (self.current_draft.source == "lcu" and self.current_draft.gameflow_phase != "ChampSelect")
+                or not self.current_draft.is_my_turn
+            ):
+                return
+            # Re-sanitize against any simultaneous teammate bans/picks that landed while LLM was running
+            ai_rec = await self.agent.sanitize_live_unavailable(
+                ai_rec, self.current_draft, profile
+            )
             if gen != self._rec_generation:
                 return
             self.latest_recommendation = ai_rec
@@ -533,25 +585,31 @@ class AppStateContainer:
                 await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
 
         if not entering_champ_select:
+            self._last_matchup_prewarm_key = ""
             if not self.is_match_busy():
                 await self.updater.on_match_idle()
             return
 
-        if auto_push and self.config.notifications.auto_push_on_turn:
-            # Active turn or pick-order swap into turn: push instant non-LLM now, run LLM in background!
+        # Silently pre-warm OP.GG matchups/synergies for revealed picks & bans (0 recommendations pushed, 0 LLM tokens)
+        self._schedule_matchup_prewarm(draft)
+
+        if (
+            auto_push
+            and draft.is_my_turn
+            and draft.turn_action_type in {"ban", "pick"}
+            and self.config.notifications.auto_push_on_turn
+        ):
+            # Active Ban/Pick turn (or pick-order swap into turn): push instant non-LLM now, run LLM in background!
             await self.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
         elif not draft.is_my_turn:
-            if draft.phase.upper() == "FINALIZATION":
-                # All picks are locked (rune/summoner/trade phase) — stop any lingering AI run
-                self._cancel_background_llm()
-                return
-            # Waiting for turn in Champ Select: cancel any old turn LLM and push instant 0-token preview!
-            turn_preview = "ban" if draft.phase.upper() == "PLANNING" else "pick"
-            await self.push_instant_then_background_llm(
-                turn_override=turn_preview,
-                auto_pushed=False,
-                run_llm=False,
-            )
+            # Strictly only give recommendations when it is actually the user's turn to Ban or Pick
+            self._cancel_background_llm()
+            if self.latest_recommendation is not None:
+                self.latest_recommendation = None
+                await self.ws_manager.broadcast(
+                    "recommendation_cleared",
+                    {"reason": draft.phase or "waiting_for_turn"},
+                )
 
     async def _handle_draft_update(
         self,
@@ -565,15 +623,18 @@ class AppStateContainer:
             self._record_champ_select_context(draft)
         await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
 
-        if auto_push and self.config.notifications.auto_push_on_turn:
+        if auto_push and draft.is_my_turn and self.config.notifications.auto_push_on_turn:
             try:
                 # Always push instant non-LLM recommendation first (<30ms), then run LLM in background!
                 await self.push_instant_then_background_llm(
                     auto_pushed=True,
-                    run_llm=draft.is_my_turn,
+                    run_llm=True,
                 )
             except Exception as exc:
                 logger.exception("Auto-pushed recommendation failed: %s", exc)
+        elif draft.source == "lcu" and not draft.is_my_turn and self.latest_recommendation is not None:
+            self.latest_recommendation = None
+            await self.ws_manager.broadcast("recommendation_cleared", {"reason": "waiting_for_turn"})
         elif had_bg:
             await self.ws_manager.broadcast("ai_refinement_stopped", {"reason": "superseded"})
 
@@ -891,7 +952,7 @@ def create_app(
             await state.lcu_watcher._reset_active_client()
         state.lcu_watcher.default_role = state.config.riot.preferred_role
         state.router.config = state.config
-        state.router.rebuild_providers()
+        await state.router.arebuild_providers()
 
         # Immediately clear prior cooldowns whenever the user enters a new API key or changes provider setup
         if "GEMINI_API_KEY" in saved_secrets:
@@ -905,6 +966,8 @@ def create_app(
             for pid in state.config.llm.provider_order:
                 state.router._exhausted_until.pop(pid, None)
                 state.router._exhausted_reason.pop(pid, None)
+                state.router._unavailable_until.pop(pid, None)
+                state.router._unavailable_reason.pop(pid, None)
 
         if req.persist:
             try:
@@ -1011,15 +1074,29 @@ def create_app(
         live_state = await state.lcu_watcher.poll_once(emit=False)
         state.lcu_watcher._last_fingerprint = live_state.draft_fingerprint
         state.current_draft = live_state
-        if live_state.gameflow_phase != "ChampSelect":
+        is_active_turn = (
+            live_state.gameflow_phase == "ChampSelect"
+            and live_state.is_my_turn
+            and live_state.turn_action_type in {"ban", "pick"}
+        )
+        if not is_active_turn:
             state.latest_recommendation = None
-            await state.ws_manager.broadcast("recommendation_cleared", {"reason": live_state.gameflow_phase})
+            await state.ws_manager.broadcast(
+                "recommendation_cleared",
+                {
+                    "reason": live_state.gameflow_phase
+                    if live_state.gameflow_phase != "ChampSelect"
+                    else (live_state.phase or "waiting_for_turn")
+                },
+            )
         await state.ws_manager.broadcast("draft_state", live_state.model_dump(mode="json"))
         if live_state.gameflow_phase == "ChampSelect":
-            await state.push_instant_then_background_llm(
-                auto_pushed=live_state.is_my_turn,
-                run_llm=live_state.is_my_turn,
-            )
+            state._schedule_matchup_prewarm(live_state)
+            if is_active_turn:
+                await state.push_instant_then_background_llm(
+                    auto_pushed=True,
+                    run_llm=True,
+                )
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
@@ -1063,8 +1140,11 @@ def create_app(
             await state.ws_manager.broadcast(
                 "player_profile", state.current_profile.model_dump(mode="json")
             )
-        in_active_draft = draft.source == "simulator" or draft.gameflow_phase == "ChampSelect"
-        await state._handle_draft_update(draft, auto_push=(req.auto_recommend and in_active_draft))
+        in_active_turn = (
+            (draft.source == "simulator" and draft.is_my_turn)
+            or (draft.gameflow_phase == "ChampSelect" and draft.is_my_turn)
+        )
+        await state._handle_draft_update(draft, auto_push=(req.auto_recommend and in_active_turn))
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")

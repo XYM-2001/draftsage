@@ -240,6 +240,8 @@ export default function App() {
   const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
   const navReqIdRef = useRef<number>(0);
+  const prevChampSelectRef = useRef<boolean>(false);
+  const prevMyTurnRef = useRef<boolean>(false);
 
   useEffect(() => {
     soundRef.current = soundEnabled;
@@ -362,6 +364,10 @@ export default function App() {
         setProviders(data.providers);
         setProfile(data.player_profile);
         setDraft(data.draft_state);
+        const initLiveCS =
+          data.draft_state.source === "lcu" && data.draft_state.gameflow_phase === "ChampSelect";
+        prevChampSelectRef.current = initLiveCS;
+        prevMyTurnRef.current = initLiveCS && Boolean(data.draft_state.is_my_turn);
         setMetaRole(data.config.riot.preferred_role || "MIDDLE");
         if (data.live_game) {
           setLiveGame(data.live_game);
@@ -381,12 +387,15 @@ export default function App() {
         setDesktopNotifsEnabled(data.config.notifications.browser_notifications);
         if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
 
-        if (data.latest_recommendation) {
+        if (data.latest_recommendation && (!initLiveCS || data.draft_state.is_my_turn)) {
           if (isAgenticRecommendation(data.latest_recommendation)) {
             lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
           }
           setRecommendation(data.latest_recommendation);
-        } else if (data.draft_state.is_my_turn) {
+        } else if (
+          data.draft_state.is_my_turn &&
+          (data.draft_state.turn_action_type === "ban" || data.draft_state.turn_action_type === "pick")
+        ) {
           setLoadingRec(true);
           try {
             const rec = await api.recommend();
@@ -503,15 +512,31 @@ export default function App() {
               setDraft(nextDraft);
               const selfChamp = nextDraft.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
               if (selfChamp) setSuggestedMayhemChamp(selfChamp);
-              if (nextDraft.source === "lcu" && nextDraft.gameflow_phase === "ChampSelect") {
+              const isLiveChampSelect =
+                nextDraft.source === "lcu" && nextDraft.gameflow_phase === "ChampSelect";
+              const isMyTurnNow = isLiveChampSelect && Boolean(nextDraft.is_my_turn);
+              // Only auto-switch to Live Draft / Advice when entering Champ Select OR when your Ban/Pick turn newly begins
+              if (
+                (isLiveChampSelect && !prevChampSelectRef.current) ||
+                (isMyTurnNow && !prevMyTurnRef.current)
+              ) {
                 setAppView("draft");
                 setCenterTab("advice");
               }
-              setRecommendation((prev) =>
-                prev && prev.game_mode && nextDraft.game_mode && prev.game_mode !== nextDraft.game_mode
-                  ? null
-                  : prev
-              );
+              prevChampSelectRef.current = isLiveChampSelect;
+              prevMyTurnRef.current = isMyTurnNow;
+              if (isLiveChampSelect && !nextDraft.is_my_turn) {
+                setRecommendation(null);
+                setLoadingRec(false);
+                setRefiningAi(false);
+                clearAiPushNotice();
+              } else {
+                setRecommendation((prev) =>
+                  prev && prev.game_mode && nextDraft.game_mode && prev.game_mode !== nextDraft.game_mode
+                    ? null
+                    : prev
+                );
+              }
               break;
             }
             case "live_game_state": {
@@ -795,7 +820,7 @@ export default function App() {
         prevOpgg.ranking_priority !== res.config.opgg.ranking_priority ||
         prevOpgg.min_pick_rate !== res.config.opgg.min_pick_rate ||
         prevOpgg.tier !== res.config.opgg.tier);
-    if (opggChanged && inActiveDraft) {
+    if (opggChanged && inActiveDraft && draft?.is_my_turn) {
       void handleRefreshAdvice();
     }
   };
@@ -914,15 +939,9 @@ export default function App() {
         setSettingsOpen(true);
       } else if (appView !== "draft") {
         return;
-      } else if ((e.key === "r" || e.key === "R") && inActiveDraft) {
+      } else if ((e.key === "r" || e.key === "R") && inActiveDraft && draft?.is_my_turn) {
         e.preventDefault();
         handleRefreshAdvice();
-      } else if ((e.key === "b" || e.key === "B") && inActiveDraft && !isAramMode) {
-        e.preventDefault();
-        handleRefreshAdvice("ban");
-      } else if ((e.key === "p" || e.key === "P") && inActiveDraft && !isAramMode) {
-        e.preventDefault();
-        handleRefreshAdvice("pick");
       } else if (["1", "2", "3", "4"].includes(e.key) && filteredRecommendations.length > 0) {
         const idx = Number(e.key) - 1;
         const targetRec = filteredRecommendations[idx];
@@ -934,7 +953,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [appView, inActiveDraft, isAramMode, filteredRecommendations, handleRefreshAdvice, copyChampionName]);
+  }, [appView, inActiveDraft, draft?.is_my_turn, filteredRecommendations, handleRefreshAdvice, copyChampionName]);
 
   const activeProvider = useMemo(
     () =>
@@ -1694,7 +1713,11 @@ export default function App() {
                         ? `${benchChampions.length} ON BENCH · AUTO-PUSH ARMED`
                         : draft?.is_my_turn
                         ? "AUTO-PUSH ARMED"
-                        : "SCOUTING ALL 10 PICKS"}
+                        : draft?.phase === "PLANNING"
+                        ? "DECLARE INTENT · STANDING BY"
+                        : draft?.phase === "FINALIZATION"
+                        ? "ALL PICKS LOCKED"
+                        : "WAITING FOR TURN · PRE-WARMING OP.GG"}
                     </span>
                     {draft?.is_my_turn && secondsLeft > 0 && (
                       <>
@@ -1714,33 +1737,17 @@ export default function App() {
                       ? draft.turn_action_type === "ban"
                         ? "Your Turn to Ban — Highest-WR Threats & Pool Protectors"
                         : "Your Turn to Pick — Lane Counters, Duo Synergy & Top OP.GG WR"
-                      : "Waiting for Draft Turn — Pre-Analyzing All Picks"}
+                      : draft?.phase === "PLANNING"
+                      ? "Declare Intent Phase — Standing By for Your Ban Turn"
+                      : draft?.phase === "FINALIZATION"
+                      ? "All Picks Locked — Finalize Runes & Summoner Spells"
+                      : draft?.phase === "GAME_STARTING"
+                      ? "Match Starting — Entering Loading Screen"
+                      : "Waiting for Your Turn — Standing By"}
                   </h2>
                 </div>
 
                 <div className="turn-actions">
-                  {!isAramMode && (
-                    <>
-                      <button
-                        id="analyze-ban-btn"
-                        className={`btn btn--ghost ${recommendation?.turn_type === "ban" ? "btn--active-mode" : ""}`}
-                        onClick={() => handleRefreshAdvice("ban")}
-                        disabled={loadingRec}
-                        title="Preview Ban recommendations (Shortcut: B)"
-                      >
-                        Ban Options
-                      </button>
-                      <button
-                        id="analyze-pick-btn"
-                        className={`btn btn--ghost ${recommendation?.turn_type === "pick" ? "btn--active-mode" : ""}`}
-                        onClick={() => handleRefreshAdvice("pick")}
-                        disabled={loadingRec}
-                        title="Preview Pick recommendations (Shortcut: P)"
-                      >
-                        Pick Options
-                      </button>
-                    </>
-                  )}
                   {isMayhemMode && (
                     <button
                       id="mayhem-open-ingame-shortcut"
@@ -1752,15 +1759,17 @@ export default function App() {
                       <Sparkles size={13} /> In-Game Augments
                     </button>
                   )}
-                  <button
-                    id="refresh-advice-btn"
-                    className="btn btn--primary"
-                    onClick={() => handleRefreshAdvice()}
-                    disabled={loadingRec}
-                    title="Re-analyze current lobby (Shortcut: R)"
-                  >
-                    <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Analyze"}
-                  </button>
+                  {draft?.is_my_turn && (
+                    <button
+                      id="refresh-advice-btn"
+                      className="btn btn--primary"
+                      onClick={() => handleRefreshAdvice()}
+                      disabled={loadingRec}
+                      title="Re-analyze your current Ban or Pick turn (Shortcut: R)"
+                    >
+                      <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Re-Analyze"}
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1828,9 +1837,11 @@ export default function App() {
                     <Sparkles size={13} />
                     {isAramMode
                       ? `${modeLabel} Pool Rankings (Keep vs Bench)`
-                      : recommendation?.turn_type === "ban"
-                      ? "Recommended Bans (4 Options)"
-                      : "Recommended Picks (4 Options)"}
+                      : draft?.is_my_turn
+                      ? (recommendation?.turn_type ?? draft.turn_action_type) === "ban"
+                        ? "Recommended Bans"
+                        : "Recommended Picks"
+                      : "Turn Advice (Waiting)"}
                   </button>
                   <button
                     id="tab-opgg-meta"
@@ -2300,8 +2311,22 @@ export default function App() {
                       })}
                     </div>
                   ) : (
-                    <div className="empty-state">
-                      <p>Standing by for Champion Select turn — recommendations will push automatically.</p>
+                    <div className="empty-state" style={{ display: "grid", gap: 10, justifyItems: "center" }}>
+                      <p style={{ margin: 0, maxWidth: 520 }}>
+                        {draft?.phase === "PLANNING"
+                          ? "Declare Intent phase — DraftSage only pushes recommendations when it's your active turn to Ban or Pick."
+                          : draft?.phase === "FINALIZATION" || draft?.phase === "GAME_STARTING"
+                          ? "Draft complete — all champions are locked in. Finalize your runes and summoner spells!"
+                          : "Not your turn yet — DraftSage only pushes recommendations when it's your active turn to Ban or Pick. Pre-warming OP.GG matchups in the background so your advice arrives instantly."}
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn--ghost"
+                        style={{ padding: "5px 11px", fontSize: 12 }}
+                        onClick={() => setCenterTab("opgg_meta")}
+                      >
+                        <TrendingUp size={13} /> Browse OP.GG Win-Rate Meta While Waiting
+                      </button>
                     </div>
                   )}
 
@@ -2311,12 +2336,9 @@ export default function App() {
                     <span>
                       <kbd>1</kbd>–<kbd>4</kbd> Copy champion
                     </span>
-                    <span>
-                      <kbd>R</kbd> Analyze
-                    </span>
-                    {!isAramMode && (
+                    {draft?.is_my_turn && (
                       <span>
-                        <kbd>B</kbd>/<kbd>P</kbd> Ban/Pick
+                        <kbd>R</kbd> Re-Analyze
                       </span>
                     )}
                     <span>

@@ -1321,7 +1321,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.4.5"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.4.6"},
                 },
             )
 
@@ -1377,7 +1377,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.4.5",
+                "client_app": "DraftSage/0.4.6",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1460,7 +1460,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.4.5",
+                        "client_app": "DraftSage/0.4.6",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1719,7 +1719,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.4.5",
+            "client_app": "DraftSage/0.4.6",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1777,7 +1777,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.5",
+                        "client_app": "DraftSage/0.4.6",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -1828,15 +1828,20 @@ class OpggMcpClient:
             except Exception as exc:
                 logger.debug("OP.GG synergy fetch fallback for %s (%s->%s): %s", champion_name, norm_my, norm_target, exc)
 
-        # Fallback to curated offline synergy edges for this champion
+        # Fallback to curated offline synergy edges for this champion (cached briefly to avoid repeat waits)
+        fallback_edges: list[SynergyEdge] = []
         for r_list in _OFFLINE_META.values():
             for row in r_list:
                 if row["champion_name"].lower() == champion_name.lower():
-                    return [
+                    fallback_edges = [
                         SynergyEdge(ally=a, win_rate=w, synergy_delta=d)
                         for a, w, d in row.get("synergies", [])
                     ]
-        return []
+                    break
+            if fallback_edges:
+                break
+        self._cache_put(self._mem_synergies, mem_key, (now + 180.0, fallback_edges))
+        return list(fallback_edges)
 
     async def get_champion_mayhem_augments(
         self,
@@ -1932,7 +1937,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.4.5",
+                        "client_app": "DraftSage/0.4.6",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2069,7 +2074,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.5",
+                        "client_app": "DraftSage/0.4.6",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
