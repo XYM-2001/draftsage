@@ -534,42 +534,6 @@
   color: rgba(254, 240, 138, 0.85);
 }
 
-/* Simulator Strip */
-.sim-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 11px 16px;
-  flex-wrap: wrap;
-}
-
-.sim-bar-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  flex: 1;
-  min-width: 240px;
-}
-
-.sim-select {
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-sm);
-  padding: 6px 10px;
-  font-size: 12.5px;
-  color: var(--text-primary);
-  min-width: 220px;
-}
-
-.sim-bar-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 /* Recommendations Deck */
 .rec-header-strip {
   padding: 14px 18px;
@@ -1198,36 +1162,6 @@
   background: var(--gold-muted);
 }
 
-.ban-slot--editable {
-  padding: 0;
-  cursor: pointer;
-  transition: border-color 140ms ease, transform 120ms ease;
-}
-
-.ban-slot--editable:hover {
-  border-color: var(--gold-accent);
-  transform: translateY(-1px);
-}
-
-.draft-slot--editable {
-  cursor: pointer;
-}
-
-.draft-slot--editable:hover {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-strong);
-}
-
-.slot-edit-icon {
-  color: var(--text-muted);
-  opacity: 0;
-  transition: opacity 140ms ease;
-}
-
-.draft-slot--editable:hover .slot-edit-icon {
-  opacity: 1;
-}
-
 .clock-pill {
   display: inline-flex;
   align-items: center;
@@ -1523,91 +1457,6 @@
 .pool-chip--interactive:hover {
   border-color: var(--gold-border);
   background: var(--bg-surface-hover);
-}
-
-/* Champion Picker Modal */
-.picker-modal {
-  max-width: 740px;
-}
-
-.picker-controls {
-  padding: 14px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.picker-search {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-default);
-}
-
-.picker-search:focus-within {
-  border-color: var(--gold-accent);
-}
-
-.picker-search input {
-  flex: 1;
-  border: none;
-  background: transparent;
-  outline: none;
-  font-size: 13.5px;
-}
-
-.picker-grid {
-  padding: 14px 20px 20px;
-  overflow-y: auto;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-  gap: 8px;
-}
-
-.picker-tile {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 7px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface-2);
-  border: 1px solid var(--border-subtle);
-  text-align: left;
-  transition: border-color 130ms ease, background-color 130ms ease;
-}
-
-.picker-tile:hover:not(:disabled) {
-  border-color: var(--gold-border);
-  background: var(--bg-surface-hover);
-}
-
-.picker-tile--taken {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.picker-tile-text {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.picker-tile-name {
-  font-weight: 600;
-  font-size: 12.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.picker-tile-sub {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-muted);
 }
 
 /* Live Toast Notification Stack */
@@ -1961,25 +1810,6 @@
   cursor: pointer;
 }
 
-.bench-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 7px;
-  align-self: stretch;
-  border: none;
-  border-left: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.bench-chip-remove:hover {
-  background: var(--red-soft);
-  color: #fca5a5;
-}
-
 /* Summoner's Rift Lane Matchup & Guessed Opponent Read */
 .lane-read-banner {
   display: flex;
@@ -2247,21 +2077,37 @@
   color: var(--text-primary);
 }
 
+.standby-layout {
+  flex: 1;
+  width: 100%;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 20px 24px 28px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 20px;
+  align-items: start;
+}
+
 .standby-quick-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
+.standby-quick-grid--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .standby-quick-card {
-  padding: 12px 14px;
+  padding: 13px 15px;
   border-radius: var(--radius-md);
   background: rgba(19, 27, 38, 0.72);
   border: 1px solid var(--border-default);
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
   transition: border-color 140ms ease, background-color 140ms ease, transform 120ms ease;
 }
@@ -2280,11 +2126,163 @@
 .standby-quick-card span {
   font-size: 11.5px;
   color: var(--text-secondary);
+  line-height: 1.4;
 }
 
 .standby-quick-card--gold {
   border-color: rgba(201, 162, 75, 0.36);
   background: linear-gradient(135deg, rgba(201, 162, 75, 0.12), rgba(19, 27, 38, 0.8));
+}
+
+.standby-quick-card--mayhem {
+  border-color: rgba(192, 132, 252, 0.36);
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.14), rgba(19, 27, 38, 0.82));
+}
+
+.standby-quick-card--mayhem:hover:not(:disabled) {
+  border-color: rgba(192, 132, 252, 0.62);
+}
+
+/* Standalone Full-Width OP.GG Win-Rate Meta Explorer */
+.meta-shell {
+  flex: 1;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 18px 24px 28px;
+}
+
+.meta-explorer-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.meta-explorer-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(10, 15, 22, 0.72);
+  flex-wrap: wrap;
+}
+
+.meta-explorer-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.meta-filter-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border-subtle);
+  margin: 0 2px;
+}
+
+/* Non-Intrusive Auto-Update Banner (Only shown when a new release is detected/downloading/ready) */
+.update-banner {
+  width: 100%;
+  background: linear-gradient(90deg, rgba(201, 162, 75, 0.14), rgba(16, 26, 38, 0.94));
+  border-bottom: 1px solid rgba(201, 162, 75, 0.36);
+  padding: 9px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.update-banner--ready {
+  background: linear-gradient(90deg, rgba(31, 209, 141, 0.14), rgba(16, 26, 38, 0.94));
+  border-bottom-color: rgba(52, 211, 153, 0.42);
+}
+
+.update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.update-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-banner-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-banner-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.update-progress-track {
+  width: 220px;
+  max-width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--gold-accent), var(--emerald));
+  transition: width 240ms ease;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Optional Riot ID Link Row (replaces fake demo profile when unlinked) */
+.riot-link-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  flex-wrap: wrap;
+}
+
+.riot-link-strip > div {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.riot-link-strip p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.standby-panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 /* Quick Setup Readiness Strip */
@@ -2314,10 +2312,21 @@
   color: var(--emerald);
 }
 
+@media (max-width: 1040px) {
+  .standby-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 820px) {
   .standby-tiles,
-  .standby-quick-grid {
+  .standby-quick-grid,
+  .standby-quick-grid--3 {
     grid-template-columns: 1fr;
+  }
+  .meta-shell,
+  .standby-layout {
+    padding: 14px 14px 22px;
   }
 }
 

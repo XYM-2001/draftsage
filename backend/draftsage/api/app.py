@@ -54,6 +54,7 @@ from draftsage.services.live_game import LiveGameState, ReadOnlyLiveGameClient
 from draftsage.services.mayhem_advisor import evaluate_augment_offer
 from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
+from draftsage.services.updater import AutoUpdater, UpdateStatus
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +158,12 @@ class AppStateContainer:
             default_role=self.config.riot.preferred_role,
         )
         self.current_live_game: LiveGameState = LiveGameState()
+        self.updater = AutoUpdater(
+            config=self.config.updates,
+            current_version=__version__,
+            on_status_change=self._handle_update_status,
+            is_match_busy=self.is_match_busy,
+        )
         self.last_locked_champion: str = ""
         self.last_locked_mode: str = ""
         self.last_locked_queue_id: int = 0
@@ -167,6 +174,20 @@ class AppStateContainer:
         self._mayhem_prewarm_task: asyncio.Task[None] | None = None
         self._live_sync_task: asyncio.Task[None] | None = None
         self._rec_generation: int = 0
+
+    def is_match_busy(self) -> bool:
+        """Return True while the player is in Champ Select, Ready Check, or an active match."""
+        if self.current_live_game.in_game:
+            return True
+        return self.current_draft.gameflow_phase in {
+            "ChampSelect",
+            "ReadyCheck",
+            "InProgress",
+            "Reconnect",
+        }
+
+    async def _handle_update_status(self, status: UpdateStatus) -> None:
+        await self.ws_manager.broadcast("update_status", status.model_dump(mode="json"))
 
     async def startup(self) -> None:
         await self.ddragon.refresh()
@@ -206,6 +227,8 @@ class AppStateContainer:
             self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
         else:
             self._prewarm_task = None
+        if self.start_lcu and self.config.updates.enabled:
+            self.updater.start_background_loop()
 
     async def _prewarm_opgg(self) -> None:
         try:
@@ -352,6 +375,7 @@ class AppStateContainer:
             if task and not task.done():
                 task.cancel()
         await self.lcu_watcher.stop()
+        await self.updater.aclose()
         await self.live_game.aclose()
         await self.opgg.aclose()
         await self.riot.aclose()
@@ -501,6 +525,8 @@ class AppStateContainer:
                 await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
 
         if not entering_champ_select:
+            if not self.is_match_busy():
+                await self.updater.on_match_idle()
             return
 
         if auto_push and self.config.notifications.auto_push_on_turn:
@@ -598,9 +624,15 @@ class ConfigUpdateRequest(BaseModel):
     lcu: dict[str, Any] | None = None
     llm: dict[str, Any] | None = None
     notifications: dict[str, Any] | None = None
+    updates: dict[str, Any] | None = None
     secrets: dict[str, str] | None = None
     persist: bool = True
     persist_secrets: bool = True
+
+
+class UpdateCheckRequest(BaseModel):
+    force: bool = True
+    auto_download: bool = False
 
 
 class RecommendRequest(BaseModel):
@@ -680,6 +712,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        def _invoke_desktop_shutdown() -> None:
+            fn = getattr(_app.state, "request_shutdown", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception as exc:
+                    logger.warning("Desktop graceful shutdown callback failed: %s", exc)
+
+        state.updater.set_shutdown_callback(_invoke_desktop_shutdown)
         await state.startup()
         try:
             yield
@@ -738,6 +779,29 @@ def create_app(
                 focused = False
         return {"focused": focused}
 
+    @app.get("/api/updates/status")
+    async def get_update_status() -> dict[str, Any]:
+        return state.updater.status.model_dump(mode="json")
+
+    @app.post("/api/updates/check")
+    async def check_for_updates(req: UpdateCheckRequest | None = None) -> dict[str, Any]:
+        body = req or UpdateCheckRequest()
+        status = await state.updater.check_for_updates(
+            force=body.force,
+            trigger_auto_download=body.auto_download,
+        )
+        return status.model_dump(mode="json")
+
+    @app.post("/api/updates/install")
+    async def install_update() -> dict[str, Any]:
+        status = await state.updater.apply_update()
+        return status.model_dump(mode="json")
+
+    @app.post("/api/updates/defer")
+    async def defer_update() -> dict[str, Any]:
+        status = await state.updater.defer_update()
+        return status.model_dump(mode="json")
+
     @app.get("/api/bootstrap")
     async def bootstrap() -> dict[str, Any]:
         statuses = await state.router.get_provider_statuses()
@@ -755,6 +819,7 @@ def create_app(
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
             if state.latest_recommendation
             else None,
+            "update_status": state.updater.status.model_dump(mode="json"),
             "simulator_scenarios": state.simulator.list_scenarios(),
             "legal_disclaimer": RIOT_LEGAL_DISCLAIMER,
         }
@@ -773,7 +838,7 @@ def create_app(
         prev_openai_sig = (prev_openai.base_url, prev_openai.model) if prev_openai else ("", "")
 
         merged = state.config.model_dump(mode="json")
-        for section in ("riot", "opgg", "lcu", "llm", "notifications"):
+        for section in ("riot", "opgg", "lcu", "llm", "notifications", "updates"):
             patch = getattr(req, section)
             if isinstance(patch, dict):
                 if section == "llm" and "providers" in patch and isinstance(patch["providers"], dict):
@@ -786,6 +851,9 @@ def create_app(
 
         state.config = AppConfig.model_validate(merged)
         state.config.riot.region = state.config.riot.resolved_region()
+        state.updater.config = state.config.updates
+        if state.start_lcu and state.config.updates.enabled:
+            state.updater.start_background_loop(initial_delay_seconds=1.0)
 
         saved_secrets: dict[str, str] = {}
         if req.secrets:

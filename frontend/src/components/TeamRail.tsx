@@ -1,11 +1,10 @@
-import { AlertTriangle, Lock, Pencil, Plus, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Lock, ShieldCheck } from "lucide-react";
 import { memo } from "react";
 import type { BanEntry, DraftSlot, TeamCompSummary } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
 interface TeamRailProps {
   side: "blue" | "red";
-  teamKey: "my" | "their";
   title: string;
   slots: DraftSlot[];
   bans: BanEntry[];
@@ -13,10 +12,6 @@ interface TeamRailProps {
   isEnemyComp?: boolean;
   isAram?: boolean;
   anonymized: boolean;
-  editable?: boolean;
-  onEditSlot?: (team: "my" | "their", slot: DraftSlot) => void;
-  onAddBan?: (team: "my" | "their") => void;
-  onRemoveBan?: (team: "my" | "their", championName: string) => void;
 }
 
 const ROLE_SHORT: Record<string, string> = {
@@ -30,7 +25,6 @@ const ROLE_SHORT: Record<string, string> = {
 
 export const TeamRail = memo(function TeamRail({
   side,
-  teamKey,
   title,
   slots,
   bans,
@@ -38,10 +32,6 @@ export const TeamRail = memo(function TeamRail({
   isEnemyComp = false,
   isAram = false,
   anonymized,
-  editable = false,
-  onEditSlot,
-  onAddBan,
-  onRemoveBan,
 }: TeamRailProps) {
   const paddedBans: Array<BanEntry | null> = Array.from({ length: 5 }, (_, i) => bans[i] ?? null);
 
@@ -50,11 +40,6 @@ export const TeamRail = memo(function TeamRail({
       <div className="panel-header">
         <h2 className={`panel-title panel-title--${side}`}>{title}</h2>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {editable && (
-            <span className="role-tag" title="Click any champion slot to edit picks">
-              Editable
-            </span>
-          )}
           {anonymized && (
             <span
               className="role-tag"
@@ -71,25 +56,10 @@ export const TeamRail = memo(function TeamRail({
       {!isAram && (
         <div className="ban-strip" aria-label={`${title} Bans`}>
           {paddedBans.map((ban, idx) => (
-            <button
+            <div
               key={idx}
-              type="button"
-              className={`ban-slot ${ban ? "ban-slot--filled" : ""} ${editable ? "ban-slot--editable" : ""}`}
-              disabled={!editable}
-              onClick={() => {
-                if (!editable) return;
-                if (ban && onRemoveBan) onRemoveBan(teamKey, ban.champion_name);
-                else if (!ban && onAddBan) onAddBan(teamKey);
-              }}
-              title={
-                ban
-                  ? editable
-                    ? `Banned: ${ban.champion_name} (click to remove)`
-                    : `Banned: ${ban.champion_name}`
-                  : editable
-                  ? "Click to add a ban"
-                  : "Empty ban slot"
-              }
+              className={`ban-slot ${ban ? "ban-slot--filled" : ""}`}
+              title={ban ? `Banned: ${ban.champion_name}` : "Empty ban slot"}
             >
               {ban ? (
                 ban.icon_url ? (
@@ -97,12 +67,10 @@ export const TeamRail = memo(function TeamRail({
                 ) : (
                   <span>{ban.champion_name.slice(0, 3)}</span>
                 )
-              ) : editable ? (
-                <Plus size={12} />
               ) : (
                 <span>B{idx + 1}</span>
               )}
-            </button>
+            </div>
           ))}
         </div>
       )}
@@ -121,26 +89,12 @@ export const TeamRail = memo(function TeamRail({
             "draft-slot",
             slot.is_self ? "draft-slot--self" : "",
             slot.is_acting_now ? "draft-slot--acting" : "",
-            editable ? "draft-slot--editable" : "",
           ]
             .filter(Boolean)
             .join(" ");
 
           return (
-            <div
-              key={slot.cell_id}
-              className={rowClasses}
-              role={editable ? "button" : undefined}
-              tabIndex={editable ? 0 : undefined}
-              onClick={() => editable && onEditSlot && onEditSlot(teamKey, slot)}
-              onKeyDown={(e) => {
-                if (editable && onEditSlot && (e.key === "Enter" || e.key === " ")) {
-                  e.preventDefault();
-                  onEditSlot(teamKey, slot);
-                }
-              }}
-              title={editable ? `Click to pick or swap ${slot.display_label}'s champion` : undefined}
-            >
+            <div key={slot.cell_id} className={rowClasses}>
               <ChampionPortrait
                 name={slot.champion_name || slot.intent_champion_name || slot.display_label}
                 iconUrl={slot.icon_url}
@@ -150,12 +104,10 @@ export const TeamRail = memo(function TeamRail({
                   <span className={`slot-champ ${!slot.champion_name ? "slot-champ--empty" : ""}`}>
                     {champDisplay}
                   </span>
-                  {slot.is_acting_now ? (
+                  {slot.is_acting_now && (
                     <span className="acting-badge">
                       {slot.action_type === "ban" ? "Banning" : "Picking"}
                     </span>
-                  ) : (
-                    editable && <Pencil size={11} className="slot-edit-icon" />
                   )}
                 </div>
                 <div className="slot-meta">

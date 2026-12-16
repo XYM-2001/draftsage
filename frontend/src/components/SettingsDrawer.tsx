@@ -1,11 +1,12 @@
-import { ArrowDown, ArrowUp, CheckCircle2, RefreshCw, X } from "lucide-react";
+import { ArrowDown, ArrowUp, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
-import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName } from "../types/draft";
+import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
 
 interface SettingsDrawerProps {
   config: AppConfig;
   secretsStatus: BootstrapPayload["secrets_status"];
   providers: ProviderHealth[];
+  updateStatus: UpdateStatus | null;
   onClose: () => void;
   onSaveConfig: (patch: {
     riot?: Partial<AppConfig["riot"]>;
@@ -13,17 +14,21 @@ interface SettingsDrawerProps {
     lcu?: Partial<AppConfig["lcu"]>;
     llm?: Partial<AppConfig["llm"]>;
     notifications?: Partial<AppConfig["notifications"]>;
+    updates?: Partial<NonNullable<AppConfig["updates"]>>;
     secrets?: Record<string, string>;
     persist_secrets?: boolean;
   }) => Promise<void>;
   onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<void>;
   onResetProviders: () => Promise<void>;
+  onCheckUpdates: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
 }
 
 const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1", "sg2", "tw2", "vn2", "tr1"];
 const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 const GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"];
 const ANTIGRAVITY_MODELS = [
+  "gemini-4-hydrogen-low",
   "gemini-4-hydrogen-medium",
   "gemini-4-hydrogen-high",
   "gemini-4-neon-medium",
@@ -34,10 +39,13 @@ export function SettingsDrawer({
   config,
   secretsStatus,
   providers,
+  updateStatus,
   onClose,
   onSaveConfig,
   onSyncRiot,
   onResetProviders,
+  onCheckUpdates,
+  onInstallUpdate,
 }: SettingsDrawerProps) {
   const [gameName, setGameName] = useState(config.riot.game_name);
   const [tagLine, setTagLine] = useState(config.riot.tag_line);
@@ -51,7 +59,6 @@ export function SettingsDrawer({
 
   const [order, setOrder] = useState<string[]>([...config.llm.provider_order]);
   const [providerConfigs, setProviderConfigs] = useState(() => ({ ...config.llm.providers }));
-  const [simulateExhausted, setSimulateExhausted] = useState(config.llm.simulate_antigravity_exhausted);
 
   const [opggUrl, setOpggUrl] = useState(config.opgg.mcp_url);
   const [opggTier, setOpggTier] = useState(config.opgg.tier);
@@ -62,6 +69,10 @@ export function SettingsDrawer({
   const [autoPush, setAutoPush] = useState(config.notifications.auto_push_on_turn);
   const [soundAlerts, setSoundAlerts] = useState(config.notifications.sound_alerts);
   const [desktopNotifs, setDesktopNotifs] = useState(config.notifications.browser_notifications);
+
+  const [updatesEnabled, setUpdatesEnabled] = useState(config.updates?.enabled ?? true);
+  const [autoInstallUpdates, setAutoInstallUpdates] = useState(config.updates?.auto_install ?? true);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -116,12 +127,16 @@ export function SettingsDrawer({
         llm: {
           provider_order: order,
           providers: providerConfigs,
-          simulate_antigravity_exhausted: simulateExhausted,
+          simulate_antigravity_exhausted: false,
         },
         notifications: {
           auto_push_on_turn: autoPush,
           sound_alerts: soundAlerts,
           browser_notifications: desktopNotifs,
+        },
+        updates: {
+          enabled: updatesEnabled,
+          auto_install: autoInstallUpdates,
         },
         secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
         persist_secrets: persistSecrets,
@@ -161,7 +176,22 @@ export function SettingsDrawer({
     }
   };
 
+  const handleManualUpdateCheck = async () => {
+    setCheckingUpdates(true);
+    try {
+      await onCheckUpdates();
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
   const healthById = Object.fromEntries(providers.map((p) => [p.provider_id, p]));
+  const isBusyUpdating =
+    checkingUpdates ||
+    updateStatus?.state === "checking" ||
+    updateStatus?.state === "downloading" ||
+    updateStatus?.state === "verifying" ||
+    updateStatus?.state === "installing";
 
   return (
     <div className="backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="DraftSage Settings">
@@ -229,7 +259,7 @@ export function SettingsDrawer({
 
             <div className="field">
               <label htmlFor="riot-api-key">
-                Riot API Key {secretsStatus.riot_api_key_configured ? "(Saved)" : "(Optional for Demo Mode)"}
+                Riot API Key {secretsStatus.riot_api_key_configured ? "(Saved)" : "(Optional)"}
               </label>
               <input
                 id="riot-api-key"
@@ -239,7 +269,7 @@ export function SettingsDrawer({
                 placeholder={secretsStatus.riot_api_key_configured ? "•••••••• (leave blank to keep)" : "RGAPI-..."}
               />
               <span className="field-hint">
-                Saved only to your private local .env file (gitignored) — never committed or shared. Get yours at developer.riotgames.com.
+                Saved only to your private local .env file (never shared). Needed only for personal Match History &amp; Mastery.
               </span>
             </div>
 
@@ -249,7 +279,7 @@ export function SettingsDrawer({
                 checked={persistSecrets}
                 onChange={(e) => setPersistSecrets(e.target.checked)}
               />
-              Remember entered API keys locally in gitignored <code>.env</code> across restarts
+              Remember entered API keys locally in private <code>.env</code> across restarts
             </label>
 
             <div>
@@ -269,32 +299,8 @@ export function SettingsDrawer({
             </div>
             <p className="comp-note">
               DraftSage executes providers from top to bottom. When Antigravity quota or your soft token budget is
-              exhausted, it automatically switches to Gemini API (and finally the zero-token statistical engine).
+              exhausted, it automatically switches to Gemini API (and finally the zero-token Instant Engine).
             </p>
-
-            <label
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 9,
-                padding: "9px 11px",
-                borderRadius: 8,
-                background: "var(--amber-soft)",
-                border: "1px solid rgba(234,179,8,0.3)",
-                fontSize: 12.5,
-                cursor: "pointer",
-              }}
-            >
-              <input
-                id="sim-exhausted-toggle"
-                type="checkbox"
-                checked={simulateExhausted}
-                onChange={(e) => setSimulateExhausted(e.target.checked)}
-              />
-              <span>
-                <strong>Simulate Antigravity Quota Exhausted</strong> (tests automatic switch to Gemini API)
-              </span>
-            </label>
 
             <div className="form-grid">
               <div className="field">
@@ -496,6 +502,95 @@ export function SettingsDrawer({
               />
               Show OS desktop push notification when my turn begins
             </label>
+          </div>
+
+          {/* Section 4: Automatic App Updates */}
+          <div className="form-section">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <h3>App Updates</h3>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.4.3"}</span>
+            </div>
+            <p className="comp-note">
+              Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates
+              when idle — never interrupting Champion Select or an active game.
+            </p>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="updates-enabled-toggle"
+                type="checkbox"
+                checked={updatesEnabled}
+                onChange={(e) => setUpdatesEnabled(e.target.checked)}
+              />
+              Automatically check for new DraftSage releases on startup
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="updates-autoinstall-toggle"
+                type="checkbox"
+                checked={autoInstallUpdates}
+                disabled={!updatesEnabled}
+                onChange={(e) => setAutoInstallUpdates(e.target.checked)}
+              />
+              Automatically download &amp; install updates when idle
+            </label>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+              <button
+                id="check-updates-btn"
+                type="button"
+                className="btn"
+                onClick={handleManualUpdateCheck}
+                disabled={isBusyUpdating}
+              >
+                <RefreshCw size={13} className={isBusyUpdating ? "spin" : ""} />
+                {updateStatus?.state === "checking" || checkingUpdates
+                  ? "Checking..."
+                  : updateStatus?.state === "downloading"
+                  ? `Downloading (${Math.round(updateStatus.progress_pct)}%)`
+                  : "Check for Updates"}
+              </button>
+
+              {updateStatus?.update_available && updateStatus.can_auto_install && (
+                <button
+                  id="settings-install-update-btn"
+                  type="button"
+                  className="btn btn--primary"
+                  onClick={() => void onInstallUpdate()}
+                  disabled={updateStatus.state === "downloading" || updateStatus.state === "installing"}
+                >
+                  <Download size={13} />
+                  {updateStatus.state === "ready_to_install"
+                    ? `Restart & Update to v${updateStatus.latest_version}`
+                    : `Download & Install v${updateStatus.latest_version}`}
+                </button>
+              )}
+
+              {updateStatus?.update_available && !updateStatus.can_auto_install && updateStatus.release_url && (
+                <a
+                  href={updateStatus.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn--ghost"
+                >
+                  <ExternalLink size={13} /> View v{updateStatus.latest_version}
+                </a>
+              )}
+            </div>
+
+            {updateStatus && updateStatus.state !== "idle" && (
+              <span className="field-hint">
+                {updateStatus.state === "up_to_date"
+                  ? `You're up to date on DraftSage v${updateStatus.current_version}.`
+                  : updateStatus.state === "available"
+                  ? `New release available: v${updateStatus.latest_version}`
+                  : updateStatus.state === "ready_to_install"
+                  ? `v${updateStatus.latest_version} downloaded${updateStatus.sha256_verified ? " & SHA-256 verified" : ""} — ready to install.`
+                  : updateStatus.state === "installing"
+                  ? `Installing v${updateStatus.latest_version} — DraftSage will relaunch automatically...`
+                  : updateStatus.error || `Status: ${updateStatus.state}`}
+              </span>
+            )}
           </div>
         </div>
 

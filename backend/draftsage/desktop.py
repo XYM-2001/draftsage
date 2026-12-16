@@ -208,7 +208,15 @@ def launch_desktop_app(
                         pass
                 return True
 
+            def _request_graceful_shutdown() -> None:
+                server.should_exit = True
+                try:
+                    window.destroy()
+                except Exception:
+                    pass
+
             fastapi_app.state.focus_window = _focus_native_window
+            fastapi_app.state.request_shutdown = _request_graceful_shutdown
 
             start_kwargs: dict[str, Any] = {"debug": False}
             if sys.platform.startswith("win"):
@@ -227,6 +235,10 @@ def launch_desktop_app(
             logger.warning("Native WebView unavailable (%s); falling back to default browser.", exc)
 
     # Graceful fallback: open default browser and keep server alive until interrupted
+    def _request_server_shutdown() -> None:
+        server.should_exit = True
+
+    fastapi_app.state.request_shutdown = _request_server_shutdown
     try:
         webbrowser.open(url, new=2)
     except Exception:

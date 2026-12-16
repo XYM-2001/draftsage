@@ -331,6 +331,44 @@ export interface AppConfig {
     sound_alerts: boolean;
     browser_notifications: boolean;
   };
+  updates?: {
+    enabled: boolean;
+    auto_install: boolean;
+    check_interval_hours: number;
+    github_repo: string;
+  };
+}
+
+export interface UpdateStatus {
+  state:
+    | "idle"
+    | "checking"
+    | "up_to_date"
+    | "available"
+    | "downloading"
+    | "verifying"
+    | "ready_to_install"
+    | "installing"
+    | "error";
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_name: string;
+  release_notes: string;
+  release_url: string;
+  published_at: string;
+  asset_name: string;
+  asset_url: string;
+  asset_size_bytes: number;
+  downloaded_bytes: number;
+  progress_pct: number;
+  sha256_verified: boolean;
+  install_mode: "windows_installer" | "windows_portable" | "macos_dmg" | "linux_tarball" | "source";
+  can_auto_install: boolean;
+  deferred_reason: string;
+  auto_install_countdown: number;
+  checked_at: number;
+  error: string;
 }
 
 export interface ComplianceCheckResult {
@@ -500,6 +538,7 @@ export interface BootstrapPayload {
   live_game?: LiveGameState;
   suggested_mayhem_champion?: string;
   latest_recommendation: DraftRecommendationResponse | null;
+  update_status?: UpdateStatus;
   simulator_scenarios: SimulatorScenario[];
   legal_disclaimer: string;
 }

@@ -510,32 +510,6 @@ export function MayhemInGameView({
     [slotQueries, updateCurrentHistory, onToast]
   );
 
-  const handleRollRandomThree = useCallback(() => {
-    if (!activeCatalog || activeCatalog.augments.length === 0) return;
-    const seenLower = new Set(combinedSeen.map((s) => s.toLowerCase()));
-    const targetRarity =
-      rarity === "auto"
-        ? (["gold", "prismatic", "silver"] as const).find(
-            (r) => (activeCatalog.counts_by_rarity[r] || 0) >= 3
-          ) || "all"
-        : rarity;
-    const pool = activeCatalog.augments.filter(
-      (a) =>
-        (targetRarity === "all" || a.rarity === targetRarity) &&
-        !seenLower.has(a.name.toLowerCase())
-    );
-    const sourcePool = pool.length >= 3 ? pool : activeCatalog.augments;
-    const shuffled = [...sourcePool].sort(() => Math.random() - 0.5).slice(0, 3);
-    if (shuffled.length === 3) {
-      setSlotQueries([shuffled[0].name, shuffled[1].name, shuffled[2].name]);
-      setSlotRefreshes([true, true, true]);
-      onToast(
-        `Rolled 3 sample ${targetRarity === "all" ? "" : `${targetRarity} `}augments for ${championName}`,
-        "info"
-      );
-    }
-  }, [activeCatalog, combinedSeen, rarity, championName, onToast]);
-
   const handleAddFromTierList = useCallback((aug: MayhemCatalogAugment) => {
     setSlotQueries((prev) => {
       if (prev.some((q) => q.trim().toLowerCase() === aug.name.toLowerCase())) {
@@ -859,17 +833,6 @@ export function MayhemInGameView({
               <Flame size={12} /> Command Line {commandLineHeadliner ? "ON" : "OFF"}
             </button>
             <button
-              id="mayhem-roll-random-btn"
-              type="button"
-              className="btn btn--ghost"
-              style={{ padding: "5px 10px", fontSize: 12 }}
-              onClick={handleRollRandomThree}
-              disabled={!activeCatalog || activeCatalog.augments.length < 3}
-              title="Draw 3 random unseen augments to test instant OP.GG pick & refresh advice"
-            >
-              <Dices size={13} /> Roll Random 3 (Test)
-            </button>
-            <button
               id="mayhem-clear-slots-btn"
               type="button"
               className="btn btn--ghost"
@@ -963,7 +926,7 @@ export function MayhemInGameView({
                         );
                         if (found) handleAddFromTierList(found);
                       }}
-                      title={`${t.name} (${t.grade} · Strength ${t.strength_score}/100) — click to test in an offer slot`}
+                      title={`${t.name} (${t.grade} · Strength ${t.strength_score}/100) — click to add to an offer slot`}
                     >
                       <AugmentIcon name={t.name} iconUrl={t.icon_url} size={18} />
                       <span className={gradeClass(t.grade)}>{t.grade}</span>

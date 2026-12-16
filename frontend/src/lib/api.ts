@@ -11,7 +11,7 @@ import type {
   OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
-  RoleName,
+  UpdateStatus,
 } from "../types/draft";
 
 async function request<T>(
@@ -67,61 +67,6 @@ export const api = {
       timeoutMs: 90_000,
     }),
 
-  switchRole: (role: RoleName, auto_recommend = true) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/draft/role",
-      {
-        method: "POST",
-        body: JSON.stringify({ role, auto_recommend }),
-        timeoutMs: 90_000,
-      }
-    ),
-
-  editBoardSlot: (payload: {
-    team: "my" | "their";
-    cell_id: number;
-    champion_name: string;
-    as_hover?: boolean;
-    auto_recommend?: boolean;
-  }) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/draft/board/slot",
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-        timeoutMs: 90_000,
-      }
-    ),
-
-  editBoardBan: (payload: {
-    team: "my" | "their";
-    champion_name: string;
-    action?: "add" | "remove";
-    auto_recommend?: boolean;
-  }) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/draft/board/ban",
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-        timeoutMs: 90_000,
-      }
-    ),
-
-  editBoardBench: (payload: {
-    champion_name: string;
-    action?: "add" | "remove" | "swap_self";
-    auto_recommend?: boolean;
-  }) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/draft/board/bench",
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-        timeoutMs: 90_000,
-      }
-    ),
-
   getOpggMeta: (role?: string, force_refresh = false, gameMode?: string) => {
     const params = new URLSearchParams();
     if (role) params.set("role", role);
@@ -133,31 +78,6 @@ export const api = {
 
   getChampions: () => request<{ patch: string; champions: ChampionCatalogItem[] }>("/api/champions"),
 
-  selectScenario: (scenario_id: string, step_index = 0, auto_recommend = true) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/simulator/select",
-      {
-        method: "POST",
-        body: JSON.stringify({ scenario_id, step_index, auto_recommend }),
-        timeoutMs: 90_000,
-      }
-    ),
-
-  stepSimulator: (direction: "next" | "prev" = "next") =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      `/api/simulator/step?direction=${direction}`,
-      { method: "POST", timeoutMs: 90_000 }
-    ),
-
-  simulateExhaustion: (exhausted: boolean) =>
-    request<{ simulate_antigravity_exhausted: boolean; providers: ProviderHealth[] }>(
-      "/api/providers/simulate-exhaustion",
-      {
-        method: "POST",
-        body: JSON.stringify({ exhausted }),
-      }
-    ),
-
   resetProviders: () =>
     request<{ providers: ProviderHealth[] }>("/api/providers/reset", { method: "POST" }),
 
@@ -167,6 +87,7 @@ export const api = {
     lcu?: Partial<AppConfig["lcu"]>;
     llm?: Partial<AppConfig["llm"]>;
     notifications?: Partial<AppConfig["notifications"]>;
+    updates?: Partial<NonNullable<AppConfig["updates"]>>;
     secrets?: Record<string, string>;
     persist?: boolean;
     persist_secrets?: boolean;
@@ -219,6 +140,27 @@ export const api = {
     request<MayhemAugmentEvaluation>("/api/mayhem/evaluate", {
       method: "POST",
       body: JSON.stringify(payload),
+      timeoutMs: 10_000,
+    }),
+
+  getUpdateStatus: () => request<UpdateStatus>("/api/updates/status", { timeoutMs: 10_000 }),
+
+  checkForUpdates: (force = true, auto_download = false) =>
+    request<UpdateStatus>("/api/updates/check", {
+      method: "POST",
+      body: JSON.stringify({ force, auto_download }),
+      timeoutMs: 20_000,
+    }),
+
+  installUpdate: () =>
+    request<UpdateStatus>("/api/updates/install", {
+      method: "POST",
+      timeoutMs: 120_000,
+    }),
+
+  deferUpdate: () =>
+    request<UpdateStatus>("/api/updates/defer", {
+      method: "POST",
       timeoutMs: 10_000,
     }),
 

@@ -228,12 +228,20 @@ class NotificationConfig(BaseModel):
     browser_notifications: bool = False
 
 
+class UpdateConfig(BaseModel):
+    enabled: bool = True
+    auto_install: bool = True
+    check_interval_hours: int = Field(default=6, ge=1, le=168)
+    github_repo: str = "XYM-2001/draftsage"
+
+
 class AppConfig(BaseModel):
     riot: RiotConfig = Field(default_factory=RiotConfig)
     opgg: OpggConfig = Field(default_factory=OpggConfig)
     lcu: LcuConfig = Field(default_factory=LcuConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
+    updates: UpdateConfig = Field(default_factory=UpdateConfig)
     host: str = "127.0.0.1"
     port: int = 8765
     data_dir: str = "data"

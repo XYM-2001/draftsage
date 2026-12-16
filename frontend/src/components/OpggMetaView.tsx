@@ -7,6 +7,7 @@ interface OpggMetaViewProps {
   meta: OpggMetaResponse | null;
   loading: boolean;
   unavailableNames: Set<string>;
+  hidePersonalForm?: boolean;
   onRefresh: () => void;
   onCopyChampion: (name: string) => void;
 }
@@ -15,6 +16,7 @@ export function OpggMetaView({
   meta,
   loading,
   unavailableNames,
+  hidePersonalForm = false,
   onRefresh,
   onCopyChampion,
 }: OpggMetaViewProps) {
@@ -142,7 +144,7 @@ export function OpggMetaView({
                     <span className="tier-muted-pill">T{row.tier}</span>
                   </td>
                   <td className="mono" style={{ fontSize: 11.5 }}>
-                    {row.personal_games > 0 ? (
+                    {!hidePersonalForm && row.personal_games > 0 ? (
                       <span style={{ color: "var(--gold-bright)" }}>
                         {row.personal_win_rate}% ({row.personal_games}g)
                       </span>
