@@ -44,23 +44,23 @@ _DUO_PARTNER_ROLE: dict[str, str] = {
     "TOP": "JUNGLE",
 }
 
-DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant League of Legends Ban/Pick tactical analyst.
+DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant LoL Ban/Pick analyst.
 RULES:
-1. Return 3-4 distinct, diverse options (never dictate 1 choice) with an explicit `tradeoff` each. Never recommend banned/picked champions.
+1. Return 3-4 diverse options (never 1) with an explicit `tradeoff` each. Never recommend banned/picked champs.
 2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY:
-   - #1: Direct/guessed lane opponent counters (`lane` read) + full enemy team/comp threat counters.
-   - #2: OP.GG patch win rate (`wr`, `rk`, strictly over tier) + duo/team synergy & AD/AP/frontline balance.
-   - #3 (tie-breaker only): Personal mastery/recent history; freely recommend 0-mastery counters.
-3. Evaluate all revealed/hovered allies, enemies, and bans. Ground rationales in exact numbers.
-4. Riot compliance: no hidden teammate identities, no MMR/ELO, no augment win rates, no dodge advice.
-5. Keep `strategic_summary`, `team_comp_gap`, `rationale`, and `tradeoff` ultra-concise (1 short sentence each; <=2 short items in `synergy_notes`/`counter_notes`)."""
+   - #1 COMP BALANCE (HARD): Use `board.comp` & candidate `d`/`t`. NEVER stack 4+ AP or 4+ AD when viable balancing picks exist (`need` critical -> pick AD/MIXED vs 3+ AP; AP/MIXED vs 3+ AD). Fix 0 tank/engage, dive (avoid immobile 0-peel ADC), multi-tank (`anti_tank`), poke, waveclear.
+   - #2 MATCHUPS & META: Direct/guessed `lane` counters + enemy `threats` + OP.GG `wr`/`rk` (over tier) + duo/team synergy.
+   - #3 (tie-breaker): Mastery/recent form; freely pick 0-mastery comp fixes/counters.
+3. Evaluate all allies, enemies & bans with exact stats.
+4. Riot compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge advice.
+5. Keep text ultra-concise (1 short sentence; <=2 short notes)."""
 
-ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant Howling Abyss ARAM & ARAM: Mayhem analyst.
+ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant ARAM & ARAM: Mayhem analyst.
 RULES:
-1. Return 3-4 distinct options strictly from the player's available pool (`cur` current roll + `bench`), advising KEEP vs SWAP FROM BENCH with an explicit `tradeoff` each. Never pick teammates' held champions.
-2. PRIORITY: #1 5v5 ARAM comp balance (AD/AP mix, tank/engage, enchanter+carry, waveclear) -> #2 OP.GG ARAM `wr`/`rk` (over tier) -> #2B (Mayhem) high-tier Augment ceiling (`augs`) -> #3 mastery tie-breaker.
-3. Riot compliance: NEVER mention "augment win rate", MMR/ELO, teammate identities, or dodging.
-4. Keep every text field ultra-concise (1 short sentence; <=2 short items in notes)."""
+1. Return 3-4 distinct options strictly from `cur` + `bench` (advise KEEP vs SWAP FROM BENCH) with a `tradeoff` each. Never pick teammates' held champs.
+2. PRIORITY: #1 5v5 ARAM comp (avoid 4+ AP/AD if pool has balance; fix 0 tank/engage, enchanter+carry, waveclear) -> #2 OP.GG ARAM `wr`/`rk` (over tier) -> #2B (Mayhem) high-tier `augs` -> #3 mastery tie-breaker.
+3. Riot compliance: NEVER mention "augment win rate", MMR/ELO, teammate IDs, or dodging.
+4. Keep text ultra-concise (1 short sentence; <=2 short notes)."""
 
 
 def _infer_team_role_assignments(
@@ -817,6 +817,12 @@ class DraftAdvisorAgent:
             },
         }
 
+        from draftsage.services.lcu_watcher import compute_team_comp
+
+        # Compute allied comp strictly over OTHER 4 allies so the player's own hover never masks a 3-AP/3-AD skew!
+        allies_comp = compute_team_comp(ally_non_self_slots, self.ddragon, is_enemy=False)
+        enemies_comp = compute_team_comp(draft.their_team, self.ddragon, is_enemy=True)
+
         context: dict[str, Any] = {
             "game_mode": "draft",
             "turn_type": turn_type,
@@ -827,7 +833,7 @@ class DraftAdvisorAgent:
             "ally_champions": ally_champs,
             "allies_locked": allies_locked,
             "allies_hovered": allies_hovered,
-            "ally_board_slots": _describe_slots(draft.my_team, ally_inferred_by_champ),
+            "ally_board_slots": _describe_slots(ally_non_self_slots, ally_inferred_by_champ),
             "enemy_champions": enemy_champs,
             "enemy_board_slots": _describe_slots(draft.their_team, enemy_inferred_by_champ),
             "banned_champions": banned_champs,
@@ -850,10 +856,10 @@ class DraftAdvisorAgent:
             "predicted_enemy_strengths": predicted_enemy_strengths,
             "ally_board_synergies": ally_board_synergies,
             "lane_matchup_read": lane_matchup_read,
-            "team_comp_needs": draft.team_comp.model_dump(),
-            "enemy_comp_threats": draft.enemy_comp.model_dump(),
+            "team_comp_needs": allies_comp.model_dump(),
+            "enemy_comp_threats": enemies_comp.model_dump(),
             "team_comp_gap": (
-                f"{draft.team_comp.gap_summary} {draft.enemy_comp.gap_summary}".strip()
+                f"{allies_comp.gap_summary} {enemies_comp.gap_summary}".strip()
             ),
             "champion_traits": trait_map,
         }
@@ -973,6 +979,63 @@ class DraftAdvisorAgent:
             if narrative_violations:
                 payload.strategic_summary = fallback.payload.strategic_summary
                 payload.team_comp_gap = fallback.payload.team_comp_gap
+
+        # Critical Team-Comp Sanity Guard (Draft Pick turns):
+        # Prevent a remote LLM from ignoring critical 3+ AP or 3+ AD team skews and stacking a 4th same-damage pick.
+        if game_mode == "draft" and turn_type == "pick" and not is_preliminary:
+            comp_needs = context.get("team_comp_needs") or {}
+            needed_dmg = str(comp_needs.get("needed_damage_type", "") or "")
+            skew_sev = str(comp_needs.get("damage_skew_severity", "") or "")
+            pure_ap_cnt = int(comp_needs.get("pure_ap_count", comp_needs.get("ap_count", 0)) or 0)
+            pure_ad_cnt = int(comp_needs.get("pure_ad_count", comp_needs.get("ad_count", 0)) or 0)
+            unavailable_low_chk = {u.lower() for u in unavailable}
+
+            def _dmg_of(cname: str) -> str:
+                d_info = self.ddragon.get_by_name(cname)
+                return d_info.damage_type if d_info else ""
+
+            bad_dmg_type = ""
+            if needed_dmg == "AD" and (skew_sev == "critical" or pure_ap_cnt >= 3):
+                avail_good = [
+                    m for m in full_lane_meta
+                    if m.champion_name.lower() not in unavailable_low_chk
+                    and _dmg_of(m.champion_name) in {"AD", "MIXED"}
+                ]
+                if len(avail_good) >= 3 and any(_dmg_of(r.champion_name) == "AP" for r in payload.recommendations):
+                    bad_dmg_type = "AP"
+            elif needed_dmg == "AP" and (skew_sev == "critical" or pure_ad_cnt >= 3) and role in {"MIDDLE", "JUNGLE", "TOP"}:
+                avail_good = [
+                    m for m in full_lane_meta
+                    if m.champion_name.lower() not in unavailable_low_chk
+                    and _dmg_of(m.champion_name) in {"AP", "MIXED"}
+                ]
+                if len(avail_good) >= 3 and any(_dmg_of(r.champion_name) == "AD" for r in payload.recommendations):
+                    bad_dmg_type = "AD"
+
+            if bad_dmg_type:
+                logger.info(
+                    "LLM recommended %s pick(s) despite critical %s damage need; enforcing team-comp balance.",
+                    bad_dmg_type,
+                    needed_dmg,
+                )
+                comp_fb = await self._fallback_engine.generate_recommendations(
+                    system_instruction, user_prompt, context
+                )
+                kept = [r for r in payload.recommendations if _dmg_of(r.champion_name) != bad_dmg_type]
+                seen_names = {r.champion_name.lower() for r in kept}
+                for fb_rec in comp_fb.payload.recommendations:
+                    if len(kept) >= 4:
+                        break
+                    if fb_rec.champion_name.lower() not in seen_names and _dmg_of(fb_rec.champion_name) != bad_dmg_type:
+                        kept.append(fb_rec)
+                        seen_names.add(fb_rec.champion_name.lower())
+                if len(kept) >= MIN_RECOMMENDATION_CHOICES:
+                    for i, rec in enumerate(kept[:4], start=1):
+                        rec.rank = i
+                    payload.recommendations = kept[:4]
+                    compliance_notes.append(
+                        f"Enforced {needed_dmg} team-comp balance to avoid stacking 4+ {bad_dmg_type} champions."
+                    )
 
         # Enrich recommendations with Data Dragon portraits, verified OP.GG stats, pool status & Mayhem augments
         recent_lookup = {c.champion_name.lower(): c for c in profile.recent_champions}
@@ -1302,11 +1365,61 @@ class DraftAdvisorAgent:
             m["champion_name"].lower() for m in context.get("masteries", [])[:6]
         }
 
+        champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
+        comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
+        enemy_comp: dict[str, Any] = context.get("enemy_comp_threats", {})
+        enemy_threats = set(enemy_comp.get("threat_tags", []))
+        needed_dmg = str(comp_needs.get("needed_damage_type", "") or "")
+        skew_sev = str(comp_needs.get("damage_skew_severity", "") or "")
+        pure_ap_cnt = int(comp_needs.get("pure_ap_count", comp_needs.get("ap_count", 0)) or 0)
+        pure_ad_cnt = int(comp_needs.get("pure_ad_count", comp_needs.get("ad_count", 0)) or 0)
+        needs_frontline = int(comp_needs.get("picked_count", 0)) >= 2 and int(comp_needs.get("tank_count", 0)) == 0
+        needs_engage = bool(comp_needs.get("needs_engage", False))
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
+
+        def _cand_dmg(low: str) -> str:
+            return str(champ_traits.get(low, {}).get("damage_type", ""))
+
+        def _cand_traits(low: str) -> set[str]:
+            return set(champ_traits.get(low, {}).get("traits", []))
+
+        # Avoid flooding shortlist with 4th-AP / 4th-AD picks when critical comp skew exists
+        critical_avoid_dmg = ""
+        if turn_type == "pick":
+            if needed_dmg == "AD" and (skew_sev == "critical" or pure_ap_cnt >= 3):
+                non_ap_avail = [m for m in available_meta if _cand_dmg(m["champion_name"].lower()) != "AP"]
+                if len(non_ap_avail) >= 6:
+                    critical_avoid_dmg = "AP"
+            elif needed_dmg == "AP" and (skew_sev == "critical" or pure_ad_cnt >= 3) and role in {"MIDDLE", "JUNGLE", "TOP"}:
+                non_ad_avail = [m for m in available_meta if _cand_dmg(m["champion_name"].lower()) != "AD"]
+                if len(non_ad_avail) >= 6:
+                    critical_avoid_dmg = "AD"
+
         picked_order: list[str] = []
 
-        def _add(low: str) -> None:
-            if low in by_low and low not in picked_order and len(picked_order) < max_candidates:
-                picked_order.append(low)
+        def _add(low: str, allow_avoided: bool = False) -> None:
+            if low not in by_low or low in picked_order or len(picked_order) >= max_candidates:
+                return
+            if critical_avoid_dmg and not allow_avoided and _cand_dmg(low) == critical_avoid_dmg:
+                return
+            picked_order.append(low)
+
+        def _board_score(m: dict[str, Any]) -> float:
+            low = m["champion_name"].lower()
+            s = (
+                (float(m.get("win_rate", 50.0)) - 50.0) * 2.0
+                + counter_bonus.get(low, 0.0)
+                + synergy_bonus.get(low, 0.0)
+            )
+            if target_enemies_low:
+                for e in m.get("strong_against", []):
+                    if str(e.get("opponent", "")).lower() in target_enemies_low:
+                        s += max(0.0, float(e.get("win_rate", 50.0)) - 50.0) * 1.4
+            if allies_low:
+                for syn in m.get("synergies", []):
+                    if str(syn.get("ally", "")).lower() in allies_low:
+                        s += max(0.0, float(syn.get("win_rate", 50.0)) - 50.0)
+            return s
 
         if turn_type == "ban":
             # Top WR + ban-rate threats in role
@@ -1316,49 +1429,96 @@ class DraftAdvisorAgent:
                 reverse=True,
             )
             for m in by_ban_threat[:7]:
-                _add(m["champion_name"].lower())
+                _add(m["champion_name"].lower(), allow_avoided=True)
             # Top raw WR in role
             for m in available_meta[:5]:
-                _add(m["champion_name"].lower())
+                _add(m["champion_name"].lower(), allow_avoided=True)
             # Threat counters against our comfort/allies
             for low, _ in sorted(counter_bonus.items(), key=lambda kv: kv[1], reverse=True)[:4]:
-                _add(low)
+                _add(low, allow_avoided=True)
         else:
-            # 1. Best direct/predicted enemy counters
-            for low, _ in sorted(counter_bonus.items(), key=lambda kv: kv[1], reverse=True)[:5]:
+            # 1. CRITICAL TEAM-COMP FIXES FIRST (Damage Balance, Frontline/Engage, Anti-Tank, Anti-Dive)
+            if needed_dmg == "AD":
+                ad_cands = sorted(
+                    [m for m in available_meta if _cand_dmg(m["champion_name"].lower()) in {"AD", "MIXED"}],
+                    key=lambda m: (_cand_dmg(m["champion_name"].lower()) == "AD", _board_score(m)),
+                    reverse=True,
+                )
+                for m in ad_cands[:6]:
+                    _add(m["champion_name"].lower())
+            elif needed_dmg == "AP":
+                ap_cands = sorted(
+                    [m for m in available_meta if _cand_dmg(m["champion_name"].lower()) in {"AP", "MIXED"}],
+                    key=lambda m: (_cand_dmg(m["champion_name"].lower()) == "AP", _board_score(m)),
+                    reverse=True,
+                )
+                for m in ap_cands[:6]:
+                    _add(m["champion_name"].lower())
+
+            if (needs_frontline or needs_engage) and role in {"TOP", "JUNGLE", "UTILITY"}:
+                front_cands = sorted(
+                    [
+                        m
+                        for m in available_meta
+                        if _cand_traits(m["champion_name"].lower()).intersection({"tank", "frontline", "engage"})
+                    ],
+                    key=_board_score,
+                    reverse=True,
+                )
+                for m in front_cands[:3]:
+                    _add(m["champion_name"].lower())
+
+            if "Multi-Tank" in enemy_threats or int(enemy_comp.get("tank_count", 0)) >= 2:
+                shred_cands = sorted(
+                    [m for m in available_meta if "anti_tank" in _cand_traits(m["champion_name"].lower())],
+                    key=_board_score,
+                    reverse=True,
+                )
+                for m in shred_cands[:2]:
+                    _add(m["champion_name"].lower())
+
+            if enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"}):
+                anti_dive_cands = sorted(
+                    [
+                        m
+                        for m in available_meta
+                        if _cand_traits(m["champion_name"].lower()).intersection(
+                            {"anti_dive", "anti_dash", "anti_assassin", "peel"}
+                        )
+                    ],
+                    key=_board_score,
+                    reverse=True,
+                )
+                for m in anti_dive_cands[:2]:
+                    _add(m["champion_name"].lower())
+
+            # 2. Best direct/predicted enemy counters (respecting critical damage balance)
+            for low, _ in sorted(counter_bonus.items(), key=lambda kv: kv[1], reverse=True)[:4]:
                 _add(low)
-            # 2. Best ally duo/team synergies
+            # 3. Best ally duo/team synergies
             for low, _ in sorted(synergy_bonus.items(), key=lambda kv: kv[1], reverse=True)[:3]:
                 _add(low)
-            # 3. Top raw OP.GG win rate in role
+            # 4. Top raw OP.GG win rate in role
             for m in available_meta[:5]:
                 _add(m["champion_name"].lower())
-            # 4. Personal comfort/mastery champions available in role (tie-breakers)
+            # 5. Personal comfort/mastery champions available in role (tie-breakers)
             comfort_cands = sorted(
                 [m for m in available_meta if m["champion_name"].lower() in personal_lows],
                 key=lambda m: float(m.get("win_rate", 50.0)),
                 reverse=True,
             )
-            for m in comfort_cands[:3]:
+            for m in comfort_cands[:2]:
                 _add(m["champion_name"].lower())
 
         # Fill remaining slots by composite board fit (counters + synergy + OP.GG WR)
         if len(picked_order) < max_candidates:
-            def _composite(m: dict[str, Any]) -> float:
-                low = m["champion_name"].lower()
-                s = (float(m.get("win_rate", 50.0)) - 50.0) * 2.0 + counter_bonus.get(low, 0.0) + synergy_bonus.get(low, 0.0)
-                if target_enemies_low:
-                    for e in m.get("strong_against", []):
-                        if str(e.get("opponent", "")).lower() in target_enemies_low:
-                            s += max(0.0, float(e.get("win_rate", 50.0)) - 50.0) * 1.5
-                if allies_low:
-                    for syn in m.get("synergies", []):
-                        if str(syn.get("ally", "")).lower() in allies_low:
-                            s += max(0.0, float(syn.get("win_rate", 50.0)) - 50.0)
-                return s
-
-            for m in sorted(available_meta, key=_composite, reverse=True):
+            for m in sorted(available_meta, key=_board_score, reverse=True):
                 _add(m["champion_name"].lower())
+                if len(picked_order) >= max_candidates:
+                    break
+        if len(picked_order) < max_candidates:
+            for m in sorted(available_meta, key=_board_score, reverse=True):
+                _add(m["champion_name"].lower(), allow_avoided=True)
                 if len(picked_order) >= max_candidates:
                     break
 
@@ -1439,15 +1599,26 @@ class DraftAdvisorAgent:
             max_candidates=14,
         )
         shortlisted_lows = {m["champion_name"].lower() for m in shortlisted}
+        champ_traits_map: dict[str, dict[str, Any]] = context.get("champion_traits", {})
 
         compact_meta = []
         for m in shortlisted:
+            low = m["champion_name"].lower()
+            t_info = champ_traits_map.get(low, {})
             row: dict[str, Any] = {
                 "c": m["champion_name"],
+                "d": t_info.get("damage_type", ""),
                 "wr": round(float(m["win_rate"]), 1),
                 "rk": m.get("win_rate_rank", 0),
                 "pr": round(float(m["pick_rate"]), 1),
             }
+            cand_tags = [
+                t
+                for t in t_info.get("traits", [])
+                if t in {"tank", "frontline", "engage", "peel", "anti_tank", "anti_dive", "anti_dash", "anti_assassin", "anti_ad", "anti_ap", "hypercarry", "immobile", "waveclear", "enchanter", "sustain", "knockup", "poke"}
+            ][:2]
+            if cand_tags:
+                row["t"] = cand_tags
             if context.get("turn_type") == "ban":
                 row["br"] = round(float(m.get("ban_rate", 0.0)), 1)
             # Emit ONLY edges relevant to actual/predicted enemies & allies (zero unrelated noise)
@@ -1506,8 +1677,26 @@ class DraftAdvisorAgent:
             ]
         if context["banned_champions"]:
             board["bans"] = context["banned_champions"]
-        if context["team_comp_needs"].get("gap_summary"):
-            board["gap"] = context["team_comp_needs"]["gap_summary"]
+
+        t_needs = context.get("team_comp_needs") or {}
+        comp_brief: dict[str, Any] = {
+            "ad": int(t_needs.get("ad_count", 0)),
+            "ap": int(t_needs.get("pure_ap_count", t_needs.get("ap_count", 0))),
+            "tk": int(t_needs.get("tank_count", 0)),
+            "eng": int(t_needs.get("engage_count", 0)),
+        }
+        peel_cnt = int(t_needs.get("peel_count", 0))
+        if peel_cnt:
+            comp_brief["pl"] = peel_cnt
+        if t_needs.get("needed_damage_type"):
+            sev = t_needs.get("damage_skew_severity", "")
+            comp_brief["need"] = (
+                f"{t_needs['needed_damage_type']}({sev})" if sev else t_needs["needed_damage_type"]
+            )
+        board["comp"] = comp_brief
+
+        if t_needs.get("gap_summary"):
+            board["gap"] = t_needs["gap_summary"]
         if context["enemy_comp_threats"].get("threat_tags"):
             board["threats"] = context["enemy_comp_threats"]["threat_tags"]
 

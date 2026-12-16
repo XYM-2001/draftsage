@@ -97,14 +97,21 @@ class BenchChampion(BaseModel):
 class TeamCompSummary(BaseModel):
     ad_count: int = 0
     ap_count: int = 0
+    pure_ad_count: int = 0
+    pure_ap_count: int = 0
+    mixed_count: int = 0
     tank_count: int = 0
     engage_count: int = 0
     peel_count: int = 0
     dive_count: int = 0
     assassin_count: int = 0
     poke_count: int = 0
+    waveclear_count: int = 0
+    enchanter_count: int = 0
+    hypercarry_count: int = 0
     picked_count: int = 0
     needed_damage_type: str = ""
+    damage_skew_severity: str = ""  # "" | "moderate" | "critical"
     needs_engage: bool = False
     threat_tags: list[str] = Field(default_factory=list)
     gap_summary: str = "Early draft — balanced composition options open."
@@ -398,6 +405,7 @@ def compute_team_comp(
     slots: list[DraftSlot], ddragon: DataDragonService, is_enemy: bool = False
 ) -> TeamCompSummary:
     ad = ap = pure_ad = pure_ap = mixed = tanks = engage = peel = dive = assassins = poke = 0
+    waveclear = enchanters = hypercarries = 0
     picked_count = 0
     for slot in slots:
         name = slot.champion_name or slot.intent_champion_name
@@ -414,7 +422,7 @@ def compute_team_comp(
             ap += 1
             pure_ap += 1
         elif info.damage_type == "MIXED":
-            # Hybrid/mixed auto-attackers (Jax, Yone, Kai'Sa) are primarily physical threats with light magic damage
+            # Hybrid/mixed auto-attackers (Jax, Yone, Kai'Sa) provide physical/mixed threat
             ad += 1
             mixed += 1
         traits = set(info.traits)
@@ -430,15 +438,21 @@ def compute_team_comp(
             assassins += 1
         if "poke" in traits or "siege" in traits or "artillery" in traits:
             poke += 1
+        if "waveclear" in traits or "control_mage" in traits or "artillery" in traits:
+            waveclear += 1
+        if "enchanter" in traits:
+            enchanters += 1
+        if "hypercarry" in traits or "marksman" in traits:
+            hypercarries += 1
 
     # Display AP count includes pure AP champions (plus 1 if 2+ mixed champions provide meaningful magic damage)
     effective_ap = pure_ap + (1 if mixed >= 2 and pure_ap == 0 else 0)
 
     threat_tags: list[str] = []
     if picked_count >= 2:
-        if ad >= 3 and pure_ap == 0:
+        if pure_ad >= 3 or (ad >= 3 and pure_ap == 0):
             threat_tags.append("Heavy AD")
-        elif pure_ap >= 3 and pure_ad == 0:
+        elif pure_ap >= 3 or (ap >= 3 and pure_ad == 0):
             threat_tags.append("Heavy AP")
         if tanks >= 2:
             threat_tags.append("Multi-Tank")
@@ -452,6 +466,7 @@ def compute_team_comp(
             threat_tags.append("Poke/Siege")
 
     needed_dmg = ""
+    skew_severity = ""
     gaps: list[str] = []
     if is_enemy:
         if picked_count == 0:
@@ -462,30 +477,53 @@ def compute_team_comp(
             summary_text = f"Enemy showing balanced damage across {picked_count} revealed picks."
     else:
         if picked_count >= 2:
-            if pure_ap == 0 and ad >= 2:
-                needed_dmg = "AP"
-                gaps.append("Heavy AD draft — prioritize AP magic damage to prevent armor stacking")
-            elif ad == 0 and pure_ap >= 2:
+            if pure_ap >= 3:
                 needed_dmg = "AD"
-                gaps.append("Heavy AP draft — AD threat prevents enemy MR stacking")
+                skew_severity = "critical"
+                gaps.append(
+                    f"CRITICAL: {pure_ap} AP allies already drafted — MUST add AD physical DPS to stop MR stacking"
+                )
+            elif pure_ad >= 3:
+                needed_dmg = "AP"
+                skew_severity = "critical"
+                gaps.append(
+                    f"CRITICAL: {pure_ad} AD allies already drafted — MUST add AP magic damage to stop armor stacking"
+                )
+            elif pure_ap >= 2 and ad == 0:
+                needed_dmg = "AD"
+                skew_severity = "critical" if picked_count >= 3 else "moderate"
+                gaps.append("Heavy AP draft (0 AD) — prioritize AD physical damage to prevent enemy MR stacking")
+            elif ad >= 2 and pure_ap == 0:
+                needed_dmg = "AP"
+                skew_severity = "critical" if picked_count >= 3 else "moderate"
+                gaps.append("Heavy AD draft (0 AP) — prioritize AP magic damage to prevent enemy armor stacking")
         needs_engage = picked_count >= 2 and engage == 0
         if needs_engage:
             gaps.append("No primary engage tool yet")
-        if picked_count >= 3 and tanks == 0:
+        if picked_count >= 2 and tanks == 0:
             gaps.append("Squishy frontline — consider tank/bruiser or strong disengage")
+        if picked_count >= 3 and waveclear == 0:
+            gaps.append("Low waveclear — vulnerable to enemy siege")
         summary_text = "; ".join(gaps) + "." if gaps else "Balanced damage profile and draft flexibility."
 
     return TeamCompSummary(
         ad_count=ad,
         ap_count=effective_ap,
+        pure_ad_count=pure_ad,
+        pure_ap_count=pure_ap,
+        mixed_count=mixed,
         tank_count=tanks,
         engage_count=engage,
         peel_count=peel,
         dive_count=dive,
         assassin_count=assassins,
         poke_count=poke,
+        waveclear_count=waveclear,
+        enchanter_count=enchanters,
+        hypercarry_count=hypercarries,
         picked_count=picked_count,
         needed_damage_type=needed_dmg,
+        damage_skew_severity=skew_severity,
         needs_engage=(picked_count >= 2 and engage == 0) if not is_enemy else False,
         threat_tags=threat_tags,
         gap_summary=summary_text,

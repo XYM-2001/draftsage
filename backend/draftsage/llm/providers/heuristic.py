@@ -276,17 +276,58 @@ class StatisticalFallbackProvider(LLMProvider):
                 predicted_weights[pname] = 0.7 if idx_p == 0 else (0.45 if idx_p == 1 else 0.3)
 
         needed_dmg = comp_needs.get("needed_damage_type", "")
+        skew_severity = str(comp_needs.get("damage_skew_severity", "") or "")
         needs_engage = bool(comp_needs.get("needs_engage", False))
-        needs_frontline = int(comp_needs.get("picked_count", 0)) >= 3 and int(comp_needs.get("tank_count", 0)) == 0
+        allies_picked = int(comp_needs.get("picked_count", len(ally_champs)))
+        allies_ad = int(comp_needs.get("ad_count", 0))
+        allies_pure_ad = int(comp_needs.get("pure_ad_count", allies_ad))
+        allies_ap = int(comp_needs.get("ap_count", 0))
+        allies_pure_ap = int(comp_needs.get("pure_ap_count", allies_ap))
+        allies_tanks = int(comp_needs.get("tank_count", 0))
+        allies_engage = int(comp_needs.get("engage_count", 0))
+        allies_peel = int(comp_needs.get("peel_count", 0))
+        allies_waveclear = int(comp_needs.get("waveclear_count", 0))
+        allies_enchanters = int(comp_needs.get("enchanter_count", 0))
+        allies_hypercarries = int(comp_needs.get("hypercarry_count", 0))
+
+        # Infer critical/moderate damage skew even if caller passed partial comp_needs dict
+        if not needed_dmg:
+            if allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_ad == 0):
+                needed_dmg = "AD"
+            elif allies_pure_ad >= 3 or (allies_ad >= 2 and allies_pure_ap == 0):
+                needed_dmg = "AP"
+        if not skew_severity and needed_dmg:
+            if (needed_dmg == "AD" and (allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_picked >= 3 and allies_ad == 0))) or (
+                needed_dmg == "AP" and (allies_pure_ad >= 3 or (allies_ad >= 2 and allies_picked >= 3 and allies_pure_ap == 0))
+            ):
+                skew_severity = "critical"
+            else:
+                skew_severity = "moderate"
+
+        needs_frontline = allies_picked >= 2 and allies_tanks == 0
+        needs_waveclear = allies_picked >= 3 and allies_waveclear == 0
+        ally_names_low = {a.lower() for a in ally_champs}
+        has_ally_yasuo = "yasuo" in ally_names_low
+        has_dive_or_assassin = bool(
+            enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
+        )
+        enemy_tanks = int(enemy_comp.get("tank_count", 0))
+        has_multi_tank = "Multi-Tank" in enemy_threats or enemy_tanks >= 2
+
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
+        has_enemy_anti_ad = any(
+            "anti_ad" in champ_traits.get(e.lower(), {}).get("traits", [])
+            for e in enemy_champs
+        )
+        ally_partner_traits = set(champ_traits.get(ally_partner_low, {}).get("traits", [])) if ally_partner_low else set()
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
         min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
         def _enemy_weight(enemy_low: str) -> tuple[float, str]:
             if direct_enemy_low and enemy_low == direct_enemy_low:
-                return (1.55, f"lane {role}")
+                return (1.45, f"lane {role}")
             if enemy_partner_low and enemy_low == enemy_partner_low:
-                return (1.25, "enemy bot-lane")
+                return (1.2, "enemy bot-lane")
             return (1.0, "")
 
         scored: list[dict[str, Any]] = []
@@ -469,36 +510,170 @@ class StatisticalFallbackProvider(LLMProvider):
                         )
                         break
 
-            # 3. Full 10-pick Team Comp & Enemy Threat Response
+            # 3. Full 10-Champion Team Comp Intelligence (Damage Balance, Frontline, Engage, Peel, Threats, Archetypes)
             traits_info = champ_traits.get(low, {})
             dmg = traits_info.get("damage_type", "")
             traits = set(traits_info.get("traits", []))
             comp_bonus = 0.0
+            comp_reasons: list[str] = []
+            comp_penalty_warn = ""
 
-            if needed_dmg and dmg == needed_dmg:
-                comp_bonus += 7.0
-                synergy_notes.append(f"Balances allied team with {needed_dmg} damage")
+            # 3A. Damage Profile Balance (HARD draft lever — never stack 4+ AP or 4+ AD!)
+            if needed_dmg == "AD":
+                is_crit = skew_severity == "critical" or allies_pure_ap >= 3
+                if dmg == "AD":
+                    pts = (28.0 if role == "BOTTOM" else 23.0) if is_crit else (18.0 if role == "BOTTOM" else 14.0)
+                    comp_bonus += pts
+                    msg = (
+                        f"Crucial AD DPS — prevents enemy MR stacking against {max(allies_pure_ap, 2)}+ AP allies"
+                        if is_crit
+                        else "Balances AP-heavy squad with essential AD physical damage"
+                    )
+                    synergy_notes.insert(0, msg)
+                    comp_reasons.append(msg)
+                elif dmg == "MIXED":
+                    pts = (15.0 if role == "BOTTOM" else 12.0) if is_crit else 8.0
+                    comp_bonus += pts
+                    msg = "Adds vital physical/mixed DPS alongside AP-heavy allies"
+                    synergy_notes.insert(0, msg)
+                    comp_reasons.append(msg)
+                elif dmg == "AP":
+                    pen = (-42.0 if role == "BOTTOM" else -34.0) if is_crit else (-20.0 if role == "BOTTOM" else -14.0)
+                    comp_bonus += pen
+                    comp_penalty_warn = (
+                        f"Stacks {allies_pure_ap + 1} AP — enemy Mercs/MR items heavily punish full-AP comps"
+                    )
+                    counter_notes.append(f"Comp risk: {comp_penalty_warn}")
+            elif needed_dmg == "AP":
+                is_crit = skew_severity == "critical" or allies_pure_ad >= 3
+                if dmg == "AP":
+                    pts = 24.0 if is_crit else 14.0
+                    comp_bonus += pts
+                    msg = (
+                        f"Crucial AP magic damage — stops enemy armor stacking against {max(allies_pure_ad, 2)}+ AD allies"
+                        if is_crit
+                        else "Balances AD-heavy draft with essential AP magic damage"
+                    )
+                    synergy_notes.insert(0, msg)
+                    comp_reasons.append(msg)
+                elif dmg == "MIXED":
+                    pts = (15.0 if role == "BOTTOM" else 13.0) if is_crit else 8.0
+                    comp_bonus += pts
+                    msg = "Mixed magic/physical damage punishes enemy armor stackers"
+                    synergy_notes.insert(0, msg)
+                    comp_reasons.append(msg)
+                elif dmg == "AD":
+                    # In Bot lane, AD marksmen still function with armor pen unless enemy has armor-stackers/multi-tank
+                    bot_crit_pen = -26.0 if (has_enemy_anti_ad or has_multi_tank) else -18.0
+                    pen = (bot_crit_pen if role == "BOTTOM" else -34.0) if is_crit else (-6.0 if role == "BOTTOM" else -12.0)
+                    comp_bonus += pen
+                    comp_penalty_warn = (
+                        f"Stacks {allies_pure_ad + 1} AD — enemy armor items/tanks gain high value"
+                    )
+                    counter_notes.append(f"Comp risk: {comp_penalty_warn}")
+
+            # 3B. Frontline & Engage Balance (Role-Aware)
             if needs_engage and "engage" in traits:
-                comp_bonus += 6.0
-                synergy_notes.append("Provides primary engage your comp lacks")
-            if needs_frontline and traits.intersection({"tank", "frontline"}):
-                comp_bonus += 5.0
-                synergy_notes.append("Anchors frontline for squishy allies")
+                eng_pts = 12.0 if allies_picked >= 3 else 9.0
+                comp_bonus += eng_pts
+                msg = "Provides primary engage your comp lacks"
+                synergy_notes.append(msg)
+                comp_reasons.append(msg)
+            if needs_frontline:
+                if role in {"TOP", "JUNGLE", "UTILITY"}:
+                    if traits.intersection({"tank", "frontline"}):
+                        fl_pts = 15.0 if allies_picked >= 3 else 11.0
+                        comp_bonus += fl_pts
+                        msg = "Anchors frontline for your squishy team"
+                        synergy_notes.append(msg)
+                        comp_reasons.append(msg)
+                    elif "bruiser" in traits:
+                        comp_bonus += 7.0
+                        synergy_notes.append("Adds durable bruiser frontline presence")
+                    elif (
+                        allies_picked >= 3
+                        and role in {"TOP", "JUNGLE"}
+                        and not traits.intersection({"tank", "frontline", "bruiser", "peel"})
+                    ):
+                        comp_bonus -= 9.5
+                        counter_notes.append("Comp risk: leaves team with 0 frontline tanks/bruisers")
+                elif traits.intersection({"tank", "frontline"}):
+                    comp_bonus += 6.0
+                    synergy_notes.append("Adds much-needed frontline durability")
 
-            if "Heavy AD" in enemy_threats and traits.intersection({"anti_ad", "tank"}):
-                comp_bonus += 8.5
-                counter_notes.append("Punishes enemy Heavy AD comp with armor scaling")
+            # 3C. Enemy Comp Threat Counters (Full Enemy 5-Man Read)
+            if "Heavy AD" in enemy_threats:
+                if "anti_ad" in traits:
+                    comp_bonus += 13.0
+                    counter_notes.append("Hard-counters enemy Heavy AD comp with armor scaling")
+                    comp_reasons.append("hard-counters enemy Heavy AD")
+                elif "tank" in traits and role in {"TOP", "JUNGLE", "UTILITY"}:
+                    comp_bonus += 9.0
+                    counter_notes.append("Punishes enemy Heavy AD comp with armor itemization")
             if "Heavy AP" in enemy_threats and "anti_ap" in traits:
-                comp_bonus += 8.5
-                counter_notes.append("Neutralizes enemy Heavy AP damage profile")
-            if "Multi-Tank" in enemy_threats and traits.intersection({"anti_tank", "hypercarry", "scaling"}):
+                comp_bonus += 13.0
+                counter_notes.append("Hard-neutralizes enemy Heavy AP magic damage")
+                comp_reasons.append("neutralizes enemy Heavy AP")
+            if has_multi_tank:
+                if "anti_tank" in traits:
+                    comp_bonus += 12.5
+                    counter_notes.append("Shreds enemy Multi-Tank frontline in teamfights")
+                    comp_reasons.append("shreds enemy multi-tank frontline")
+                elif (
+                    traits.intersection({"hypercarry", "scaling"})
+                    and dmg in {"AD", "MIXED"}
+                    and not (dmg == "AD" and needed_dmg == "AP" and (skew_severity == "critical" or allies_pure_ad >= 3))
+                ):
+                    comp_bonus += 7.5
+                    counter_notes.append("Sustained scaling DPS melts enemy Multi-Tank comp")
+                elif "assassin" in traits:
+                    comp_bonus -= 11.0
+                    counter_notes.append("Caution: flat burst assassin struggles into enemy Multi-Tank comp")
+                elif low == "jhin":
+                    comp_bonus -= 8.0
+                    counter_notes.append("Caution: reload-gated DPS struggles to shred Multi-Tank frontline")
+            if has_dive_or_assassin:
+                if traits.intersection({"anti_dash", "anti_dive", "anti_assassin", "peel"}):
+                    comp_bonus += 10.5
+                    counter_notes.append("Shuts down enemy dive/assassin threats across all lanes")
+                    comp_reasons.append("shuts down enemy dive/assassins")
+                if role == "BOTTOM":
+                    if allies_peel == 0 and allies_tanks == 0:
+                        if "immobile" in traits and not traits.intersection({"anti_dive", "mobility"}):
+                            comp_bonus -= 13.0
+                            counter_notes.append(
+                                "Comp risk: immobile carry with 0 allied peel/frontline into enemy dive"
+                            )
+                        elif traits.intersection({"anti_dive", "mobility"}):
+                            comp_bonus += 9.0
+                            synergy_notes.append("Self-peel/mobility survives enemy dive without heavy peel")
+                    elif "immobile" in traits and allies_peel == 0:
+                        comp_bonus -= 5.5
+            if "Poke/Siege" in enemy_threats:
+                if "engage" in traits:
+                    comp_bonus += 8.0
+                    counter_notes.append("Punishes enemy Poke/Siege comp with hard engage")
+                elif "sustain" in traits:
+                    comp_bonus += 6.5
+                    synergy_notes.append("Neutralizes enemy Poke/Siege chip damage with sustain")
+
+            # 3D. Allied Team Archetype & Macro Synergy
+            if allies_enchanters >= 1 and "hypercarry" in traits:
+                comp_bonus += 8.0
+                synergy_notes.append("Hypercarry scales massively with allied enchanter peel/buffs")
+            if allies_hypercarries >= 1 and role == "UTILITY" and traits.intersection({"enchanter", "peel"}):
+                comp_bonus += 8.0
+                synergy_notes.append("Peels & amplifies your allied hypercarry in teamfights")
+            if role == "BOTTOM" and "engage" in ally_partner_traits and "enchanter" not in ally_partner_traits:
+                if traits.intersection({"diver", "early", "lane_bully", "reset", "mobility"}):
+                    comp_bonus += 5.0
+                    synergy_notes.append(f"Strong follow-up kill pressure with {ally_lane_partner} engage")
+            if has_ally_yasuo and "knockup" in traits:
+                comp_bonus += 9.0
+                synergy_notes.append("Reliable knockup enables allied Yasuo Last Breath wombo")
+            if needs_waveclear and "waveclear" in traits:
                 comp_bonus += 6.5
-                counter_notes.append("Shreds enemy Multi-Tank frontline in teamfights")
-            if ("Heavy Dive/Mobility" in enemy_threats or "Assassin Threat" in enemy_threats) and traits.intersection(
-                {"anti_dash", "anti_dive", "anti_assassin", "peel"}
-            ):
-                comp_bonus += 7.5
-                counter_notes.append("Shuts down enemy dive/mobility picks across all lanes")
+                synergy_notes.append("Fixes team waveclear gap to defend sieges")
 
             # 4. Personal Riot Mastery & Recent Form (strictly secondary tie-breaker, capped <= 8.5 pts)
             comfort_score = 0.0
@@ -518,30 +693,35 @@ class StatisticalFallbackProvider(LLMProvider):
                 sample_penalty = -18.0
 
             if ranking_priority == "win_rate":
-                meta_score = (effective_wr - 49.0) * 8.8 + (4 - tier) * 0.25
+                meta_score = (effective_wr - 49.0) * 8.4 + (4 - tier) * 0.25
             else:
                 meta_score = (effective_wr - 49.0) * 4.5 + (4 - tier) * 2.8
+
+            # Cap raw single-lane counter runaway so a lane-only counter cannot override catastrophic 4-AP/4-AD comp errors
+            clamped_counter_pts = max(-7.5, min(7.5, weighted_counter_pts))
 
             total = (
                 46.0
                 + meta_score
                 + sample_penalty
-                + weighted_counter_pts * 5.8
+                + clamped_counter_pts * 5.2
                 + weighted_synergy_pts * 4.2
                 + comp_bonus
                 + comfort_score
             )
 
-            # Assign primary strategic archetype tag (Counter -> Top Win Rate -> Synergy -> Comfort tie-breaker)
-            if counter_delta >= 2.0 and meta_wr >= 50.5:
+            # Assign primary strategic archetype tag (Comp Fix -> Counter -> Top Win Rate -> Synergy -> Comfort)
+            if comp_bonus >= 15.0:
+                tag = "Comp Fix"
+            elif counter_delta >= 2.0 and meta_wr >= 50.5 and comp_bonus >= -5.0:
                 tag = "Hard Counter"
-            elif wr_rank in {1, 2, 3} and meta_wr >= 52.3:
+            elif wr_rank in {1, 2, 3} and meta_wr >= 52.3 and comp_bonus >= -5.0:
                 tag = "Top Win Rate"
-            elif weighted_synergy_pts >= 2.5 or comp_bonus >= 6.0:
+            elif weighted_synergy_pts >= 2.5 or comp_bonus >= 8.0:
                 tag = "Team Synergy"
-            elif counter_delta >= 1.2:
+            elif counter_delta >= 1.2 and comp_bonus >= -5.0:
                 tag = "Hard Counter"
-            elif comfort_score >= 4.5 and meta_wr >= 50.8 and counter_delta >= -0.5:
+            elif comfort_score >= 4.5 and meta_wr >= 50.8 and counter_delta >= -0.5 and comp_bonus >= -5.0:
                 tag = "Comfort + Meta"
             else:
                 tag = "Blind-Safe Flex"
@@ -554,6 +734,10 @@ class StatisticalFallbackProvider(LLMProvider):
                     "meta_wr": meta_wr,
                     "wr_rank": wr_rank,
                     "tier": tier,
+                    "damage_type": dmg,
+                    "comp_bonus": round(comp_bonus, 1),
+                    "comp_reasons": comp_reasons,
+                    "comp_penalty_warn": comp_penalty_warn,
                     "counter_delta": round(counter_delta, 1),
                     "synergy_delta": round(synergy_delta, 1),
                     "personal_wr": personal_wr,
@@ -581,6 +765,7 @@ class StatisticalFallbackProvider(LLMProvider):
                         continue
                     seen_scored.add(low)
                     wr = float(st.get("win_rate", 50.0))
+                    t_info = champ_traits.get(low, {})
                     flex_extras.append(
                         {
                             "name": cname,
@@ -589,6 +774,10 @@ class StatisticalFallbackProvider(LLMProvider):
                             "meta_wr": wr,
                             "wr_rank": int(st.get("win_rate_rank", 0) or 0),
                             "tier": int(st.get("tier", 3) or 3),
+                            "damage_type": t_info.get("damage_type", ""),
+                            "comp_bonus": 0.0,
+                            "comp_reasons": [],
+                            "comp_penalty_warn": "",
                             "counter_delta": 0.0,
                             "synergy_delta": 0.0,
                             "personal_wr": None,
@@ -596,19 +785,32 @@ class StatisticalFallbackProvider(LLMProvider):
                             "mastery_pts": 0,
                             "counter_notes": [f"Cross-role flex option ({wr:.1f}% OP.GG WR)"],
                             "synergy_notes": [],
-                            "traits": set(champ_traits.get(low, {}).get("traits", [])),
+                            "traits": set(t_info.get("traits", [])),
                         }
                     )
             flex_extras.sort(key=lambda x: x["meta_wr"], reverse=True)
             scored.extend(flex_extras[: max(0, 4 - len(scored))])
 
+        # Hard comp-sanity filter for selection pool:
+        # When team has a critical AP skew (3+ AP), never let pure AP champions flood the top 4 if viable AD/MIXED exist.
+        # Symmetrically, when team has a critical AD skew (3+ AD) in solo/jungle lanes, prefer AP/MIXED options.
+        selection_pool = list(scored)
+        if needed_dmg == "AD" and (skew_severity == "critical" or allies_pure_ap >= 3):
+            non_ap = [c for c in scored if c["damage_type"] != "AP"]
+            if len(non_ap) >= 4:
+                selection_pool = non_ap
+        elif needed_dmg == "AP" and (skew_severity == "critical" or allies_pure_ad >= 3) and role in {"MIDDLE", "JUNGLE", "TOP"}:
+            non_ad = [c for c in scored if c["damage_type"] != "AD"]
+            if len(non_ad) >= 4:
+                selection_pool = non_ad
+
         chosen: list[dict[str, Any]] = []
         used_tags: set[str] = set()
-        if scored:
-            chosen.append(scored[0])
-            used_tags.add(scored[0]["tag"])
+        if selection_pool:
+            chosen.append(selection_pool[0])
+            used_tags.add(selection_pool[0]["tag"])
 
-        remaining = scored[1:]
+        remaining = selection_pool[1:]
         while len(chosen) < 4 and remaining:
             best_next = remaining[0]
             diverse_cand = next(
@@ -617,18 +819,22 @@ class StatisticalFallbackProvider(LLMProvider):
                     for c in remaining
                     if c["tag"] not in used_tags
                     and (best_next["score"] - c["score"]) <= 10.0
-                    and c["meta_wr"] >= 50.5
+                    and c["meta_wr"] >= 50.0
                 ),
                 None,
             )
             pick_item = diverse_cand or best_next
             if pick_item["tag"] in used_tags:
-                if pick_item["wr_rank"] in {1, 2, 3} and "Top Win Rate" not in used_tags:
+                if pick_item["wr_rank"] in {1, 2, 3} and "Top Win Rate" not in used_tags and pick_item["comp_bonus"] >= 0:
                     pick_item["tag"] = "Top Win Rate"
                 elif pick_item["synergy_delta"] >= 2.0 and "Team Synergy" not in used_tags:
                     pick_item["tag"] = "Team Synergy"
+                elif pick_item["counter_delta"] >= 1.2 and "Hard Counter" not in used_tags:
+                    pick_item["tag"] = "Hard Counter"
                 elif pick_item["personal_games"] >= 4 and "Comfort + Meta" not in used_tags:
                     pick_item["tag"] = "Comfort + Meta"
+                elif "Blind-Safe Flex" not in used_tags:
+                    pick_item["tag"] = "Blind-Safe Flex"
             chosen.append(pick_item)
             used_tags.add(pick_item["tag"])
             remaining = [c for c in remaining if c is not pick_item]
@@ -640,6 +846,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
             )
             parts.append(wr_label)
+            if item["comp_reasons"]:
+                parts.append(item["comp_reasons"][0])
             if item["counter_delta"] > 0:
                 if direct_enemy_opp and direct_enemy_status == "predicted":
                     parts.append(f"+{item['counter_delta']}% counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
@@ -658,15 +866,16 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"{item['mastery_pts']:,} mastery pts)"
                 )
 
-            tradeoff = (
-                "Slower early lane tempo; track jungle pathing until first item spike."
-                if "scaling" in item["traits"]
-                else (
-                    "Demands proactive mid-game skirmish execution to convert early pressure."
-                    if "early" in item["traits"] or "assassin" in item["traits"]
-                    else "Balanced lane/teamfight profile; tune defensive rune shard to primary lane threat."
-                )
-            )
+            if item["comp_penalty_warn"]:
+                tradeoff = f"{item['comp_penalty_warn']}; only pick if teammates adjust damage profile."
+            elif "immobile" in item["traits"] and has_dive_or_assassin:
+                tradeoff = "Immobile into enemy dive/assassins — position tightly around peel and track enemy engage cooldowns."
+            elif "scaling" in item["traits"]:
+                tradeoff = "Slower early lane tempo; track jungle pathing until first item spike."
+            elif "early" in item["traits"] or "assassin" in item["traits"]:
+                tradeoff = "Demands proactive mid-game skirmish execution to convert early pressure."
+            else:
+                tradeoff = "Balanced lane/teamfight profile; tune defensive rune shard to primary lane threat."
 
             recs.append(
                 ChampionRecommendation(
@@ -705,11 +914,17 @@ class StatisticalFallbackProvider(LLMProvider):
             opp_summary = "unrevealed opponents"
 
         ally_desc = ", ".join(ally_champs) if ally_champs else "your team"
+        comp_headline = ""
+        if needed_dmg == "AD" and (skew_severity == "critical" or allies_pure_ap >= 3):
+            comp_headline = f" Prioritized AD physical DPS to fix {allies_pure_ap}-AP comp skew."
+        elif needed_dmg == "AP" and (skew_severity == "critical" or allies_pure_ad >= 3):
+            comp_headline = f" Prioritized AP/mixed magic threat to fix {allies_pure_ad}-AD comp skew."
+
         return DraftRecommendationPayload(
             turn_type="pick",
             strategic_summary=(
-                f"Win-rate & counter analysis for {role} evaluating {len(scored)} candidates "
-                f"against {opp_summary} and allied picks ({ally_desc})."
+                f"Full-comp, counter & win-rate analysis for {role} evaluating {len(scored)} candidates "
+                f"against {opp_summary} and allied picks ({ally_desc}).{comp_headline}"
             ),
             team_comp_gap=context.get(
                 "team_comp_gap", "Balanced damage profile and reliable engage."
@@ -780,12 +995,26 @@ class StatisticalFallbackProvider(LLMProvider):
             synergy_notes: list[str] = []
             bridge_notes: list[str] = []
 
-            if (needed_dmg == "AD" or (allies_ap >= 3 and allies_ad == 0)) and dmg in {"AD", "MIXED"}:
-                comp_bonus += 9.5
-                synergy_notes.append("Fixes heavy-AP skew with crucial AD/DPS threat")
-            elif (needed_dmg == "AP" or (allies_ad >= 3 and allies_ap == 0)) and dmg == "AP":
-                comp_bonus += 9.5
-                synergy_notes.append("Fixes heavy-AD skew with essential AP magic damage")
+            if needed_dmg == "AD" or allies_ap >= 3:
+                if dmg == "AD":
+                    comp_bonus += 15.0 if allies_ap >= 3 else 10.5
+                    synergy_notes.append("Fixes heavy-AP skew with crucial AD physical DPS")
+                elif dmg == "MIXED":
+                    comp_bonus += 9.5
+                    synergy_notes.append("Fixes heavy-AP skew with mixed AD/DPS threat")
+                elif dmg == "AP" and allies_ap >= 3:
+                    comp_bonus -= 18.0
+                    bridge_notes.append("Comp risk: stacks 4+ AP — enemies easily stack MR")
+            elif needed_dmg == "AP" or allies_ad >= 3:
+                if dmg == "AP":
+                    comp_bonus += 15.0 if allies_ad >= 3 else 10.5
+                    synergy_notes.append("Fixes heavy-AD skew with essential AP magic damage")
+                elif dmg == "MIXED":
+                    comp_bonus += 8.0
+                    synergy_notes.append("Adds mixed magic threat against enemy armor")
+                elif dmg == "AD" and allies_ad >= 3:
+                    comp_bonus -= 18.0
+                    bridge_notes.append("Comp risk: stacks 4+ AD — enemies easily stack armor")
 
             if allies_picked >= 2 and allies_tanks == 0 and traits.intersection({"tank", "frontline"}):
                 comp_bonus += 10.5

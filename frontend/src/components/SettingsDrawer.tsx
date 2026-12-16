@@ -508,7 +508,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.4.3"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.4.4"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates

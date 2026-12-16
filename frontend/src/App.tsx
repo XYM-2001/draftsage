@@ -2054,10 +2054,13 @@ export default function App() {
                     <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
                       {filteredRecommendations.map((rec) => {
                         const isBan = recommendation.turn_type === "ban";
+                        const isCompFix = rec.tag.toLowerCase().includes("comp");
                         const isComfort = rec.tag.toLowerCase().includes("comfort");
                         const isTopWr = rec.tag.toLowerCase().includes("win");
                         const tagCls = isBan
                           ? "archetype-tag archetype-tag--ban"
+                          : isCompFix
+                          ? "archetype-tag archetype-tag--comp"
                           : isComfort
                           ? "archetype-tag archetype-tag--comfort"
                           : isTopWr
