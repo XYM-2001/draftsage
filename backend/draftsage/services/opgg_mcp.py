@@ -451,53 +451,191 @@ _OFFLINE_META: dict[str, list[dict[str, Any]]] = {
         },
         {
             "champion_name": "Ezreal", "tier": 2, "win_rate": 50.4, "pick_rate": 14.1, "ban_rate": 4.8,
-            "strong_against": [("Ashe", 52.2, 1.8), ("Caitlyn", 51.9, 1.5)],
-            "weak_against": [("Jinx", 47.1, -3.1), ("Kai'Sa", 47.5, -2.7), ("Draven", 46.9, -3.3)],
-            "synergies": [("Karma", 53.8, 2.6), ("Nami", 53.4, 2.2), ("Leona", 53.1, 1.9)],
+            "strong_against": [("Ashe", 52.2, 1.8), ("Caitlyn", 51.9, 1.5), ("Blitzcrank", 53.0, 2.2)],
+            "weak_against": [("Jinx", 47.1, -3.1), ("Kai'Sa", 47.5, -2.7), ("Draven", 46.9, -3.3), ("Sivir", 47.8, -2.2)],
+            "synergies": [("Karma", 53.8, 2.6), ("Nami", 53.4, 2.2), ("Lux", 52.8, 1.8), ("Braum", 52.5, 1.6)],
+        },
+        {
+            "champion_name": "Sivir", "tier": 2, "win_rate": 52.2, "pick_rate": 6.4, "ban_rate": 2.1,
+            "strong_against": [("Caitlyn", 53.1, 2.8), ("Ezreal", 52.4, 2.0), ("Blitzcrank", 54.4, 3.6), ("Thresh", 53.3, 2.5), ("Nautilus", 53.1, 2.3), ("Morgana", 53.5, 2.7)],
+            "weak_against": [("Vayne", 47.2, -2.8), ("Draven", 47.4, -2.6), ("Twitch", 47.8, -2.2)],
+            "synergies": [("Yuumi", 54.4, 2.8), ("Lulu", 53.9, 2.3), ("Karma", 54.1, 2.5), ("Milio", 53.8, 2.2)],
+        },
+        {
+            "champion_name": "Kog'Maw", "tier": 2, "win_rate": 53.0, "pick_rate": 3.8, "ban_rate": 2.4,
+            "strong_against": [("Caitlyn", 54.8, 3.6), ("Sivir", 53.2, 2.4), ("Ezreal", 53.1, 2.3), ("Ornn", 54.5, 3.2), ("Malphite", 53.6, 2.6)],
+            "weak_against": [("Draven", 46.4, -3.6), ("Lucian", 47.2, -2.8), ("Samira", 47.1, -2.9), ("Tristana", 47.3, -2.7)],
+            "synergies": [("Lulu", 55.8, 3.8), ("Milio", 55.3, 3.4), ("Janna", 54.6, 2.8), ("Braum", 54.1, 2.4)],
+        },
+        {
+            "champion_name": "Samira", "tier": 2, "win_rate": 51.4, "pick_rate": 6.2, "ban_rate": 9.8,
+            "strong_against": [("Sivir", 53.1, 2.4), ("Kog'Maw", 53.0, 2.4), ("Lux", 53.6, 2.8), ("Jhin", 52.5, 2.0)],
+            "weak_against": [("Braum", 46.2, -3.8), ("Alistar", 46.8, -3.2), ("Janna", 47.1, -2.9), ("Nilah", 46.9, -3.1), ("Xayah", 47.4, -2.6)],
+            "synergies": [("Nautilus", 55.2, 3.8), ("Rell", 55.4, 3.9), ("Leona", 54.5, 3.1), ("Alistar", 54.8, 3.4), ("Thresh", 53.9, 2.5)],
+        },
+        {
+            "champion_name": "Lucian", "tier": 2, "win_rate": 50.8, "pick_rate": 10.4, "ban_rate": 5.6,
+            "strong_against": [("Jinx", 52.6, 2.2), ("Jhin", 52.5, 2.1), ("Kog'Maw", 52.8, 2.4), ("Smolder", 53.2, 2.8)],
+            "weak_against": [("Caitlyn", 47.6, -2.4), ("Draven", 47.2, -2.8), ("Xayah", 47.8, -2.2)],
+            "synergies": [("Nami", 55.4, 3.8), ("Braum", 55.2, 3.6), ("Milio", 54.8, 3.2), ("Nautilus", 53.6, 2.2)],
+        },
+        {
+            "champion_name": "Draven", "tier": 2, "win_rate": 51.8, "pick_rate": 5.9, "ban_rate": 13.4,
+            "strong_against": [("Kai'Sa", 53.4, 2.9), ("Jinx", 53.2, 2.7), ("Kog'Maw", 53.8, 3.2), ("Ezreal", 53.3, 2.8), ("Vayne", 53.6, 3.0)],
+            "weak_against": [("Nilah", 46.8, -3.2), ("Caitlyn", 47.8, -2.2), ("Braum", 47.4, -2.6), ("Ashe", 48.0, -2.0)],
+            "synergies": [("Nautilus", 55.0, 3.4), ("Thresh", 54.8, 3.2), ("Blitzcrank", 54.6, 3.0), ("Janna", 54.5, 2.9), ("Leona", 54.2, 2.6)],
+        },
+        {
+            "champion_name": "Vayne", "tier": 2, "win_rate": 52.1, "pick_rate": 7.4, "ban_rate": 6.8,
+            "strong_against": [("Sivir", 53.0, 2.5), ("Kai'Sa", 52.4, 2.0), ("Ornn", 55.0, 3.8), ("K'Sante", 54.6, 3.5), ("Sion", 55.2, 4.0)],
+            "weak_against": [("Caitlyn", 45.8, -4.0), ("Draven", 46.4, -3.4), ("Miss Fortune", 47.2, -2.6), ("Ashe", 47.6, -2.2)],
+            "synergies": [("Lulu", 55.4, 3.4), ("Milio", 55.0, 3.1), ("Janna", 54.8, 2.9), ("Braum", 53.8, 2.2)],
+        },
+        {
+            "champion_name": "Tristana", "tier": 2, "win_rate": 51.5, "pick_rate": 6.6, "ban_rate": 4.2,
+            "strong_against": [("Kog'Maw", 53.0, 2.5), ("Jinx", 52.4, 2.0), ("Smolder", 53.2, 2.7), ("Lux", 53.1, 2.5)],
+            "weak_against": [("Caitlyn", 47.8, -2.2), ("Draven", 47.4, -2.6), ("Xayah", 47.6, -2.4), ("Nilah", 47.2, -2.8)],
+            "synergies": [("Nautilus", 54.5, 2.8), ("Leona", 54.4, 2.7), ("Rell", 54.6, 2.9), ("Lulu", 54.2, 2.5)],
+        },
+        {
+            "champion_name": "Twitch", "tier": 2, "win_rate": 52.3, "pick_rate": 5.1, "ban_rate": 4.8,
+            "strong_against": [("Sivir", 52.6, 2.2), ("Ezreal", 52.8, 2.3), ("Jhin", 52.4, 2.0)],
+            "weak_against": [("Draven", 46.6, -3.4), ("Caitlyn", 47.4, -2.6), ("Nilah", 47.1, -2.9), ("Lucian", 47.5, -2.5)],
+            "synergies": [("Lulu", 55.6, 3.6), ("Yuumi", 54.9, 3.1), ("Milio", 54.7, 2.9), ("Rakan", 54.4, 2.6)],
+        },
+        {
+            "champion_name": "Varus", "tier": 2, "win_rate": 51.2, "pick_rate": 7.2, "ban_rate": 3.9,
+            "strong_against": [("Ashe", 52.4, 2.0), ("Caitlyn", 52.1, 1.8), ("Vayne", 52.8, 2.3)],
+            "weak_against": [("Lucian", 47.4, -2.6), ("Samira", 47.5, -2.5), ("Tristana", 47.6, -2.4)],
+            "synergies": [("Lulu", 53.8, 2.4), ("Karma", 54.0, 2.6), ("Thresh", 53.6, 2.2), ("Renata Glasc", 53.8, 2.4)],
+        },
+        {
+            "champion_name": "Nilah", "tier": 2, "win_rate": 52.7, "pick_rate": 2.9, "ban_rate": 3.6,
+            "strong_against": [("Samira", 53.6, 3.0), ("Draven", 53.4, 2.9), ("Tristana", 53.2, 2.7), ("Caitlyn", 53.5, 2.9), ("Twitch", 53.3, 2.8)],
+            "weak_against": [("Xayah", 46.8, -3.2), ("Ashe", 47.6, -2.4), ("Ziggs", 46.4, -3.6)],
+            "synergies": [("Taric", 56.2, 4.4), ("Soraka", 55.4, 3.6), ("Sona", 55.2, 3.4), ("Rell", 54.8, 3.0), ("Nautilus", 54.4, 2.7)],
+        },
+        {
+            "champion_name": "Ziggs", "tier": 2, "win_rate": 52.5, "pick_rate": 2.8, "ban_rate": 2.1,
+            "strong_against": [("Caitlyn", 54.4, 3.5), ("Nilah", 53.8, 3.2), ("Jinx", 52.8, 2.2), ("Vayne", 53.6, 2.9)],
+            "weak_against": [("Sivir", 47.4, -2.6), ("Samira", 47.6, -2.4), ("Yasuo", 46.2, -3.8)],
+            "synergies": [("Leona", 54.2, 2.6), ("Nautilus", 53.9, 2.4), ("Karma", 53.7, 2.2), ("Veigar", 53.8, 2.3)],
+        },
+        {
+            "champion_name": "Corki", "tier": 2, "win_rate": 51.4, "pick_rate": 5.5, "ban_rate": 2.6,
+            "strong_against": [("Caitlyn", 52.4, 2.0), ("Ezreal", 52.6, 2.2), ("Smolder", 52.8, 2.4)],
+            "weak_against": [("Draven", 47.4, -2.6), ("Jinx", 47.8, -2.2)],
+            "synergies": [("Nautilus", 53.6, 2.4), ("Leona", 53.5, 2.3), ("Nami", 53.4, 2.2), ("Rell", 53.8, 2.5)],
+        },
+        {
+            "champion_name": "Smolder", "tier": 2, "win_rate": 51.3, "pick_rate": 7.1, "ban_rate": 6.4,
+            "strong_against": [("Sivir", 52.4, 2.0), ("Jhin", 52.2, 1.8)],
+            "weak_against": [("Caitlyn", 46.4, -3.4), ("Draven", 46.6, -3.2), ("Lucian", 46.8, -3.0), ("Kai'Sa", 47.2, -2.6)],
+            "synergies": [("Milio", 54.6, 2.9), ("Lulu", 54.2, 2.6), ("Braum", 53.9, 2.3), ("Janna", 54.0, 2.4)],
         },
     ],
     "UTILITY": [
         {
             "champion_name": "Thresh", "tier": 1, "win_rate": 51.8, "pick_rate": 12.6, "ban_rate": 9.8,
-            "strong_against": [("Leona", 53.4, 2.3), ("Nautilus", 52.8, 1.8), ("Rell", 53.6, 2.5)],
-            "weak_against": [("Lulu", 47.4, -2.8), ("Janna", 46.9, -3.3), ("Braum", 47.8, -2.4)],
-            "synergies": [("Jinx", 54.6, 2.5), ("Kai'Sa", 54.1, 2.1), ("Jhin", 54.3, 2.2), ("Lucian", 54.4, 2.3)],
+            "strong_against": [("Leona", 53.4, 2.3), ("Nautilus", 52.8, 1.8), ("Rell", 53.6, 2.5), ("Jinx", 52.8, 2.0)],
+            "weak_against": [("Lulu", 47.4, -2.8), ("Janna", 46.9, -3.3), ("Braum", 47.8, -2.4), ("Morgana", 47.1, -2.9)],
+            "synergies": [("Jinx", 54.6, 2.5), ("Kai'Sa", 54.1, 2.1), ("Jhin", 54.3, 2.2), ("Lucian", 54.4, 2.3), ("Draven", 54.8, 2.8), ("Kalista", 55.0, 3.0)],
         },
         {
             "champion_name": "Nautilus", "tier": 1, "win_rate": 51.6, "pick_rate": 11.8, "ban_rate": 14.5,
-            "strong_against": [("Lux", 53.9, 2.9), ("Soraka", 53.5, 2.5), ("Nami", 52.8, 1.9)],
-            "weak_against": [("Braum", 46.4, -3.7), ("Janna", 46.9, -3.2), ("Rell", 47.6, -2.5)],
-            "synergies": [("Kai'Sa", 55.2, 3.3), ("Draven", 54.9, 3.0), ("Jhin", 54.4, 2.4), ("Ahri", 54.1, 2.1)],
+            "strong_against": [("Lux", 53.9, 2.9), ("Soraka", 53.5, 2.5), ("Nami", 52.8, 1.9), ("Yuumi", 54.8, 3.4)],
+            "weak_against": [("Braum", 46.4, -3.7), ("Janna", 46.9, -3.2), ("Rell", 47.6, -2.5), ("Renata Glasc", 46.2, -3.8), ("Morgana", 47.0, -3.0)],
+            "synergies": [("Samira", 55.2, 3.8), ("Kai'Sa", 55.0, 3.2), ("Draven", 54.9, 3.0), ("Corki", 53.6, 2.4), ("Miss Fortune", 53.8, 2.5), ("Jhin", 54.4, 2.4), ("Tristana", 54.5, 2.6)],
         },
         {
             "champion_name": "Lulu", "tier": 1, "win_rate": 52.4, "pick_rate": 10.9, "ban_rate": 13.2,
-            "strong_against": [("Thresh", 53.5, 2.4), ("Pyke", 54.8, 3.6), ("Leona", 53.1, 2.0), ("Lee Sin", 53.4, 2.1)],
-            "weak_against": [("Blitzcrank", 46.6, -3.6), ("Milio", 47.8, -2.4), ("Soraka", 47.9, -2.3)],
-            "synergies": [("Jinx", 55.6, 3.3), ("Vayne", 55.4, 3.1), ("Jax", 54.8, 2.6)],
+            "strong_against": [("Thresh", 53.5, 2.4), ("Pyke", 54.8, 3.6), ("Leona", 53.1, 2.0), ("Lee Sin", 53.4, 2.1), ("Samira", 53.8, 2.6)],
+            "weak_against": [("Blitzcrank", 46.6, -3.6), ("Milio", 47.8, -2.4), ("Soraka", 47.9, -2.3), ("Xerath", 47.2, -2.8)],
+            "synergies": [("Kog'Maw", 55.8, 3.8), ("Jinx", 55.6, 3.3), ("Twitch", 55.6, 3.5), ("Vayne", 55.4, 3.1), ("Zeri", 54.5, 2.6), ("Varus", 53.8, 2.2), ("Jax", 54.8, 2.6)],
         },
         {
             "champion_name": "Braum", "tier": 2, "win_rate": 52.8, "pick_rate": 6.4, "ban_rate": 5.2,
-            "strong_against": [("Nautilus", 54.8, 3.4), ("Leona", 54.2, 2.9), ("Rell", 54.0, 2.7), ("Blitzcrank", 54.6, 3.2), ("Ornn", 53.9, 2.5)],
-            "weak_against": [("Milio", 47.1, -3.1), ("Lulu", 47.5, -2.7), ("Soraka", 46.8, -3.4)],
-            "synergies": [("Lucian", 55.5, 3.4), ("Ashe", 54.9, 2.8), ("Jinx", 54.3, 2.2)],
+            "strong_against": [("Nautilus", 54.8, 3.4), ("Leona", 54.2, 2.9), ("Rell", 54.0, 2.7), ("Blitzcrank", 54.6, 3.2), ("Samira", 54.8, 3.5), ("Ornn", 53.9, 2.5)],
+            "weak_against": [("Milio", 47.1, -3.1), ("Lulu", 47.5, -2.7), ("Soraka", 46.8, -3.4), ("Zyra", 47.0, -3.0)],
+            "synergies": [("Lucian", 55.5, 3.6), ("Ashe", 54.9, 2.8), ("Jinx", 54.3, 2.2), ("Kog'Maw", 54.1, 2.4), ("Twitch", 54.0, 2.2)],
         },
         {
             "champion_name": "Rakan", "tier": 1, "win_rate": 51.9, "pick_rate": 8.3, "ban_rate": 5.6,
             "strong_against": [("Nami", 53.2, 2.1), ("Soraka", 53.6, 2.5), ("Lux", 53.8, 2.7)],
-            "weak_against": [("Janna", 46.3, -3.8), ("Poppy", 45.9, -4.2), ("Thresh", 47.5, -2.6)],
-            "synergies": [("Xayah", 56.2, 4.1), ("Kai'Sa", 54.6, 2.6), ("Orianna", 54.4, 2.4), ("Yone", 54.3, 2.3)],
+            "weak_against": [("Janna", 46.3, -3.8), ("Poppy", 45.9, -4.2), ("Thresh", 47.5, -2.6), ("Morgana", 47.2, -2.8)],
+            "synergies": [("Xayah", 56.2, 4.1), ("Kai'Sa", 54.6, 2.6), ("Samira", 54.4, 2.5), ("Twitch", 54.4, 2.5), ("Orianna", 54.4, 2.4), ("Yone", 54.3, 2.3)],
         },
         {
             "champion_name": "Janna", "tier": 2, "win_rate": 53.3, "pick_rate": 6.9, "ban_rate": 6.1,
-            "strong_against": [("Rakan", 55.1, 3.6), ("Leona", 54.5, 3.1), ("Nautilus", 54.2, 2.8), ("Alistar", 54.8, 3.4), ("Lee Sin", 54.3, 2.9), ("Jarvan IV", 54.0, 2.6)],
-            "weak_against": [("Soraka", 47.4, -2.8), ("Nami", 47.8, -2.4), ("Blitzcrank", 47.2, -3.0)],
-            "synergies": [("Jinx", 55.0, 2.7), ("Vayne", 54.8, 2.5), ("Draven", 54.5, 2.2)],
+            "strong_against": [("Rakan", 55.1, 3.6), ("Leona", 54.5, 3.1), ("Nautilus", 54.2, 2.8), ("Alistar", 54.8, 3.4), ("Samira", 54.1, 2.9), ("Lee Sin", 54.3, 2.9), ("Jarvan IV", 54.0, 2.6)],
+            "weak_against": [("Soraka", 47.4, -2.8), ("Nami", 47.8, -2.4), ("Blitzcrank", 47.2, -3.0), ("Sona", 47.6, -2.4)],
+            "synergies": [("Jinx", 55.0, 2.7), ("Vayne", 54.8, 2.5), ("Draven", 54.5, 2.4), ("Kog'Maw", 54.6, 2.6), ("Yasuo", 54.5, 2.6)],
         },
         {
             "champion_name": "Milio", "tier": 2, "win_rate": 52.9, "pick_rate": 7.1, "ban_rate": 5.8,
-            "strong_against": [("Braum", 53.2, 2.2), ("Nautilus", 53.5, 2.4), ("Ashe", 54.0, 2.9)],
-            "weak_against": [("Blitzcrank", 46.7, -3.4), ("Pyke", 47.0, -3.1)],
-            "synergies": [("Jinx", 55.4, 3.0), ("Caitlyn", 54.6, 2.5), ("Ashe", 54.4, 2.2)],
+            "strong_against": [("Braum", 53.2, 2.2), ("Nautilus", 53.5, 2.4), ("Ashe", 54.0, 2.9), ("Leona", 53.4, 2.4)],
+            "weak_against": [("Blitzcrank", 46.7, -3.4), ("Pyke", 47.0, -3.1), ("Xerath", 47.4, -2.6)],
+            "synergies": [("Jinx", 55.4, 3.2), ("Kog'Maw", 55.3, 3.3), ("Lucian", 54.8, 3.0), ("Caitlyn", 54.6, 2.5), ("Ashe", 54.4, 2.3), ("Vayne", 55.0, 3.0)],
+        },
+        {
+            "champion_name": "Nami", "tier": 1, "win_rate": 52.2, "pick_rate": 11.4, "ban_rate": 4.2,
+            "strong_against": [("Janna", 52.8, 2.2), ("Braum", 52.9, 2.3), ("Soraka", 52.4, 1.9)],
+            "weak_against": [("Blitzcrank", 46.8, -3.2), ("Nautilus", 47.4, -2.6), ("Pyke", 47.2, -2.8), ("Rakan", 47.5, -2.5)],
+            "synergies": [("Lucian", 55.4, 3.8), ("Jhin", 54.1, 2.3), ("Draven", 54.0, 2.2), ("Caitlyn", 53.8, 2.1), ("Ezreal", 53.4, 2.0)],
+        },
+        {
+            "champion_name": "Leona", "tier": 2, "win_rate": 51.8, "pick_rate": 8.6, "ban_rate": 7.2,
+            "strong_against": [("Lux", 54.1, 3.1), ("Xerath", 54.4, 3.3), ("Soraka", 53.6, 2.6), ("Yuumi", 54.5, 3.2)],
+            "weak_against": [("Braum", 46.2, -3.6), ("Janna", 46.4, -3.4), ("Morgana", 46.8, -3.1), ("Thresh", 47.2, -2.6), ("Alistar", 47.4, -2.4)],
+            "synergies": [("Miss Fortune", 55.2, 3.3), ("Kai'Sa", 54.8, 2.9), ("Samira", 54.5, 2.9), ("Tristana", 54.4, 2.7), ("Draven", 54.2, 2.6)],
+        },
+        {
+            "champion_name": "Rell", "tier": 2, "win_rate": 52.3, "pick_rate": 5.4, "ban_rate": 4.1,
+            "strong_against": [("Nautilus", 54.6, 3.2), ("Leona", 53.8, 2.6), ("Blitzcrank", 53.6, 2.5), ("Tahm Kench", 54.4, 3.1)],
+            "weak_against": [("Janna", 46.4, -3.5), ("Poppy", 46.0, -3.9), ("Thresh", 46.8, -3.1), ("Braum", 47.2, -2.7)],
+            "synergies": [("Samira", 55.4, 3.9), ("Miss Fortune", 55.0, 3.2), ("Nilah", 54.8, 3.0), ("Kai'Sa", 54.4, 2.7), ("Tristana", 54.6, 2.8)],
+        },
+        {
+            "champion_name": "Lux", "tier": 2, "win_rate": 51.2, "pick_rate": 9.2, "ban_rate": 8.8,
+            "strong_against": [("Soraka", 52.6, 2.1), ("Sona", 53.2, 2.6), ("Yuumi", 53.4, 2.7), ("Janna", 52.4, 1.9)],
+            "weak_against": [("Nautilus", 46.4, -3.5), ("Blitzcrank", 46.2, -3.7), ("Leona", 46.6, -3.3), ("Pyke", 46.8, -3.1)],
+            "synergies": [("Caitlyn", 52.8, 2.4), ("Jhin", 52.5, 2.2), ("Ezreal", 52.0, 1.8), ("Varus", 52.1, 1.9)],
+        },
+        {
+            "champion_name": "Blitzcrank", "tier": 2, "win_rate": 51.7, "pick_rate": 7.8, "ban_rate": 16.4,
+            "strong_against": [("Lulu", 53.8, 3.2), ("Milio", 53.6, 3.0), ("Soraka", 54.0, 3.4), ("Lux", 54.2, 3.5), ("Jinx", 53.2, 2.6)],
+            "weak_against": [("Sivir", 46.0, -3.8), ("Morgana", 46.2, -3.6), ("Braum", 46.4, -3.4), ("Alistar", 46.8, -3.0), ("Ezreal", 47.4, -2.5)],
+            "synergies": [("Jinx", 54.8, 3.2), ("Draven", 54.6, 3.0), ("Kai'Sa", 53.8, 2.4), ("Jhin", 53.8, 2.3), ("Miss Fortune", 53.9, 2.4)],
+        },
+        {
+            "champion_name": "Alistar", "tier": 2, "win_rate": 52.1, "pick_rate": 5.8, "ban_rate": 3.4,
+            "strong_against": [("Blitzcrank", 53.8, 2.9), ("Leona", 53.2, 2.4), ("Samira", 53.6, 2.9), ("Pyke", 53.4, 2.6)],
+            "weak_against": [("Janna", 46.0, -3.8), ("Morgana", 46.9, -3.0), ("Zyra", 47.0, -2.9), ("Sylas", 46.6, -3.3)],
+            "synergies": [("Samira", 54.8, 3.4), ("Kai'Sa", 54.3, 2.6), ("Yasuo", 55.2, 3.5), ("Kalista", 54.4, 2.7), ("Tristana", 54.2, 2.5)],
+        },
+        {
+            "champion_name": "Renata Glasc", "tier": 2, "win_rate": 52.6, "pick_rate": 3.4, "ban_rate": 2.2,
+            "strong_against": [("Nautilus", 54.8, 3.6), ("Leona", 53.9, 2.8), ("Samira", 54.2, 3.1), ("Alistar", 53.6, 2.6)],
+            "weak_against": [("Xerath", 46.6, -3.2), ("Vel'Koz", 46.8, -3.0), ("Lux", 47.4, -2.5), ("Sona", 47.2, -2.6)],
+            "synergies": [("Kalista", 55.2, 3.4), ("Draven", 54.4, 2.7), ("Varus", 53.8, 2.3), ("Jinx", 54.0, 2.4)],
+        },
+        {
+            "champion_name": "Morgana", "tier": 2, "win_rate": 51.4, "pick_rate": 6.4, "ban_rate": 14.2,
+            "strong_against": [("Blitzcrank", 54.2, 3.5), ("Thresh", 53.4, 2.8), ("Nautilus", 53.6, 2.9), ("Leona", 53.8, 3.1)],
+            "weak_against": [("Sivir", 46.6, -3.2), ("Karma", 47.2, -2.6), ("Lux", 47.6, -2.2), ("Xerath", 47.0, -2.8)],
+            "synergies": [("Caitlyn", 54.6, 3.1), ("Jhin", 54.2, 2.7), ("Miss Fortune", 53.6, 2.2)],
+        },
+        {
+            "champion_name": "Karma", "tier": 2, "win_rate": 51.6, "pick_rate": 9.8, "ban_rate": 6.2,
+            "strong_against": [("Morgana", 52.8, 2.3), ("Braum", 53.0, 2.4), ("Thresh", 52.4, 1.9)],
+            "weak_against": [("Blitzcrank", 47.0, -2.9), ("Pyke", 47.4, -2.5), ("Soraka", 47.6, -2.3)],
+            "synergies": [("Ezreal", 53.8, 2.6), ("Caitlyn", 54.4, 2.9), ("Sivir", 54.1, 2.5), ("Varus", 54.0, 2.6), ("Jhin", 53.9, 2.4)],
+        },
+        {
+            "champion_name": "Soraka", "tier": 2, "win_rate": 52.4, "pick_rate": 5.6, "ban_rate": 3.8,
+            "strong_against": [("Janna", 53.2, 2.6), ("Braum", 53.6, 3.0), ("Lulu", 52.6, 2.1), ("Karma", 52.8, 2.2)],
+            "weak_against": [("Blitzcrank", 46.2, -3.7), ("Nautilus", 46.8, -3.1), ("Pyke", 46.6, -3.3), ("Leona", 47.0, -2.9)],
+            "synergies": [("Nilah", 55.4, 3.6), ("Jinx", 54.4, 2.6), ("Kog'Maw", 54.2, 2.5), ("Ashe", 53.9, 2.2)],
         },
     ],
 }
@@ -1024,6 +1162,111 @@ def parse_opgg_mayhem_page_augments(html: str) -> list[AramAugmentInfo]:
     return assign_augment_pool_percentiles(parsed)
 
 
+def parse_opgg_counters_page(
+    html: str,
+    baseline_wr: float = 50.0,
+) -> tuple[list[MatchupEdge], list[MatchupEdge]]:
+    """Parse OP.GG's full 35–60+ champion counter matchup table from its Next.js RSC stream.
+
+    Returns `(strong_against, weak_against)` from the queried champion's perspective, using
+    Bayesian sample-size shrinkage (`min_sample=220`) so tiny cheese samples never eclipse
+    high-volume real lane counters, and blending absolute (50%) + baseline-relative deltas.
+    """
+    if not html:
+        return ([], [])
+    payload = _extract_next_f_stream(html)
+    decoder = json.JSONDecoder()
+
+    best_rows: list[dict[str, Any]] = []
+    for match in re.finditer(r'\{\s*"data"\s*:\s*\[\s*\{\s*"play"\s*:', payload):
+        idx = match.start()
+        try:
+            obj, _ = decoder.raw_decode(payload, idx)
+        except json.JSONDecodeError:
+            continue
+        rows = obj.get("data") if isinstance(obj, dict) else None
+        if not isinstance(rows, list) or len(rows) < 5:
+            continue
+        valid = [
+            r
+            for r in rows
+            if isinstance(r, dict)
+            and isinstance(r.get("champion"), dict)
+            and r["champion"].get("name")
+            and "play" in r
+        ]
+        if len(valid) > len(best_rows):
+            best_rows = valid
+
+    if not best_rows:
+        return ([], [])
+
+    strong: list[MatchupEdge] = []
+    weak: list[MatchupEdge] = []
+    seen: set[str] = set()
+    base_wr = float(baseline_wr or 50.0)
+    if base_wr <= 1.0:
+        base_wr *= 100.0
+
+    for row in best_rows:
+        champ_obj = row.get("champion") or {}
+        opp_name = str(champ_obj.get("name") or "").strip()
+        if not opp_name or opp_name.lower() in seen:
+            continue
+        seen.add(opp_name.lower())
+
+        play = int(row.get("play") or 0)
+        if play < 30:
+            continue
+        win = row.get("win")
+        if play > 0 and win is not None:
+            raw_wr = (float(win) / float(play)) * 100.0
+        else:
+            raw_wr = float(row.get("win_rate", base_wr))
+            if raw_wr <= 1.0:
+                raw_wr *= 100.0
+
+        # Bayesian shrinkage toward champion baseline for low-sample (<220 games) matchups
+        if play < 220:
+            weight = play / 220.0
+            adj_wr = base_wr + (raw_wr - base_wr) * weight
+        else:
+            adj_wr = raw_wr
+
+        abs_delta = adj_wr - 50.0
+        rel_delta = adj_wr - base_wr
+
+        # Classify from queried champion's perspective:
+        # - weak_against: opponent beats this champion (abs_delta <= -0.5 OR rel_delta <= -1.2)
+        # - strong_against: this champion beats opponent (abs_delta >= 0.5 OR rel_delta >= 1.2)
+        if abs_delta <= -0.5 or rel_delta <= -1.2:
+            # Effective counter strength blends absolute win-rate deficit + baseline shift
+            eff_delta = min(abs_delta, rel_delta * 0.85) if abs_delta < 0 else rel_delta * 0.75
+            weak.append(
+                MatchupEdge(
+                    opponent=opp_name,
+                    win_rate=round(adj_wr, 1),
+                    delta=round(eff_delta, 1),
+                    games=play,
+                )
+            )
+        elif abs_delta >= 0.5 or rel_delta >= 1.2:
+            eff_delta = max(abs_delta, rel_delta * 0.85) if abs_delta > 0 else rel_delta * 0.75
+            strong.append(
+                MatchupEdge(
+                    opponent=opp_name,
+                    win_rate=round(adj_wr, 1),
+                    delta=round(eff_delta, 1),
+                    games=play,
+                )
+            )
+
+    # Prioritize genuine counters with reliable play volume (e.g., 2,000+ games over 250-game cheese)
+    weak.sort(key=lambda e: (e.delta * min(1.0, (e.games / 800.0) ** 0.35), e.win_rate))
+    strong.sort(key=lambda e: (e.delta * min(1.0, (e.games / 800.0) ** 0.35), e.win_rate), reverse=True)
+    return (strong[:25], weak[:30])
+
+
 def parse_opgg_compact_response(text: str) -> Any:
     """Parse OP.GG MCP compact class-expression responses into standard Python dicts/lists.
 
@@ -1321,7 +1564,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.4.6"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.4.7"},
                 },
             )
 
@@ -1377,7 +1620,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.4.6",
+                "client_app": "DraftSage/0.4.7",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1460,7 +1703,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.4.6",
+                        "client_app": "DraftSage/0.4.7",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1643,8 +1886,8 @@ class OpggMcpClient:
                 self._live_fail_until = time.monotonic() + 15.0
                 logger.warning("OP.GG MCP batch fetch unavailable (%s); using offline patch snapshot.", exc)
 
-        # Immediately return offline snapshot across all 5 roles instead of retrying 5 dead HTTP calls
-        return {
+        # Immediately return (and briefly memoize until outage backoff expires) offline snapshot across all 5 roles
+        offline_all = {
             role: _to_role_stats(
                 role,
                 _OFFLINE_META.get(role, _OFFLINE_META["MIDDLE"]),
@@ -1654,6 +1897,11 @@ class OpggMcpClient:
             )
             for role in roles
         }
+        if self._live_fail_until > time.monotonic():
+            self._mem_lanes = offline_all
+            self._mem_lanes_expires_at = self._live_fail_until
+            self._mem_lanes_sort_key = want_sort_key
+        return {role: list(offline_all[role]) for role in roles}
 
     async def find_champion_across_roles(
         self, champion_name: str
@@ -1671,10 +1919,39 @@ class OpggMcpClient:
                         best = entry
         return best
 
+    async def _fetch_opgg_counters_page(
+        self,
+        champion_name: str,
+        opgg_pos: str,
+        baseline_wr: float,
+    ) -> tuple[list[MatchupEdge], list[MatchupEdge]]:
+        """Fetch OP.GG's full 35–60+ champion matchup table for accurate counter picks."""
+        if "op.gg" not in (self.mcp_url or "").lower():
+            return ([], [])
+        slug = _to_opgg_mayhem_slug(champion_name)
+        if not slug:
+            return ([], [])
+        url = f"https://op.gg/lol/champions/{slug}/counters/{opgg_pos}"
+        if self.tier and self.tier != "emerald_plus":
+            url = f"{url}?tier={self.tier}"
+        try:
+            http = self._get_http()
+            resp = await http.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                follow_redirects=True,
+                timeout=3.0,
+            )
+            if resp.status_code == 200 and resp.text:
+                return parse_opgg_counters_page(resp.text, baseline_wr=baseline_wr)
+        except Exception as exc:
+            logger.debug("OP.GG full counters page unavailable for %s/%s: %s", slug, opgg_pos, exc)
+        return ([], [])
+
     async def get_champion_analysis(
         self, champion_name: str, role: str
     ) -> ChampionMetaStats | None:
-        """Fetch live counter matchups & synergies for one champion via OP.GG MCP or snapshot."""
+        """Fetch full live counter matchups (35-60+ opponents) & synergies via OP.GG or snapshot."""
         norm_role = role.upper()
         mem_key = f"{champion_name.lower()}:{norm_role}:{self.tier}"
         now = time.monotonic()
@@ -1688,7 +1965,7 @@ class OpggMcpClient:
             None,
         )
 
-        cache_key = f"opgg:champ:v3:{champion_name.lower()}:{norm_role}:{self.tier}"
+        cache_key = f"opgg:champ:v4:{champion_name.lower()}:{norm_role}:{self.tier}"
         if self.cache:
             cached = self.cache.get(cache_key)
             if cached:
@@ -1719,21 +1996,90 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.4.6",
+            "client_app": "DraftSage/0.4.7",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
 
+        baseline_wr = base.win_rate if base else 50.0
+        mcp_raw: Any = None
+        full_strong: list[MatchupEdge] = []
+        full_weak: list[MatchupEdge] = []
+
         try:
-            raw = await self.call_tool("lol_get_champion_analysis", args)
-            if isinstance(raw, dict) and raw.get("data"):
-                merged = self._parse_champion_analysis(champion_name, norm_role, raw["data"], base)
-                self._cache_put(self._mem_champ_analysis, mem_key, (now + min(self.cache_ttl_seconds, 1800), merged))
-                if self.cache:
-                    self.cache.set(cache_key, merged.model_dump(mode="json"), ttl_seconds=self.cache_ttl_seconds)
-                return merged
+            mcp_coro = self.call_tool("lol_get_champion_analysis", args)
+            web_coro = self._fetch_opgg_counters_page(champion_name, opgg_pos, baseline_wr)
+            res_mcp, res_web = await asyncio.gather(mcp_coro, web_coro, return_exceptions=True)
+            if isinstance(res_mcp, dict) and res_mcp.get("data"):
+                mcp_raw = res_mcp["data"]
+            if isinstance(res_web, tuple) and len(res_web) == 2:
+                full_strong, full_weak = res_web
         except Exception as exc:
             logger.debug("OP.GG champion analysis fallback for %s: %s", champion_name, exc)
+
+        if mcp_raw is not None or full_strong or full_weak:
+            if mcp_raw is not None:
+                merged = self._parse_champion_analysis(champion_name, norm_role, mcp_raw, base)
+            else:
+                merged = (
+                    base.model_copy(deep=True)
+                    if base is not None
+                    else ChampionMetaStats(
+                        champion_name=champion_name,
+                        role=norm_role,
+                        tier=3,
+                        win_rate=baseline_wr,
+                        pick_rate=5.0,
+                        ban_rate=5.0,
+                        data_source="opgg_mcp",
+                    )
+                )
+
+            # Merge full 35–60+ OP.GG matchup table FIRST (exact high-volume data), then MCP, then curated fallback
+            strong_by_opp: dict[str, MatchupEdge] = {}
+            weak_by_opp: dict[str, MatchupEdge] = {}
+            for edge in full_strong:
+                strong_by_opp[edge.opponent.lower()] = edge
+            for edge in full_weak:
+                weak_by_opp[edge.opponent.lower()] = edge
+            for edge in merged.strong_against:
+                low = edge.opponent.lower()
+                if low not in strong_by_opp and low not in weak_by_opp:
+                    strong_by_opp[low] = edge
+            for edge in merged.weak_against:
+                low = edge.opponent.lower()
+                if low not in weak_by_opp and low not in strong_by_opp:
+                    weak_by_opp[low] = edge
+            if base is not None:
+                for edge in base.strong_against:
+                    low = edge.opponent.lower()
+                    if low not in strong_by_opp and low not in weak_by_opp:
+                        strong_by_opp[low] = edge
+                for edge in base.weak_against:
+                    low = edge.opponent.lower()
+                    if low not in weak_by_opp and low not in strong_by_opp:
+                        weak_by_opp[low] = edge
+
+            merged_weak = sorted(
+                weak_by_opp.values(),
+                key=lambda e: (e.delta * min(1.0, (max(e.games, 150) / 800.0) ** 0.35), e.win_rate),
+            )[:30]
+            merged_strong = sorted(
+                strong_by_opp.values(),
+                key=lambda e: (e.delta * min(1.0, (max(e.games, 150) / 800.0) ** 0.35), e.win_rate),
+                reverse=True,
+            )[:25]
+            merged = merged.model_copy(
+                update={
+                    "strong_against": merged_strong,
+                    "weak_against": merged_weak,
+                    "data_source": "opgg_mcp",
+                }
+            )
+            self._cache_put(self._mem_champ_analysis, mem_key, (now + min(self.cache_ttl_seconds, 1800), merged))
+            if self.cache:
+                self.cache.set(cache_key, merged.model_dump(mode="json"), ttl_seconds=self.cache_ttl_seconds)
+            return merged
 
         return base
 
@@ -1755,13 +2101,26 @@ class OpggMcpClient:
         if cached_mem and now < cached_mem[0]:
             return list(cached_mem[1])
 
-        cache_key = f"opgg:syn:v1:{mem_key}"
+        cache_key = f"opgg:syn:v2:{mem_key}"
         if self.cache:
             cached = self.cache.get(cache_key)
             if isinstance(cached, list) and cached:
                 edges = [SynergyEdge.model_validate(item) for item in cached]
                 self._cache_put(self._mem_synergies, mem_key, (now + min(self.cache_ttl_seconds, 1800), edges))
                 return list(edges)
+
+        # Collect curated synergy priors for this champion so niche iconic duos outside OP.GG's top-10 popularity still appear
+        curated_edges: list[SynergyEdge] = []
+        for r_list in _OFFLINE_META.values():
+            for row in r_list:
+                if row["champion_name"].lower() == champion_name.lower():
+                    curated_edges = [
+                        SynergyEdge(ally=a, win_rate=w, synergy_delta=d)
+                        for a, w, d in row.get("synergies", [])
+                    ]
+                    break
+            if curated_edges:
+                break
 
         opgg_my = _ROLE_TO_OPGG_POS.get(norm_my)
         opgg_target = _ROLE_TO_OPGG_POS.get(norm_target)
@@ -1777,7 +2136,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.6",
+                        "client_app": "DraftSage/0.4.7",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -1810,8 +2169,17 @@ class OpggMcpClient:
                                 synergy_delta=round(s_wr - 50.0, 1),
                             )
                         )
+                    # Supplement with curated iconic duos NOT in OP.GG's top-10 popularity slice (live OP.GG always takes priority)
+                    target_lane_names = {
+                        r["champion_name"].lower() for r in _OFFLINE_META.get(norm_target, [])
+                    }
+                    for ce in curated_edges:
+                        low_a = ce.ally.lower()
+                        if low_a not in seen and (not target_lane_names or low_a in target_lane_names):
+                            seen.add(low_a)
+                            edges.append(ce)
                     edges.sort(key=lambda e: (e.win_rate, e.synergy_delta), reverse=True)
-                    top_edges = edges[:20]
+                    top_edges = edges[:24]
                     if top_edges:
                         self._cache_put(
                             self._mem_synergies,
@@ -1829,19 +2197,8 @@ class OpggMcpClient:
                 logger.debug("OP.GG synergy fetch fallback for %s (%s->%s): %s", champion_name, norm_my, norm_target, exc)
 
         # Fallback to curated offline synergy edges for this champion (cached briefly to avoid repeat waits)
-        fallback_edges: list[SynergyEdge] = []
-        for r_list in _OFFLINE_META.values():
-            for row in r_list:
-                if row["champion_name"].lower() == champion_name.lower():
-                    fallback_edges = [
-                        SynergyEdge(ally=a, win_rate=w, synergy_delta=d)
-                        for a, w, d in row.get("synergies", [])
-                    ]
-                    break
-            if fallback_edges:
-                break
-        self._cache_put(self._mem_synergies, mem_key, (now + 180.0, fallback_edges))
-        return list(fallback_edges)
+        self._cache_put(self._mem_synergies, mem_key, (now + 180.0, curated_edges))
+        return list(curated_edges)
 
     async def get_champion_mayhem_augments(
         self,
@@ -1937,7 +2294,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.4.6",
+                        "client_app": "DraftSage/0.4.7",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2074,7 +2431,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.6",
+                        "client_app": "DraftSage/0.4.7",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
