@@ -1564,7 +1564,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.4.7"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.4.8"},
                 },
             )
 
@@ -1620,7 +1620,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.4.7",
+                "client_app": "DraftSage/0.4.8",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1703,7 +1703,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.4.7",
+                        "client_app": "DraftSage/0.4.8",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1996,7 +1996,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.4.7",
+            "client_app": "DraftSage/0.4.8",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2136,7 +2136,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.7",
+                        "client_app": "DraftSage/0.4.8",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2294,7 +2294,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.4.7",
+                        "client_app": "DraftSage/0.4.8",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2431,7 +2431,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.7",
+                        "client_app": "DraftSage/0.4.8",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None

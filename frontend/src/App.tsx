@@ -314,14 +314,32 @@ export default function App() {
 
   const copyChampionName = useCallback(
     async (name: string) => {
+      let copiedOk = false;
       try {
         await navigator.clipboard.writeText(name);
+        copiedOk = true;
       } catch {
-        // Fallback when clipboard permission is unavailable
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = name;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copiedOk = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {
+          copiedOk = false;
+        }
       }
-      setCopiedChamp(name);
-      pushToast(`Copied "${name}" — paste in League Client search`, "success");
-      window.setTimeout(() => setCopiedChamp((prev) => (prev === name ? "" : prev)), 1500);
+      if (copiedOk) {
+        setCopiedChamp(name);
+        pushToast(`Copied "${name}" — paste in League Client search`, "success");
+        window.setTimeout(() => setCopiedChamp((prev) => (prev === name ? "" : prev)), 1500);
+      } else {
+        pushToast(`Could not copy "${name}" — type it directly in League Client`, "warn");
+      }
     },
     [pushToast]
   );
@@ -483,6 +501,7 @@ export default function App() {
       ws = new WebSocket(buildWsUrl());
       ws.onopen = () => {
         setWsConnected(true);
+        setErrorMsg("");
         reconnectDelayMs = 1500;
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
@@ -899,19 +918,36 @@ export default function App() {
     const recs = recommendation?.recommendations ?? [];
     if (recFilter === "all") return recs;
     if (recFilter === "winrate") {
-      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate);
+      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate || a.rank - b.rank);
     }
     if (recFilter === "comfort") {
-      const m = recs.filter((r) => r.personal_games > 0 || r.tag.toLowerCase().includes("comfort"));
-      return m.length ? m : recs;
+      return [...recs].sort((a, b) => {
+        const aHas = a.personal_games > 0 || a.mastery_points >= 50_000 ? 1 : 0;
+        const bHas = b.personal_games > 0 || b.mastery_points >= 50_000 ? 1 : 0;
+        if (bHas !== aHas) return bHas - aHas;
+        return (
+          b.personal_games - a.personal_games ||
+          b.mastery_points - a.mastery_points ||
+          a.rank - b.rank
+        );
+      });
     }
     if (recFilter === "counter") {
-      const m = recs.filter((r) => r.matchup_delta > 0 || r.tag.toLowerCase().includes("counter"));
-      return m.length ? m : recs;
+      return [...recs].sort((a, b) => b.matchup_delta - a.matchup_delta || a.rank - b.rank);
     }
     if (recFilter === "synergy") {
-      const m = recs.filter((r) => r.tag.toLowerCase().includes("synergy") || r.synergy_notes.length > 0);
-      return m.length ? m : recs;
+      const synScore = (r: (typeof recs)[number]) => {
+        const badges = r.signal_badges ?? [];
+        const notesText = r.synergy_notes.join(" ").toLowerCase();
+        let sc = 0;
+        if (badges.some((b) => b.includes("Duo") && !b.startsWith("⚠"))) sc += 30;
+        if (badges.some((b) => b.includes("Balance") || b.includes("Frontline") || b.includes("Engage"))) sc += 15;
+        if (badges.some((b) => b.includes("Weak Duo"))) sc -= 25;
+        if (r.tag.toLowerCase().includes("synergy") || r.tag.toLowerCase().includes("comp")) sc += 12;
+        if (notesText.includes("bot+sup") || notesText.includes("duo wr")) sc += 10;
+        return sc;
+      };
+      return [...recs].sort((a, b) => synScore(b) - synScore(a) || a.rank - b.rank);
     }
     return recs;
   }, [recommendation, recFilter]);
@@ -969,7 +1005,7 @@ export default function App() {
     draft.my_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
     draft.their_bans.forEach((b) => b.champion_name && set.add(b.champion_name.toLowerCase()));
     draft.my_team.forEach((s) => {
-      if (isAramMode && s.is_self) return;
+      if (s.is_self && (isAramMode || !s.locked_in)) return;
       if (s.champion_name) set.add(s.champion_name.toLowerCase());
     });
     draft.their_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
@@ -1220,7 +1256,13 @@ export default function App() {
           >
             <Cpu size={13} />
             <span>{activeProvider?.display_name.split(" (")[0] ?? "Instant Engine"}</span>
-            {wsConnected && <span className="mono" style={{ opacity: 0.65 }}>· WS</span>}
+            {wsConnected ? (
+              <span className="mono" style={{ opacity: 0.65 }}>· WS</span>
+            ) : (
+              <span className="ws-reconnecting-tag" title="Reconnecting live sync to local backend...">
+                · Reconnecting
+              </span>
+            )}
           </button>
 
           <button
@@ -1496,15 +1538,26 @@ export default function App() {
             {errorMsg && (
               <div
                 className="failover-banner"
+                role="alert"
                 style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}
               >
                 <div className="failover-banner-content">
-                  <AlertTriangle size={16} />
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
                   <div>
                     <strong>Connection Notice</strong>
                     <p style={{ color: "#fecaca" }}>{errorMsg}</p>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  style={{ color: "#fecaca" }}
+                  onClick={() => setErrorMsg("")}
+                  title="Dismiss notice"
+                  aria-label="Dismiss notice"
+                >
+                  <X size={14} />
+                </button>
               </div>
             )}
 
@@ -1661,15 +1714,26 @@ export default function App() {
             {errorMsg && (
               <div
                 className="failover-banner"
+                role="alert"
                 style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}
               >
                 <div className="failover-banner-content">
-                  <AlertTriangle size={16} />
+                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
                   <div>
                     <strong>Connection Notice</strong>
                     <p style={{ color: "#fecaca" }}>{errorMsg}</p>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--icon"
+                  style={{ color: "#fecaca" }}
+                  onClick={() => setErrorMsg("")}
+                  title="Dismiss notice"
+                  aria-label="Dismiss notice"
+                >
+                  <X size={14} />
+                </button>
               </div>
             )}
 
@@ -1962,6 +2026,28 @@ export default function App() {
                           {recommendation.strategic_summary}
                         </p>
 
+                        {recommendation.team_comp_gap && (() => {
+                          const isCriticalCompGap =
+                            recommendation.team_comp_gap.toUpperCase().includes("CRITICAL") ||
+                            draft?.team_comp.damage_skew_severity === "critical";
+                          return (
+                            <div
+                              id="team-comp-gap-banner"
+                              className={`comp-gap-banner ${isCriticalCompGap ? "comp-gap-banner--critical" : ""}`}
+                              role="status"
+                            >
+                              {isCriticalCompGap ? (
+                                <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                              ) : (
+                                <ShieldCheck size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                              )}
+                              <span>
+                                <strong>Comp Read:</strong> {recommendation.team_comp_gap}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
                         {/* Summoner's Rift Lane Matchup & Predicted Opponent Read */}
                         {!isAramMode &&
                           laneRead &&
@@ -2112,6 +2198,8 @@ export default function App() {
                         const wrBarPct = Math.max(8, Math.min(100, ((rec.meta_win_rate - 46) / 9) * 100));
                         const poolStatus = rec.pool_status || "";
                         const augments = rec.recommended_augments ?? [];
+                        const dmgUpper = (rec.damage_type || "").toUpperCase();
+                        const signalBadges = rec.signal_badges ?? [];
 
                         return (
                           <article
@@ -2127,6 +2215,14 @@ export default function App() {
                                 <div className="rec-name-block">
                                   <h3>
                                     {rec.champion_name}
+                                    {dmgUpper && (
+                                      <span
+                                        className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}
+                                        title={`Primary damage profile: ${dmgUpper}`}
+                                      >
+                                        {dmgUpper}
+                                      </span>
+                                    )}
                                     {poolStatus === "current" && (
                                       <span className="pool-badge pool-badge--current">KEEP CURRENT</span>
                                     )}
@@ -2243,6 +2339,25 @@ export default function App() {
                                 </button>
                               </div>
                             </div>
+
+                            {signalBadges.length > 0 && (
+                              <div className="signal-badge-row" aria-label="Draft intelligence signals">
+                                {signalBadges.map((badge) => {
+                                  const isWarn = badge.startsWith("⚠");
+                                  const isDuo = /duo|2v2|wombo/i.test(badge);
+                                  const badgeCls = isWarn
+                                    ? "signal-badge signal-badge--warn"
+                                    : isDuo
+                                    ? "signal-badge signal-badge--duo"
+                                    : "signal-badge signal-badge--good";
+                                  return (
+                                    <span key={badge} className={badgeCls}>
+                                      {badge}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
 
                             <p className="rec-rationale">{rec.rationale}</p>
 

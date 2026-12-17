@@ -148,7 +148,14 @@ export const TeamRail = memo(function TeamRail({
               {isEnemyComp ? "Enemy Threat Profile" : "Allied Comp Profile"}
             </span>
             {!isEnemyComp && comp.needed_damage_type && (
-              <span className="meta-pill meta-pill--gold">Need {comp.needed_damage_type}</span>
+              <span
+                className={`meta-pill ${
+                  comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
+                }`}
+                title={comp.gap_summary}
+              >
+                {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
+              </span>
             )}
           </div>
 

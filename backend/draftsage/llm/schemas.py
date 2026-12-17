@@ -59,6 +59,13 @@ class ChampionRecommendation(BaseModel):
         default_factory=list,
         description="Top OP.GG ARAM: Mayhem augments to target for this champion (tier/effect only; no augment win rates).",
     )
+    damage_type: str = Field(
+        default="", description="Champion primary damage profile: 'AD', 'AP', 'MIXED', or 'UTILITY'."
+    )
+    signal_badges: list[str] = Field(
+        default_factory=list,
+        description="Compact holistic 5-pillar badges (e.g. 'AD Balance', 'Bot+Sup Duo', '2v2 Counter', 'Anti-Tank').",
+    )
     tradeoff: str = Field(
         default="",
         description="Explicit risk or tradeoff so the player can weigh multiple options freely.",

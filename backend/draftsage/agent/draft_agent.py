@@ -420,7 +420,9 @@ class DraftAdvisorAgent:
             )
         )
         unavailable = set(banned_champs) | {
-            s.champion_name for s in (*draft.my_team, *draft.their_team) if s.champion_name
+            s.champion_name
+            for s in (*draft.my_team, *draft.their_team)
+            if s.champion_name and not (s.is_self and not s.locked_in)
         }
         unavailable_low = {u.lower() for u in unavailable}
 
@@ -1249,13 +1251,48 @@ class DraftAdvisorAgent:
                     if disadv < 0.0:
                         enemy_delta_by_champ.setdefault(opp, {}).setdefault(e_low, disadv)
 
+        # Compute deterministic 5-pillar fit badges once for draft pick turns (0 LLM tokens, <1ms)
+        _FIT_TAG_LABELS: dict[str, str] = {
+            "FIX_AD": "AD Balance",
+            "FIX_AP": "AP Balance",
+            "BOT_DUO": "Bot+Sup Duo",
+            "BOT_2V2_CTR": "2v2 Counter",
+            "FRONTLINE": "Frontline",
+            "ENGAGE": "Primary Engage",
+            "ANTI_TANK": "Anti-Tank",
+            "ANTI_DIVE": "Anti-Dive",
+            "ANTI_AD": "Anti-AD",
+            "ANTI_AP": "Anti-AP",
+            "WAVECLEAR": "Waveclear",
+            "YASUO_WOMBO": "Yasuo Wombo",
+            "ALL_IN_ONE": "All-Around Fit",
+            "WARN_4AP": "⚠ 4+ AP Risk",
+            "WARN_4AD": "⚠ 4+ AD Risk",
+            "WEAK_DUO": "⚠ Weak Duo",
+            "NO_PEEL_DIVE": "⚠ Dive Risk",
+        }
+        scored_fit_by_low: dict[str, list[str]] = {}
+        if game_mode == "draft" and turn_type == "pick":
+            try:
+                for item in StatisticalFallbackProvider.score_pick_candidates(context):
+                    raw_tags = item.get("fit_tags") or []
+                    labels = [_FIT_TAG_LABELS[t] for t in raw_tags if t in _FIT_TAG_LABELS]
+                    if labels:
+                        scored_fit_by_low[item["name"].lower()] = labels[:3]
+            except Exception:
+                pass
+
         for rec in payload.recommendations:
             info = self.ddragon.get_by_name(rec.champion_name)
             if info:
                 rec.champion_name = info.name
                 rec.champion_key = info.key
                 rec.icon_url = info.icon_url
+                if not rec.damage_type:
+                    rec.damage_type = info.damage_type
             low = rec.champion_name.lower()
+            if not rec.signal_badges and low in scored_fit_by_low:
+                rec.signal_badges = list(scored_fit_by_low[low])
             if low in pool_status_map and not rec.pool_status:
                 rec.pool_status = pool_status_map[low]
             if low in recent_lookup and rec.personal_games == 0:
@@ -1467,7 +1504,7 @@ class DraftAdvisorAgent:
             if b.champion_name:
                 live_unavailable.add(b.champion_name.lower())
         for s in (*live_draft.my_team, *live_draft.their_team):
-            if s.champion_name:
+            if s.champion_name and not (s.is_self and not s.locked_in):
                 live_unavailable.add(s.champion_name.lower())
 
         if not live_unavailable:
@@ -1504,9 +1541,23 @@ class DraftAdvisorAgent:
         updated.board_picks_considered["bans"] = sorted(
             {b.champion_name for b in (*live_draft.my_bans, *live_draft.their_bans) if b.champion_name}
         )
-        updated.compliance_notes.append(
-            "Updated live after simultaneous ban/pick so all options remain 100% available."
+        updated.board_picks_considered["allies"] = sorted(
+            {
+                s.champion_name or s.intent_champion_name
+                for s in live_draft.my_team
+                if not s.is_self and (s.champion_name or s.intent_champion_name)
+            }
         )
+        updated.board_picks_considered["enemies"] = sorted(
+            {
+                s.champion_name or s.intent_champion_name
+                for s in live_draft.their_team
+                if s.champion_name or s.intent_champion_name
+            }
+        )
+        live_note = "Updated live after simultaneous ban/pick so all options remain 100% available."
+        if live_note not in updated.compliance_notes:
+            updated.compliance_notes.append(live_note)
         return updated
 
     async def recommend_non_llm(

@@ -601,6 +601,30 @@ class AppStateContainer:
         ):
             # Active Ban/Pick turn (or pick-order swap into turn): push instant non-LLM now, run LLM in background!
             await self.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
+        elif draft.game_mode == "draft" and draft.is_my_turn and self.latest_recommendation is not None:
+            # Simultaneous Ban or Double-Pick guard: if a teammate just banned/picked a champion shown
+            # in our active recommendation card, swap it out in <5ms WITHOUT canceling any in-flight LLM!
+            live_unavail = {
+                b.champion_name.lower()
+                for b in (*draft.my_bans, *draft.their_bans)
+                if b.champion_name
+            } | {
+                s.champion_name.lower()
+                for s in (*draft.my_team, *draft.their_team)
+                if s.champion_name and not (s.is_self and not s.locked_in)
+            }
+            if live_unavail and any(
+                r.champion_name.lower() in live_unavail
+                for r in self.latest_recommendation.recommendations
+            ):
+                profile = await self._ensure_profile()
+                sanitized = await self.agent.sanitize_live_unavailable(
+                    self.latest_recommendation, draft, profile
+                )
+                self.latest_recommendation = sanitized
+                await self.ws_manager.broadcast(
+                    "recommendation_pushed", sanitized.model_dump(mode="json")
+                )
         elif not draft.is_my_turn:
             # Strictly only give recommendations when it is actually the user's turn to Ban or Pick
             self._cancel_background_llm()
@@ -1596,10 +1620,18 @@ def create_app(
     async def draft_ws(websocket: WebSocket) -> None:
         await state.ws_manager.connect(websocket)
         try:
-            # Push initial snapshot immediately upon connect
+            # Push complete initial snapshot immediately upon connect / reconnect
             await websocket.send_json(
                 {"type": "draft_state", "payload": state.current_draft.model_dump(mode="json")}
             )
+            statuses = await state.router.get_provider_statuses()
+            await websocket.send_json(
+                {"type": "provider_status", "payload": [s.model_dump(mode="json") for s in statuses]}
+            )
+            if state.updater.status.state != "idle":
+                await websocket.send_json(
+                    {"type": "update_status", "payload": state.updater.status.model_dump(mode="json")}
+                )
             if state.current_live_game.in_game:
                 await websocket.send_json(
                     {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
@@ -1616,7 +1648,9 @@ def create_app(
                 msg = await websocket.receive_text()
                 if msg == "ping":
                     await websocket.send_json({"type": "pong"})
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
             state.ws_manager.disconnect(websocket)
 
     # Serve compiled React/Vite frontend if present (works in both source & frozen .exe mode)

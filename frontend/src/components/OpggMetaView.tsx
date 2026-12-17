@@ -1,5 +1,5 @@
-import { Check, Copy, RefreshCw, TrendingUp } from "lucide-react";
-import { useState } from "react";
+import { Check, Copy, RefreshCw, Search, TrendingUp, X } from "lucide-react";
+import { useMemo, useState } from "react";
 import type { OpggMetaResponse } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
@@ -12,6 +12,8 @@ interface OpggMetaViewProps {
   onCopyChampion: (name: string) => void;
 }
 
+type DamageFilter = "ALL" | "AD" | "AP" | "MIXED";
+
 export function OpggMetaView({
   meta,
   loading,
@@ -21,12 +23,32 @@ export function OpggMetaView({
   onCopyChampion,
 }: OpggMetaViewProps) {
   const [copied, setCopied] = useState<string>("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [dmgFilter, setDmgFilter] = useState<DamageFilter>("ALL");
+  const [hideTaken, setHideTaken] = useState(false);
 
   const handleCopy = (name: string) => {
     onCopyChampion(name);
     setCopied(name);
     window.setTimeout(() => setCopied((prev) => (prev === name ? "" : prev)), 1500);
   };
+
+  const filteredChampions = useMemo(() => {
+    if (!meta) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return meta.champions.filter((row) => {
+      if (hideTaken && unavailableNames.has(row.champion_name.toLowerCase())) return false;
+      if (dmgFilter !== "ALL" && (row.damage_type || "").toUpperCase() !== dmgFilter) return false;
+      if (
+        q &&
+        !row.champion_name.toLowerCase().includes(q) &&
+        !(row.champion_key || "").toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [meta, searchQuery, dmgFilter, hideTaken, unavailableNames]);
 
   if (loading || !meta) {
     return (
@@ -48,6 +70,7 @@ export function OpggMetaView({
       : dataSource === "opgg_cached"
       ? "OP.GG Live (Cached)"
       : "Offline Snapshot";
+  const hasFilters = Boolean(searchQuery.trim() || dmgFilter !== "ALL" || hideTaken);
 
   return (
     <div className="meta-view">
@@ -70,7 +93,9 @@ export function OpggMetaView({
           >
             {sourceLabel}
           </span>
-          <span className="meta-pill">{meta.count} champions</span>
+          <span className="meta-pill">
+            {hasFilters ? `${filteredChampions.length} / ${meta.count}` : `${meta.count}`} champions
+          </span>
           {!isAramMode && <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>}
         </div>
         <button className="btn btn--ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={onRefresh}>
@@ -78,101 +103,172 @@ export function OpggMetaView({
         </button>
       </div>
 
+      {/* Fast Search + Damage Profile & Availability Filter Bar */}
+      <div className="meta-search-row">
+        <div className="meta-search-box">
+          <Search size={13} className="meta-search-icon" />
+          <input
+            id="opgg-meta-search"
+            type="text"
+            className="meta-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search champion (e.g. Jinx, Kai'Sa, Ahri)..."
+            aria-label="Search OP.GG champions"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="meta-search-clear"
+              onClick={() => setSearchQuery("")}
+              aria-label="Clear search"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
+
+        <div className="filter-pills">
+          {(["ALL", "AD", "AP", "MIXED"] as DamageFilter[]).map((df) => (
+            <button
+              key={df}
+              type="button"
+              className={`pill-btn ${dmgFilter === df ? "pill-btn--active" : ""}`}
+              onClick={() => setDmgFilter(df)}
+            >
+              {df === "ALL" ? "All Dmg" : df}
+            </button>
+          ))}
+          {unavailableNames.size > 0 && (
+            <button
+              type="button"
+              className={`pill-btn ${hideTaken ? "pill-btn--gold" : ""}`}
+              onClick={() => setHideTaken((v) => !v)}
+              title="Hide champions already picked or banned in this draft"
+            >
+              Available Only
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="meta-table-wrap">
-        <table className="meta-table">
-          <thead>
-            <tr>
-              <th>WR #</th>
-              <th>Champion</th>
-              <th>Win Rate</th>
-              <th>Pick %</th>
-              {!isAramMode && <th>Ban %</th>}
-              <th>Tier</th>
-              <th>Your Form</th>
-              <th>{isMayhemMode ? "Top Mayhem Augments" : isAramMode ? "Mode Notes" : "Top Counters"}</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {meta.champions.map((row) => {
-              const taken = unavailableNames.has(row.champion_name.toLowerCase());
-              const wrPct = Math.max(0, Math.min(100, ((row.win_rate - 46) / 10) * 100));
-              return (
-                <tr key={row.champion_name} className={taken ? "meta-row--taken" : ""}>
-                  <td className="mono">
-                    <span className={`wr-rank-pill ${row.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""}`}>
-                      #{row.win_rate_rank}
-                    </span>
-                  </td>
-                  <td>
-                    <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-                      <ChampionPortrait name={row.champion_name} iconUrl={row.icon_url} size="sm" />
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>
-                          {row.champion_name}
-                          {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
-                        </div>
-                        <div className="field-hint">
-                          {row.damage_type || row.role}
-                          {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
+        {filteredChampions.length === 0 ? (
+          <div className="empty-state" style={{ padding: "28px 16px", display: "grid", gap: 8, justifyItems: "center" }}>
+            <p style={{ margin: 0 }}>No champions match your current search or filter.</p>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => {
+                setSearchQuery("");
+                setDmgFilter("ALL");
+                setHideTaken(false);
+              }}
+            >
+              Reset Filters
+            </button>
+          </div>
+        ) : (
+          <table className="meta-table">
+            <thead>
+              <tr>
+                <th>WR #</th>
+                <th>Champion</th>
+                <th>Win Rate</th>
+                <th>Pick %</th>
+                {!isAramMode && <th>Ban %</th>}
+                <th>Tier</th>
+                <th>Your Form</th>
+                <th>{isMayhemMode ? "Top Mayhem Augments" : isAramMode ? "Mode Notes" : "Top Counters"}</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {filteredChampions.map((row) => {
+                const taken = unavailableNames.has(row.champion_name.toLowerCase());
+                const wrPct = Math.max(0, Math.min(100, ((row.win_rate - 46) / 10) * 100));
+                const dmgUpper = (row.damage_type || "").toUpperCase();
+                return (
+                  <tr key={row.champion_name} className={taken ? "meta-row--taken" : ""}>
+                    <td className="mono">
+                      <span className={`wr-rank-pill ${row.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""}`}>
+                        #{row.win_rate_rank}
+                      </span>
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+                        <ChampionPortrait name={row.champion_name} iconUrl={row.icon_url} size="sm" />
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                            <span>{row.champion_name}</span>
+                            {dmgUpper && (
+                              <span className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}>{dmgUpper}</span>
+                            )}
+                            {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
+                          </div>
+                          <div className="field-hint">
+                            {row.role}
+                            {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  </td>
-                  <td>
-                    <div className="wr-cell">
-                      <span
-                        className={`mono ${
-                          row.win_rate >= 52.0
-                            ? "kpi-value--pos"
-                            : row.win_rate < 50.0
-                            ? "kpi-value--neg"
-                            : ""
-                        }`}
-                        style={{ fontWeight: 700 }}
+                    </td>
+                    <td>
+                      <div className="wr-cell">
+                        <span
+                          className={`mono ${
+                            row.win_rate >= 52.0
+                              ? "kpi-value--pos"
+                              : row.win_rate < 50.0
+                              ? "kpi-value--neg"
+                              : ""
+                          }`}
+                          style={{ fontWeight: 700 }}
+                        >
+                          {row.win_rate.toFixed(2)}%
+                        </span>
+                        <div className="wr-bar-track">
+                          <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />
+                        </div>
+                      </div>
+                    </td>
+                    <td className="mono">{row.pick_rate.toFixed(1)}%</td>
+                    {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
+                    <td>
+                      <span className="tier-muted-pill">T{row.tier}</span>
+                    </td>
+                    <td className="mono" style={{ fontSize: 11.5 }}>
+                      {!hidePersonalForm && row.personal_games > 0 ? (
+                        <span style={{ color: "var(--gold-bright)" }}>
+                          {row.personal_win_rate}% ({row.personal_games}g)
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--text-muted)" }}>—</span>
+                      )}
+                    </td>
+                    <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
+                      {isMayhemMode
+                        ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
+                        : isAramMode
+                        ? "Howling Abyss 5v5"
+                        : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
+                    </td>
+                    <td>
+                      <button
+                        className="btn btn--ghost btn--icon"
+                        onClick={() => handleCopy(row.champion_name)}
+                        title={`Copy ${row.champion_name} to clipboard`}
                       >
-                        {row.win_rate.toFixed(2)}%
-                      </span>
-                      <div className="wr-bar-track">
-                        <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />
-                      </div>
-                    </div>
-                  </td>
-                  <td className="mono">{row.pick_rate.toFixed(1)}%</td>
-                  {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
-                  <td>
-                    <span className="tier-muted-pill">T{row.tier}</span>
-                  </td>
-                  <td className="mono" style={{ fontSize: 11.5 }}>
-                    {!hidePersonalForm && row.personal_games > 0 ? (
-                      <span style={{ color: "var(--gold-bright)" }}>
-                        {row.personal_win_rate}% ({row.personal_games}g)
-                      </span>
-                    ) : (
-                      <span style={{ color: "var(--text-muted)" }}>—</span>
-                    )}
-                  </td>
-                  <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
-                    {isMayhemMode
-                      ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
-                      : isAramMode
-                      ? "Howling Abyss 5v5"
-                      : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
-                  </td>
-                  <td>
-                    <button
-                      className="btn btn--ghost btn--icon"
-                      onClick={() => handleCopy(row.champion_name)}
-                      title={`Copy ${row.champion_name} to clipboard`}
-                    >
-                      {copied === row.champion_name ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                        {copied === row.champion_name ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
     </div>
   );

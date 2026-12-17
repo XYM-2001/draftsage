@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
 import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
 
@@ -82,6 +82,7 @@ export function SettingsDrawer({
   const [saving, setSaving] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [feedback, setFeedback] = useState<string>("");
+  const [feedbackTone, setFeedbackTone] = useState<"success" | "error">("success");
 
   const moveProvider = (index: number, delta: -1 | 1) => {
     const target = index + delta;
@@ -149,12 +150,14 @@ export function SettingsDrawer({
       setRiotApiKey("");
       setGeminiApiKey("");
       setOpenaiApiKey("");
+      setFeedbackTone("success");
       setFeedback(
         persistSecrets && Object.keys(secrets).length > 0
           ? "Configuration and local API keys saved to .env."
           : "Configuration saved."
       );
     } catch (err) {
+      setFeedbackTone("error");
       setFeedback(err instanceof Error ? err.message : "Failed to save settings.");
     } finally {
       setSaving(false);
@@ -173,8 +176,10 @@ export function SettingsDrawer({
         setRiotApiKey("");
       }
       await onSyncRiot(gameName, tagLine, platform, role);
+      setFeedbackTone("success");
       setFeedback("Synced Riot match history and champion mastery.");
     } catch (err) {
+      setFeedbackTone("error");
       setFeedback(err instanceof Error ? err.message : "Sync failed.");
     } finally {
       setSyncing(false);
@@ -211,10 +216,22 @@ export function SettingsDrawer({
         <div className="drawer-body">
           {feedback && (
             <div
-              className="status-chip status-chip--live"
-              style={{ borderRadius: 8, padding: "9px 12px", justifyContent: "flex-start" }}
+              className={`status-chip ${feedbackTone === "error" ? "" : "status-chip--live"}`}
+              role={feedbackTone === "error" ? "alert" : "status"}
+              style={
+                feedbackTone === "error"
+                  ? {
+                      borderRadius: 8,
+                      padding: "9px 12px",
+                      justifyContent: "flex-start",
+                      borderColor: "var(--red-border)",
+                      background: "var(--red-soft)",
+                      color: "#fecaca",
+                    }
+                  : { borderRadius: 8, padding: "9px 12px", justifyContent: "flex-start" }
+              }
             >
-              <CheckCircle2 size={14} /> {feedback}
+              {feedbackTone === "error" ? <AlertTriangle size={14} /> : <CheckCircle2 size={14} />} {feedback}
             </div>
           )}
 
@@ -384,6 +401,9 @@ export function SettingsDrawer({
                             value={pcfg.model}
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
+                            {!GEMINI_MODELS.some((m) => m.id === pcfg.model) && pcfg.model && (
+                              <option value={pcfg.model}>{pcfg.model} (Configured)</option>
+                            )}
                             {GEMINI_MODELS.map((m) => (
                               <option key={m.id} value={m.id}>
                                 {m.label}
@@ -395,6 +415,9 @@ export function SettingsDrawer({
                             value={pcfg.model}
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
+                            {!ANTIGRAVITY_MODELS.some((m) => m.id === pcfg.model) && pcfg.model && (
+                              <option value={pcfg.model}>{pcfg.model} (Configured)</option>
+                            )}
                             {ANTIGRAVITY_MODELS.map((m) => (
                               <option key={m.id} value={m.id}>
                                 {m.label}
@@ -513,7 +536,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.4.7"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.4.8"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates

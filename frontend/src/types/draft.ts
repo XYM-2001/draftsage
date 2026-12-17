@@ -46,6 +46,7 @@ export interface TeamCompSummary {
   poke_count: number;
   picked_count: number;
   needed_damage_type: string;
+  damage_skew_severity?: string;
   needs_engage: boolean;
   threat_tags: string[];
   gap_summary: string;
@@ -94,6 +95,8 @@ export interface ChampionRecommendation {
   icon_url: string;
   tag: string;
   pool_status?: string;
+  damage_type?: string;
+  signal_badges?: string[];
   confidence_score: number;
   meta_win_rate: number;
   win_rate_rank: number;
