@@ -65,7 +65,12 @@ export const TeamRail = memo(function TeamRail({
             >
               {ban ? (
                 ban.icon_url ? (
-                  <img src={ban.icon_url} alt={`Banned ${ban.champion_name}`} />
+                  <img
+                    src={ban.icon_url}
+                    alt={`Banned ${ban.champion_name}`}
+                    loading="lazy"
+                    decoding="async"
+                  />
                 ) : (
                   <span>{ban.champion_name.slice(0, 3)}</span>
                 )

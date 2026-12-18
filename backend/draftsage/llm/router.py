@@ -118,6 +118,14 @@ class LLMRouter:
     def clear_response_cache(self) -> None:
         self._response_cache.clear()
 
+    def trim_expired_cache(self) -> int:
+        """Remove expired semantic response cache entries without clearing fresh hits."""
+        now = time.monotonic()
+        expired = [k for k, entry in self._response_cache.items() if now >= entry[0]]
+        for k in expired:
+            self._response_cache.pop(k, None)
+        return len(expired)
+
     def reset_exhaustion(self, provider_id: str | None = None) -> None:
         if provider_id:
             self._exhausted_until.pop(provider_id, None)

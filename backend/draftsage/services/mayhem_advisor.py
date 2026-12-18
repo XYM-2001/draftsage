@@ -450,7 +450,6 @@ def _score_augment_context(
     enemy_healer_count: int,
 ) -> tuple[float, float, float, float, float, float, int, str, list[str]]:
     """Compute contextual deltas and effective strength score/grade (zero LLM)."""
-    sample_conf = _compute_sample_confidence(popular, base_tier)
     if not has_context:
         eff_score = round(base_score, 1)
         return (eff_score, 0.0, 0.0, 0.0, 0.0, 0.0, base_tier, "", [])
@@ -642,9 +641,6 @@ def _score_augment_context(
         eff_grade = ""
     else:
         eff_tier, eff_grade = _infer_effective_tier_and_grade(effective_score)
-
-    if sample_conf == "low" and len(factors_weighted) < 3:
-        factors_weighted.append((0.5, "Low Sample"))
 
     factors_weighted.sort(key=lambda pair: pair[0], reverse=True)
     top_tags = [lbl for _, lbl in factors_weighted[:3]]

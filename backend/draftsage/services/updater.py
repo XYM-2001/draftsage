@@ -369,6 +369,15 @@ class AutoUpdater:
                             force=False,
                             trigger_auto_download=self.config.auto_install,
                         )
+                        if self.status.state not in {"downloading", "verifying"} and (
+                            not self._download_task or self._download_task.done()
+                        ):
+                            if self._client and not self._client.is_closed:
+                                try:
+                                    await self._client.aclose()
+                                except Exception:
+                                    pass
+                                self._client = None
                     interval_sec = max(3600, int(self.config.check_interval_hours) * 3600)
                     await asyncio.sleep(interval_sec)
             except asyncio.CancelledError:

@@ -18,6 +18,7 @@ class SqliteCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._write_count: int = 0
         self._init_db()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -27,9 +28,11 @@ class SqliteCache:
                 timeout=10.0,
                 check_same_thread=False,
             )
-            # Keep memory footprint tiny (~2MB max page cache) while staying fast on reads/writes
+            # Keep memory footprint tiny (1MB max page cache, no mmap) while staying fast
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA cache_size = -2000")
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+            conn.execute("PRAGMA cache_size = -1024")
+            conn.execute("PRAGMA mmap_size = 0")
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA synchronous = NORMAL")
             self._conn = conn
@@ -48,9 +51,23 @@ class SqliteCache:
                 )
                 """
             )
-            # Prune expired cache rows on startup so cache.db stays compact over time
-            conn.execute("DELETE FROM cache_entries WHERE expires_at < ?", (time.time(),))
             conn.commit()
+            self.prune_expired()
+
+    def prune_expired(self) -> int:
+        """Delete expired cache rows and incrementally reclaim free database pages."""
+        now = time.time()
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                cur = conn.execute("DELETE FROM cache_entries WHERE expires_at < ?", (now,))
+                deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+                if deleted > 0:
+                    conn.execute("PRAGMA incremental_vacuum(32)")
+                conn.commit()
+                return deleted
+            except sqlite3.Error:
+                return 0
 
     def get(self, key: str) -> Any | None:
         now = time.time()
@@ -95,6 +112,9 @@ class SqliteCache:
                 (key, payload, expires_at, now),
             )
             conn.commit()
+            self._write_count += 1
+            if self._write_count % 100 == 0:
+                self.prune_expired()
 
     def delete_prefix(self, prefix: str) -> int:
         with self._lock:
@@ -109,6 +129,14 @@ class SqliteCache:
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                try:
+                    self._conn.execute("PRAGMA optimize")
+                except sqlite3.Error:
+                    pass
                 try:
                     self._conn.close()
                 except sqlite3.Error:

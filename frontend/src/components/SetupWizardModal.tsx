@@ -285,11 +285,13 @@ export function SetupWizardModal({
                   placeholder={
                     secretsStatus.gemini_api_key_configured
                       ? "•••••••• (already configured — leave blank to keep)"
-                      : "AIza... (leave blank to use free 0-token Statistical Engine)"
+                      : "AIza... (uses Gemini Helium — 2x faster default; optional)"
                   }
                 />
                 <span className="field-hint">
-                  Status: {geminiHealth?.reason || "Used automatically when Antigravity quota is exhausted."}
+                  Uses <strong>Gemini Helium</strong> (<code>gemini-helium</code>) by default for 2× faster draft
+                  reads. Works out of the box with zero API keys via the OP.GG Instant Engine.{" "}
+                  {geminiHealth?.reason ? `Status: ${geminiHealth.reason}` : ""}
                 </span>
               </div>
 

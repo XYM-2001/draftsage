@@ -21,7 +21,7 @@ DDRAGON_BASE = "https://ddragon.leagueoflegends.com"
 FALLBACK_PATCH = "16.20.1"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChampionInfo:
     champion_id: int
     key: str          # Data Dragon asset key, e.g. "MonkeyKing", "LeeSin", "Ahri"
@@ -223,6 +223,7 @@ class DataDragonService:
         self._by_id: dict[int, ChampionInfo] = {}
         self._by_name: dict[str, ChampionInfo] = {}
         self._by_key: dict[str, ChampionInfo] = {}
+        self._sorted_all: list[ChampionInfo] | None = None
         self._load_core_fallback(FALLBACK_PATCH)
 
     def _icon_url(self, patch: str, key: str) -> str:
@@ -230,6 +231,7 @@ class DataDragonService:
 
     def _load_core_fallback(self, patch: str) -> None:
         self.patch = patch
+        self._sorted_all = None
         for cid, key, name, roles, dmg, traits in _CORE_CHAMPIONS:
             info = ChampionInfo(
                 champion_id=cid,
@@ -270,9 +272,22 @@ class DataDragonService:
 
                 self._apply_ddragon_payload(latest_patch, champ_data)
                 if self.cache:
+                    slim_data = {
+                        key: {
+                            "key": item.get("key"),
+                            "name": item.get("name", key),
+                            "tags": item.get("tags", []),
+                            "info": {
+                                "attack": (item.get("info") or {}).get("attack", 5),
+                                "magic": (item.get("info") or {}).get("magic", 5),
+                            },
+                        }
+                        for key, item in champ_data.items()
+                        if isinstance(item, dict)
+                    }
                     self.cache.set(
                         "ddragon:catalog",
-                        {"patch": latest_patch, "data": champ_data},
+                        {"patch": latest_patch, "data": slim_data},
                         ttl_seconds=86400,
                     )
                 return self.patch
@@ -283,6 +298,7 @@ class DataDragonService:
     def _apply_ddragon_payload(self, patch: str, data: dict[str, Any]) -> None:
         # Refresh fallback icon URLs to latest patch first
         self._load_core_fallback(patch)
+        self._sorted_all = None
         for key, item in data.items():
             try:
                 cid = int(item["key"])
@@ -346,7 +362,9 @@ class DataDragonService:
         return self._by_key.get(cleaned)
 
     def list_all(self) -> list[ChampionInfo]:
-        return sorted(self._by_id.values(), key=lambda c: c.name)
+        if self._sorted_all is None:
+            self._sorted_all = sorted(self._by_id.values(), key=lambda c: c.name)
+        return list(self._sorted_all)
 
     def list_by_role(self, role: str) -> list[ChampionInfo]:
         role_upper = role.upper()

@@ -121,6 +121,9 @@ def main(argv: list[str] | None = None) -> None:
             port=args.port,
             reload=False,
             access_log=False,
+            ws_ping_interval=60.0,
+            ws_ping_timeout=30.0,
+            timeout_keep_alive=15,
         )
 
 

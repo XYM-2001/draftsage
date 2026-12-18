@@ -76,7 +76,7 @@ def _detect_primary_screen_size(webview_mod: Any) -> tuple[int, int]:
 
 
 class OverlayWindowController:
-    """Manages a hidden frameless always-on-top pywebview HUD for in-game augments."""
+    """Manages a lazy, reclaimable frameless always-on-top pywebview HUD for in-game augments."""
 
     def __init__(
         self,
@@ -89,26 +89,46 @@ class OverlayWindowController:
         on_user_hide: Callable[[], None] | None = None,
     ) -> None:
         self._webview = webview_mod
+        self._overlay_url = overlay_url
+        self._main_window = main_window
         self._position = position
         self._compact = compact
         self._on_user_hide = on_user_hide
         self._visible = False
         self._shutting_down = False
+        self._native_supported = callable(getattr(webview_mod, "create_window", None))
+        self._creation_failed = False
+        self._last_geometry: tuple[int, int, int, int] | None = None
         self._lock = threading.Lock()
         self._window: Any | None = None
 
+        if (
+            main_window is not None
+            and hasattr(main_window, "events")
+            and hasattr(main_window.events, "closed")
+        ):
+            try:
+                main_window.events.closed += self.destroy
+            except Exception:
+                pass
+
+    def _ensure_window_locked(self) -> Any | None:
+        if self._window is not None:
+            return self._window
+        if self._shutting_down or not self._native_supported or self._creation_failed:
+            return None
         try:
-            sw, sh = _detect_primary_screen_size(webview_mod)
+            sw, sh = _detect_primary_screen_size(self._webview)
             x, y, w, h = compute_overlay_geometry(
-                position=position,
-                compact=compact,
+                position=self._position,
+                compact=self._compact,
                 screen_width=sw,
                 screen_height=sh,
             )
-            sig_params = set(inspect.signature(webview_mod.create_window).parameters.keys())
+            sig_params = set(inspect.signature(self._webview.create_window).parameters.keys())
             kwargs: dict[str, Any] = {
                 "title": f"{APP_NAME} — Augment HUD",
-                "url": overlay_url,
+                "url": self._overlay_url,
                 "width": w,
                 "height": h,
                 "x": x,
@@ -125,8 +145,9 @@ class OverlayWindowController:
             if "shadow" in sig_params:
                 kwargs["shadow"] = True
             filtered_kwargs = {k: v for k, v in kwargs.items() if k in sig_params}
-            win = webview_mod.create_window(**filtered_kwargs)
+            win = self._webview.create_window(**filtered_kwargs)
             self._window = win
+            self._last_geometry = (x, y, w, h)
 
             def _on_closing() -> bool:
                 if self._shutting_down:
@@ -141,14 +162,16 @@ class OverlayWindowController:
 
             if hasattr(win, "events") and hasattr(win.events, "closing"):
                 win.events.closing += _on_closing
-            if main_window is not None and hasattr(main_window, "events") and hasattr(main_window.events, "closed"):
-                main_window.events.closed += self.destroy
+            return win
         except Exception:
+            self._creation_failed = True
             self._window = None
+            self._last_geometry = None
+            return None
 
     @property
     def is_native_supported(self) -> bool:
-        return self._window is not None
+        return bool(self._native_supported and not self._creation_failed and not self._shutting_down)
 
     @property
     def is_visible(self) -> bool:
@@ -156,12 +179,15 @@ class OverlayWindowController:
 
     def show(self) -> bool:
         with self._lock:
-            if self._window is None or self._shutting_down:
+            if self._shutting_down:
+                return False
+            win = self._ensure_window_locked()
+            if win is None:
                 return False
             try:
-                self._window.show()
+                win.show()
                 try:
-                    self._window.on_top = True
+                    win.on_top = True
                 except Exception:
                     pass
                 self._visible = True
@@ -171,12 +197,11 @@ class OverlayWindowController:
 
     def hide(self) -> bool:
         with self._lock:
+            self._visible = False
             if self._window is None:
-                self._visible = False
-                return False
+                return True
             try:
                 self._window.hide()
-                self._visible = False
                 return True
             except Exception:
                 return False
@@ -196,21 +221,40 @@ class OverlayWindowController:
                 return
             try:
                 sw, sh = _detect_primary_screen_size(self._webview)
-                x, y, w, h = compute_overlay_geometry(
+                geom = compute_overlay_geometry(
                     position=self._position,
                     compact=self._compact,
                     screen_width=sw,
                     screen_height=sh,
                 )
+                if geom == self._last_geometry:
+                    return
+                x, y, w, h = geom
                 self._window.resize(w, h)
                 self._window.move(x, y)
+                self._last_geometry = geom
             except Exception:
                 pass
+
+    def release_idle(self) -> bool:
+        """Destroy the hidden native overlay WebView so renderer RAM is freed until next show()."""
+        with self._lock:
+            if self._window is None or self._visible:
+                return False
+            win = self._window
+            self._window = None
+            self._last_geometry = None
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        return True
 
     def destroy(self) -> None:
         with self._lock:
             self._shutting_down = True
             self._visible = False
+            self._last_geometry = None
             win = self._window
             self._window = None
         if win is not None:
@@ -349,6 +393,9 @@ def launch_desktop_app(
         reload=False,
         access_log=False,
         log_level="warning",
+        ws_ping_interval=60.0,
+        ws_ping_timeout=30.0,
+        timeout_keep_alive=15,
     )
     server = uvicorn.Server(uv_config)
     # Prevent Uvicorn from installing main-thread signal handlers when running in a worker thread

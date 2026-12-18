@@ -1,5 +1,5 @@
-import { Check, Copy, RefreshCw, Search, TrendingUp, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { Check, Copy, RefreshCw, Search, Sparkles, TrendingUp, X } from "lucide-react";
+import { memo, useMemo, useState } from "react";
 import type { OpggMetaResponse } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
@@ -10,17 +10,19 @@ interface OpggMetaViewProps {
   hidePersonalForm?: boolean;
   onRefresh: () => void;
   onCopyChampion: (name: string) => void;
+  onInspectAugments?: (championName: string) => void;
 }
 
 type DamageFilter = "ALL" | "AD" | "AP" | "MIXED" | "UTILITY";
 
-export function OpggMetaView({
+export const OpggMetaView = memo(function OpggMetaView({
   meta,
   loading,
   unavailableNames,
   hidePersonalForm = false,
   onRefresh,
   onCopyChampion,
+  onInspectAugments,
 }: OpggMetaViewProps) {
   const [copied, setCopied] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -98,7 +100,7 @@ export function OpggMetaView({
           </span>
           {!isAramMode && <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>}
         </div>
-        <button className="btn btn--ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={onRefresh}>
+        <button type="button" className="btn btn--ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={onRefresh}>
           <RefreshCw size={12} /> Refresh OP.GG
         </button>
       </div>
@@ -255,13 +257,28 @@ export function OpggMetaView({
                         : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
                     </td>
                     <td>
-                      <button
-                        className="btn btn--ghost btn--icon"
-                        onClick={() => handleCopy(row.champion_name)}
-                        title={`Copy ${row.champion_name} to clipboard`}
-                      >
-                        {copied === row.champion_name ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
-                      </button>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        {isMayhemMode && onInspectAugments && (
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--icon"
+                            onClick={() => onInspectAugments(row.champion_name)}
+                            title={`Open In-Game Augments for ${row.champion_name}`}
+                            aria-label={`Inspect augments for ${row.champion_name}`}
+                          >
+                            <Sparkles size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn--ghost btn--icon"
+                          onClick={() => handleCopy(row.champion_name)}
+                          title={`Copy ${row.champion_name} to clipboard`}
+                          aria-label={`Copy ${row.champion_name}`}
+                        >
+                          {copied === row.champion_name ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -272,4 +289,4 @@ export function OpggMetaView({
       </div>
     </div>
   );
-}
+});

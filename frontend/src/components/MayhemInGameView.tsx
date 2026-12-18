@@ -21,7 +21,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type {
   ChampionCatalogItem,
@@ -155,12 +155,13 @@ function AugmentIcon({ name, iconUrl, size = 28 }: { name: string; iconUrl?: str
       height={size}
       className="aug-icon-img"
       loading="lazy"
+      decoding="async"
       onError={() => setFailedUrl(iconUrl)}
     />
   );
 }
 
-export function MayhemInGameView({
+export const MayhemInGameView = memo(function MayhemInGameView({
   liveGame,
   suggestedChampion,
   championCatalog,
@@ -337,6 +338,10 @@ export function MayhemInGameView({
   const liveEnemiesKey = sameLiveChampion ? (liveGame?.enemy_champions ?? []).join(",") : "";
 
   const lastOcrSigRef = useRef<string>("");
+  const liveGameRef = useRef<LiveGameState | null>(liveGame);
+  useEffect(() => {
+    liveGameRef.current = liveGame;
+  }, [liveGame]);
 
   useEffect(() => {
     if (!overlayState) return;
@@ -429,6 +434,7 @@ export function MayhemInGameView({
     const timer = window.setTimeout(async () => {
       setEvaluating(true);
       try {
+        const curLive = liveGameRef.current;
         const res = await api.evaluateMayhemAugments({
           champion_name: championName,
           offered: [...slotQueries],
@@ -437,11 +443,11 @@ export function MayhemInGameView({
           already_seen: combinedSeen,
           command_line_headliner: commandLineHeadliner,
           picked_augments: pickedAugments,
-          player_level: sameLiveChampion ? liveGame?.level ?? null : null,
-          game_time_seconds: sameLiveChampion ? liveGame?.game_time_seconds ?? null : null,
-          items: sameLiveChampion ? liveGame?.items ?? [] : [],
+          player_level: sameLiveChampion ? curLive?.level ?? null : null,
+          game_time_seconds: sameLiveChampion ? curLive?.game_time_seconds ?? null : null,
+          items: sameLiveChampion ? curLive?.items ?? [] : [],
           build_archetype: liveBuildArch,
-          enemy_champions: sameLiveChampion ? liveGame?.enemy_champions ?? [] : [],
+          enemy_champions: sameLiveChampion ? curLive?.enemy_champions ?? [] : [],
         });
         if (reqId !== evalReqRef.current) return;
         const map = evalCacheRef.current;
@@ -471,7 +477,6 @@ export function MayhemInGameView({
     pickedAugments,
     commandLineHeadliner,
     sameLiveChampion,
-    liveGame,
     liveLevelForEval,
     liveTimeForEval,
     liveItemsKey,
@@ -489,6 +494,11 @@ export function MayhemInGameView({
   // Fast In-Game Hotkeys: 1/2/3 jump straight into Slot 1/2/3, C clears slots
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && champSearchOpen) {
+        setChampSearchOpen(false);
+        return;
+      }
+      if (champSearchOpen || document.querySelector(".backdrop")) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -504,7 +514,7 @@ export function MayhemInGameView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeOffered.length, handleClearSlots]);
+  }, [activeOffered.length, champSearchOpen, handleClearSlots]);
 
   const handleSyncLiveGame = useCallback(async () => {
     setSyncingLive(true);
@@ -674,6 +684,51 @@ export function MayhemInGameView({
     onToast("Cleared match seen/picked history.", "info");
   }, [updateCurrentHistory, onOverlayStateChange, onToast]);
 
+  const handleDealRandomOffer = useCallback(() => {
+    if (!activeCatalog || activeCatalog.augments.length === 0) {
+      onToast("Loading augment catalog — try again in a moment.", "info");
+      return;
+    }
+    const seenLower = new Set(combinedSeen.map((s) => s.toLowerCase()));
+    const available = activeCatalog.augments.filter((a) => !seenLower.has(a.name.toLowerCase()));
+
+    let targetRarity: string = rarity;
+    if (targetRarity === "auto") {
+      const viableRarities = (["silver", "gold", "prismatic"] as const).filter(
+        (r) => available.filter((a) => a.rarity === r).length >= 3
+      );
+      if (viableRarities.length > 0) {
+        targetRarity = viableRarities[Math.floor(Math.random() * viableRarities.length)];
+      } else {
+        targetRarity = "all";
+      }
+    }
+
+    let pool =
+      targetRarity !== "all"
+        ? available.filter((a) => a.rarity === targetRarity)
+        : available;
+    if (pool.length < 3) {
+      pool = available.length >= 3 ? available : activeCatalog.augments;
+    }
+    const shuffled = [...pool];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    const dealt = shuffled.slice(0, 3);
+    if (dealt.length === 0) return;
+
+    setSlotQueries([dealt[0]?.name || "", dealt[1]?.name || "", dealt[2]?.name || ""]);
+    setSlotRefreshes([true, true, true]);
+    setFocusedSlot(null);
+    const label =
+      targetRarity !== "all"
+        ? `${targetRarity[0].toUpperCase()}${targetRarity.slice(1)} `
+        : "";
+    onToast(`Dealt 3 random ${label}augments for ${championName} — check your verdict!`, "info");
+  }, [activeCatalog, combinedSeen, rarity, championName, onToast]);
+
   const handlePreviewPopupHud = useCallback(() => {
     window.open(
       "/?mode=overlay",
@@ -823,6 +878,14 @@ export function MayhemInGameView({
   }, [activeCatalog, listSearch, listRarity, listGrade]);
 
   const visibleTierList = showAllTierRows ? filteredTierList : filteredTierList.slice(0, 60);
+  const slotQuerySet = useMemo(
+    () => new Set(slotQueries.map((q) => q.trim().toLowerCase()).filter(Boolean)),
+    [slotQueries]
+  );
+  const combinedSeenSet = useMemo(
+    () => new Set(combinedSeen.map((s) => s.toLowerCase())),
+    [combinedSeen]
+  );
 
   const filteredChampions = useMemo(() => {
     const q = champQuery.trim().toLowerCase();
@@ -1117,6 +1180,17 @@ export function MayhemInGameView({
           </div>
 
           <div className="mayhem-offer-actions">
+            <button
+              id="mayhem-deal-random-btn"
+              type="button"
+              className="btn btn--ghost"
+              style={{ padding: "5px 10px", fontSize: 12 }}
+              onClick={handleDealRandomOffer}
+              disabled={!activeCatalog || activeCatalog.augments.length < 3}
+              title="Deal 3 random unseen augments to practice pick vs refresh math"
+            >
+              <Dices size={12} /> Deal Random 3
+            </button>
             <button
               id="mayhem-command-line-toggle"
               type="button"
@@ -1707,12 +1781,9 @@ export function MayhemInGameView({
           <>
             <div id="mayhem-tierlist-grid" className="mayhem-tierlist-grid">
               {visibleTierList.map((aug) => {
-                const inSlot = slotQueries.some(
-                  (q) => q.trim().toLowerCase() === aug.name.toLowerCase()
-                );
-                const alreadyDone = combinedSeen.some(
-                  (s) => s.toLowerCase() === aug.name.toLowerCase()
-                );
+                const augLow = aug.name.toLowerCase();
+                const inSlot = slotQuerySet.has(augLow);
+                const alreadyDone = combinedSeenSet.has(augLow);
                 return (
                   <div
                     key={`${aug.id}-${aug.name}`}
@@ -1786,4 +1857,4 @@ export function MayhemInGameView({
       </div>
     </section>
   );
-}
+});

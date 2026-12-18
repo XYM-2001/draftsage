@@ -14,6 +14,7 @@ import type {
   PlayerProfile,
   ProviderHealth,
   RoleName,
+  SimulatorScenariosResponse,
   UpdateStatus,
 } from "../types/draft";
 
@@ -90,6 +91,25 @@ export const api = {
   },
 
   getChampions: () => request<{ patch: string; champions: ChampionCatalogItem[] }>("/api/champions"),
+
+  listSimulatorScenarios: () =>
+    request<SimulatorScenariosResponse>("/api/simulator/scenarios", { timeoutMs: 10_000 }),
+
+  selectSimulatorScenario: (scenario_id: string, step_index = 0, auto_recommend = true) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/simulator/select",
+      {
+        method: "POST",
+        body: JSON.stringify({ scenario_id, step_index, auto_recommend }),
+        timeoutMs: 30_000,
+      }
+    ),
+
+  stepSimulator: (direction: "prev" | "next") =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      `/api/simulator/step?direction=${encodeURIComponent(direction)}`,
+      { method: "POST", timeoutMs: 30_000 }
+    ),
 
   resetProviders: () =>
     request<{ providers: ProviderHealth[] }>("/api/providers/reset", { method: "POST" }),
@@ -339,7 +359,8 @@ export function sendDesktopAiReadyNotification(rec: DraftRecommendationResponse)
   }
 }
 
-export function buildWsUrl(): string {
+export function buildWsUrl(channel?: "all" | "overlay"): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/ws/draft`;
+  const qs = channel === "overlay" ? "?channel=overlay" : "";
+  return `${proto}//${window.location.host}/ws/draft${qs}`;
 }

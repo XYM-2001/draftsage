@@ -5,6 +5,8 @@ import {
   BellOff,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clock,
   Copy,
@@ -14,6 +16,7 @@ import {
   ExternalLink,
   Eye,
   Keyboard,
+  Play,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -67,6 +70,7 @@ import type {
   PlayerProfile,
   ProviderHealth,
   RoleName,
+  SimulatorScenario,
   UpdateStatus,
 } from "./types/draft";
 
@@ -236,6 +240,11 @@ export default function App() {
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [switchingRole, setSwitchingRole] = useState(false);
 
+  const [scenarios, setScenarios] = useState<SimulatorScenario[]>([]);
+  const [activeScenarioId, setActiveScenarioId] = useState<string>("mid_ranked_draft");
+  const [scenarioStepIndex, setScenarioStepIndex] = useState<number>(0);
+  const [switchingScenario, setSwitchingScenario] = useState(false);
+
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
   const lastChimeKeyRef = useRef<string>("");
@@ -270,12 +279,20 @@ export default function App() {
       return () => window.clearTimeout(resetTimer);
     }
     const startedAt = Date.now();
-    const interval = window.setInterval(() => {
+    const syncElapsed = () => {
       setRefiningSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    };
+    const interval = window.setInterval(() => {
+      if (!document.hidden) syncElapsed();
     }, 1000);
+    const onVisibility = () => {
+      if (!document.hidden) syncElapsed();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.clearTimeout(resetTimer);
       window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [refiningAi, recommendation?.generated_at]);
 
@@ -391,12 +408,17 @@ export default function App() {
     };
   }, [draft?.draft_fingerprint, draft?.time_left_ms, draft?.is_my_turn]);
 
-  // Bootstrap initial state, full champion catalog & first recommendation (only if already in an active turn)
+  const opggMetaCacheRef = useRef<Map<string, { expiresAt: number; data: OpggMetaResponse }>>(
+    new Map()
+  );
+  const champCatalogFetchedRef = useRef<boolean>(false);
+
+  // Bootstrap initial state & first recommendation (only if already in an active turn)
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const [data, champsRes] = await Promise.all([api.bootstrap(), api.getChampions()]);
+        const data = await api.bootstrap();
         if (!mounted) return;
         setConfig(data.config);
         setSecretsStatus(data.secrets_status);
@@ -408,6 +430,7 @@ export default function App() {
         prevChampSelectRef.current = initLiveCS;
         prevMyTurnRef.current = initLiveCS && Boolean(data.draft_state.is_my_turn);
         setMetaRole(data.config.riot.preferred_role || "MIDDLE");
+        if (data.ddragon_patch) setDdragonPatch(data.ddragon_patch);
         if (data.live_game) {
           setLiveGame(data.live_game);
           if (data.live_game.in_game && data.live_game.is_mayhem) {
@@ -423,8 +446,6 @@ export default function App() {
         if (data.update_status) {
           setUpdateStatus(data.update_status);
         }
-        setChampionCatalog(champsRes.champions);
-        if (champsRes.patch) setDdragonPatch(champsRes.patch);
         setSoundEnabled(data.config.notifications.sound_alerts);
         setDesktopNotifsEnabled(data.config.notifications.browser_notifications);
         if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
@@ -461,6 +482,28 @@ export default function App() {
     };
   }, []);
 
+  // Lazily fetch the full champion catalog only when the Mayhem In-Game view is opened
+  useEffect(() => {
+    if (appView !== "mayhem_ingame" || champCatalogFetchedRef.current || championCatalog.length > 0) {
+      return;
+    }
+    champCatalogFetchedRef.current = true;
+    let cancelled = false;
+    api
+      .getChampions()
+      .then((res) => {
+        if (cancelled) return;
+        setChampionCatalog(res.champions);
+        if (res.patch) setDdragonPatch(res.patch);
+      })
+      .catch(() => {
+        champCatalogFetchedRef.current = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [appView, championCatalog.length]);
+
   const inActiveDraft = Boolean(
     draft && (draft.gameflow_phase === "ChampSelect" || draft.source === "simulator")
   );
@@ -469,12 +512,27 @@ export default function App() {
   const modeLabel = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM" : "Draft";
   const benchChampions = useMemo(() => draft?.bench_champions ?? [], [draft?.bench_champions]);
 
-  // Manual OP.GG Win-Rate Meta refresh handler
+  // Manual OP.GG Win-Rate Meta refresh handler (bypasses short-lived client cache when forceRefresh=true)
   const loadOpggMeta = useCallback(
     async (role?: string, forceRefresh = false, gameMode?: string) => {
+      const cacheKey = `${gameMode || "draft"}:${role || "MIDDLE"}:${config?.opgg.ranking_priority || "win_rate"}:${config?.opgg.tier || "emerald_plus"}:${config?.opgg.min_pick_rate ?? 0.5}`;
+      if (!forceRefresh) {
+        const hit = opggMetaCacheRef.current.get(cacheKey);
+        if (hit && Date.now() < hit.expiresAt) {
+          setOpggMeta(hit.data);
+          return;
+        }
+      }
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(role, forceRefresh, gameMode);
+        const cache = opggMetaCacheRef.current;
+        if (cache.has(cacheKey)) cache.delete(cacheKey);
+        else if (cache.size >= 6) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
         setOpggMeta(res);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
@@ -482,7 +540,7 @@ export default function App() {
         setLoadingOpggMeta(false);
       }
     },
-    [pushToast]
+    [pushToast, config?.opgg.ranking_priority, config?.opgg.tier, config?.opgg.min_pick_rate]
   );
 
   // Resolve active OP.GG Meta request params for either standalone OP.GG Meta view or in-draft tab
@@ -498,13 +556,31 @@ export default function App() {
 
   useEffect(() => {
     if (!metaQueryActive) return;
+    const cacheKey = `${activeMetaGameMode}:${activeMetaRole}:${config?.opgg.ranking_priority || "win_rate"}:${config?.opgg.tier || "emerald_plus"}:${config?.opgg.min_pick_rate ?? 0.5}`;
+    const hit = opggMetaCacheRef.current.get(cacheKey);
+    if (hit && Date.now() < hit.expiresAt) {
+      const t = window.setTimeout(() => {
+        setOpggMeta(hit.data);
+        setLoadingOpggMeta(false);
+      }, 0);
+      return () => window.clearTimeout(t);
+    }
     let cancelled = false;
     (async () => {
       setOpggMeta(null);
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(activeMetaRole, false, activeMetaGameMode);
-        if (!cancelled) setOpggMeta(res);
+        if (!cancelled) {
+          const cache = opggMetaCacheRef.current;
+          if (cache.has(cacheKey)) cache.delete(cacheKey);
+          else if (cache.size >= 6) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+          }
+          cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
+          setOpggMeta(res);
+        }
       } catch {
         // ignore transient fetch failure on tab switch
       } finally {
@@ -514,15 +590,32 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [metaQueryActive, activeMetaRole, activeMetaGameMode, config?.opgg.ranking_priority]);
+  }, [
+    metaQueryActive,
+    activeMetaRole,
+    activeMetaGameMode,
+    config?.opgg.ranking_priority,
+    config?.opgg.tier,
+    config?.opgg.min_pick_rate,
+  ]);
 
-  // Live WebSocket subscription with keep-alive ping & exponential backoff reconnect
+  // Live WebSocket subscription with visibility-aware keep-alive ping & exponential backoff reconnect
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
     let reconnectDelayMs = 1500;
     let disposed = false;
+
+    const sendPing = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send("ping");
+      }
+    };
+    const onVisibility = () => {
+      if (!document.hidden) sendPing();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     const connect = () => {
       if (disposed) return;
@@ -533,10 +626,8 @@ export default function App() {
         reconnectDelayMs = 1500;
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send("ping");
-          }
-        }, 45_000);
+          if (!document.hidden) sendPing();
+        }, 60_000);
       };
       ws.onclose = () => {
         setWsConnected(false);
@@ -740,6 +831,7 @@ export default function App() {
     connect();
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
@@ -865,6 +957,85 @@ export default function App() {
     if (selfChamp) setSuggestedMayhemChamp(selfChamp);
     setAppView("mayhem_ingame");
   }, [draft]);
+
+  const handleInspectMayhemAugments = useCallback((championName: string) => {
+    setSuggestedMayhemChamp(championName);
+    setAppView("mayhem_ingame");
+  }, []);
+
+  const handleSelectScenario = useCallback(
+    async (scenarioId: string, stepIndex = 0) => {
+      const reqId = ++navReqIdRef.current;
+      setSwitchingScenario(true);
+      setLoadingRec(true);
+      setErrorMsg("");
+      try {
+        const res = await api.selectSimulatorScenario(scenarioId, stepIndex, true);
+        if (reqId !== navReqIdRef.current) return;
+        setActiveScenarioId(scenarioId);
+        setScenarioStepIndex(stepIndex);
+        setDraft(res.draft_state);
+        applyRestRecommendation(res.latest_recommendation);
+        setAppView("draft");
+        setCenterTab("advice");
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        const msg = err instanceof Error ? err.message : "Could not load practice scenario.";
+        setErrorMsg(msg);
+        pushToast(msg, "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) {
+          setSwitchingScenario(false);
+          setLoadingRec(false);
+        }
+      }
+    },
+    [applyRestRecommendation, pushToast]
+  );
+
+  const handleEnterPractice = useCallback(async () => {
+    if (scenarios.length === 0) {
+      try {
+        const meta = await api.listSimulatorScenarios();
+        setScenarios(meta.scenarios);
+      } catch {
+        // Proceed with default scenario even if list request fails
+      }
+    }
+    await handleSelectScenario("mid_ranked_draft", 2);
+    pushToast("Practice Sandbox loaded — try switching scenarios or stepping turns", "info");
+  }, [scenarios.length, handleSelectScenario, pushToast]);
+
+  const handleStepScenario = useCallback(
+    async (direction: "prev" | "next") => {
+      const reqId = ++navReqIdRef.current;
+      setSwitchingScenario(true);
+      setLoadingRec(true);
+      setErrorMsg("");
+      try {
+        const res = await api.stepSimulator(direction);
+        if (reqId !== navReqIdRef.current) return;
+        const curSc = scenarios.find((s) => s.scenario_id === activeScenarioId);
+        const count = curSc?.step_count ?? 1;
+        setScenarioStepIndex((prev) =>
+          count > 1 ? (prev + (direction === "next" ? 1 : -1) + count) % count : 0
+        );
+        setDraft(res.draft_state);
+        applyRestRecommendation(res.latest_recommendation);
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        const msg = err instanceof Error ? err.message : "Could not step practice scenario.";
+        setErrorMsg(msg);
+        pushToast(msg, "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) {
+          setSwitchingScenario(false);
+          setLoadingRec(false);
+        }
+      }
+    },
+    [scenarios, activeScenarioId, applyRestRecommendation, pushToast]
+  );
 
   const handleToggleDesktopAlerts = async () => {
     const nextVal = !desktopNotifsEnabled;
@@ -1098,6 +1269,8 @@ export default function App() {
         setSettingsOpen(false);
         setWizardOpen(false);
         setComplianceOpen(false);
+      } else if (settingsOpen || wizardOpen || complianceOpen) {
+        return;
       } else if (e.key === ",") {
         e.preventDefault();
         setSettingsOpen(true);
@@ -1117,7 +1290,17 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [appView, inActiveDraft, draft?.is_my_turn, filteredRecommendations, handleRefreshAdvice, copyChampionName]);
+  }, [
+    appView,
+    inActiveDraft,
+    draft?.is_my_turn,
+    filteredRecommendations,
+    handleRefreshAdvice,
+    copyChampionName,
+    settingsOpen,
+    wizardOpen,
+    complianceOpen,
+  ]);
 
   const activeProvider = useMemo(
     () =>
@@ -1139,6 +1322,14 @@ export default function App() {
     draft.their_team.forEach((s) => s.champion_name && set.add(s.champion_name.toLowerCase()));
     return set;
   }, [draft, inActiveDraft, isAramMode]);
+
+  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleRefreshExplorerMeta = useCallback(() => {
+    void loadOpggMeta(activeMetaRole, true, activeMetaGameMode);
+  }, [loadOpggMeta, activeMetaRole, activeMetaGameMode]);
+  const handleRefreshDraftMeta = useCallback(() => {
+    void loadOpggMeta(draft?.local_role, true, draft?.game_mode);
+  }, [loadOpggMeta, draft?.local_role, draft?.game_mode]);
 
   const turnBannerClass = draft?.is_my_turn
     ? draft.turn_action_type === "ban"
@@ -1340,13 +1531,19 @@ export default function App() {
               setCenterTab("advice");
             }}
             title={
-              draft?.lcu_connected
+              draft?.source === "simulator"
+                ? "Active Draft Practice Sandbox — click Exit Practice to return to live sync"
+                : draft?.lcu_connected
                 ? `Connected to League Client (${draft.gameflow_phase})`
                 : "Live League of Legends Draft, ARAM & Mayhem Companion"
             }
           >
             <span className="status-dot" />
-            {draft?.lcu_connected ? `Live · ${liveStatus.short}` : "Live Draft"}
+            {draft?.source === "simulator"
+              ? `Practice · ${modeLabel}`
+              : draft?.lcu_connected
+              ? `Live · ${liveStatus.short}`
+              : "Live Draft"}
           </button>
 
           <button
@@ -1622,7 +1819,7 @@ export default function App() {
               overlayState={overlayState}
               onOverlayStateChange={setOverlayState}
               overlayConfig={config?.overlay}
-              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenSettings={handleOpenSettings}
             />
           </Suspense>
         </main>
@@ -1686,8 +1883,9 @@ export default function App() {
                 loading={loadingOpggMeta}
                 unavailableNames={unavailableNames}
                 hidePersonalForm={!hasLinkedRiotProfile}
-                onRefresh={() => loadOpggMeta(activeMetaRole, true, activeMetaGameMode)}
+                onRefresh={handleRefreshExplorerMeta}
                 onCopyChampion={copyChampionName}
+                onInspectAugments={handleInspectMayhemAugments}
               />
             </Suspense>
           </section>
@@ -1762,7 +1960,18 @@ export default function App() {
 
                   <div className="turn-actions">
                     <button
+                      id="open-draft-practice-btn"
+                      type="button"
+                      className="btn btn--primary"
+                      onClick={() => void handleEnterPractice()}
+                      disabled={switchingScenario}
+                      title="Try interactive Ranked Draft, ARAM & Mayhem scenarios without launching League"
+                    >
+                      <Play size={13} /> Try Draft Practice
+                    </button>
+                    <button
                       id="sync-live-status-btn"
+                      type="button"
                       className="btn btn--ghost"
                       onClick={handleSyncLiveClient}
                       disabled={loadingRec}
@@ -1772,6 +1981,7 @@ export default function App() {
                     </button>
                     <button
                       id="open-mayhem-ingame-cta"
+                      type="button"
                       className={`btn ${
                         draft?.gameflow_phase === "InProgress" ? "btn--primary" : "btn--ghost"
                       }`}
@@ -1809,7 +2019,17 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="standby-quick-grid standby-quick-grid--3">
+                <div className="standby-quick-grid">
+                  <button
+                    id="standby-open-practice-card"
+                    type="button"
+                    className="standby-quick-card standby-quick-card--practice"
+                    onClick={() => void handleEnterPractice()}
+                    disabled={switchingScenario}
+                  >
+                    <strong>Interactive Draft Practice</strong>
+                    <span>Try Ranked Draft, counter-picks, ARAM bench swaps &amp; Mayhem — no game needed</span>
+                  </button>
                   <button
                     id="standby-open-meta-card"
                     type="button"
@@ -1826,7 +2046,7 @@ export default function App() {
                     onClick={handleOpenMayhemInGame}
                   >
                     <strong>In-Game Mayhem Augments</strong>
-                    <span>Zero-LLM live OP.GG augment tiers &amp; per-slot refresh odds</span>
+                    <span>Zero-LLM live OP.GG augment tiers, random deal practice &amp; refresh odds</span>
                   </button>
                   <button
                     id="standby-open-setup-card"
@@ -1835,7 +2055,7 @@ export default function App() {
                     onClick={() => setWizardOpen(true)}
                   >
                     <strong>Quick Setup &amp; AI Keys</strong>
-                    <span>Configure Gemini API, Riot ID, and desktop turn notifications</span>
+                    <span>Configure Gemini Helium, Riot ID, and desktop turn notifications</span>
                   </button>
                 </div>
               </div>
@@ -1919,6 +2139,93 @@ export default function App() {
                 </button>
               </div>
             )}
+
+            {/* Interactive Practice Sandbox Controls (Simulator mode only — never shown in live LCU games) */}
+            {draft?.source === "simulator" && (() => {
+              const curScenario = scenarios.find((s) => s.scenario_id === activeScenarioId);
+              const totalSteps = curScenario?.step_count ?? 1;
+              return (
+                <section
+                  id="practice-sandbox-bar"
+                  className="panel practice-bar"
+                  aria-label="Practice Sandbox Controls"
+                >
+                  <div className="practice-bar-left">
+                    <span className="practice-bar-badge">
+                      <Play size={11} /> PRACTICE SANDBOX
+                    </span>
+                    <select
+                      id="practice-scenario-select"
+                      className="practice-scenario-select"
+                      aria-label="Practice scenario"
+                      title={curScenario?.title || ""}
+                      value={activeScenarioId}
+                      disabled={switchingScenario}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        const nextSc = scenarios.find((s) => s.scenario_id === nextId);
+                        const defaultStep = nextId === "mid_ranked_draft" ? 2 : (nextSc?.step_count ?? 1) - 1;
+                        void handleSelectScenario(nextId, Math.max(0, defaultStep));
+                      }}
+                    >
+                      {scenarios.length > 0 ? (
+                        scenarios.map((sc) => (
+                          <option key={sc.scenario_id} value={sc.scenario_id}>
+                            {sc.title}
+                          </option>
+                        ))
+                      ) : (
+                        <option value={activeScenarioId}>Loading scenarios...</option>
+                      )}
+                    </select>
+                    {totalSteps > 1 && (
+                      <span className="practice-step-pill">
+                        Step {Math.min(scenarioStepIndex + 1, totalSteps)} / {totalSteps}
+                      </span>
+                    )}
+                  </div>
+                  <div className="practice-bar-actions">
+                    {totalSteps > 1 && (
+                      <>
+                        <button
+                          id="practice-prev-step-btn"
+                          type="button"
+                          className="btn btn--ghost"
+                          style={{ padding: "4px 9px", fontSize: 12 }}
+                          onClick={() => void handleStepScenario("prev")}
+                          disabled={switchingScenario}
+                          title="Previous turn in this scenario"
+                        >
+                          <ChevronLeft size={13} /> Prev Turn
+                        </button>
+                        <button
+                          id="practice-next-step-btn"
+                          type="button"
+                          className="btn btn--ghost"
+                          style={{ padding: "4px 9px", fontSize: 12 }}
+                          onClick={() => void handleStepScenario("next")}
+                          disabled={switchingScenario}
+                          title="Next turn in this scenario"
+                        >
+                          Next Turn <ChevronRight size={13} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      id="practice-exit-btn"
+                      type="button"
+                      className="btn btn--ghost"
+                      style={{ padding: "4px 10px", fontSize: 12 }}
+                      onClick={handleSyncLiveClient}
+                      disabled={switchingScenario || loadingRec}
+                      title="Exit Practice Sandbox and return to live League Client monitoring"
+                    >
+                      Exit Practice → Live Sync
+                    </button>
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* Live Turn Banner */}
             <section className={turnBannerClass} aria-live="polite">
@@ -2209,7 +2516,7 @@ export default function App() {
                     loading={loadingOpggMeta}
                     unavailableNames={unavailableNames}
                     hidePersonalForm={!hasLinkedRiotProfile}
-                    onRefresh={() => loadOpggMeta(draft?.local_role, true, draft?.game_mode)}
+                    onRefresh={handleRefreshDraftMeta}
                     onCopyChampion={copyChampionName}
                   />
                 </Suspense>

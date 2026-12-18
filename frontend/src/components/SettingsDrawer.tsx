@@ -232,7 +232,7 @@ export function SettingsDrawer({
       <aside className="drawer" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header">
           <h2>Configuration &amp; LLM Failover</h2>
-          <button id="close-settings-btn" className="btn btn--ghost btn--icon" onClick={onClose} aria-label="Close settings">
+          <button id="close-settings-btn" type="button" className="btn btn--ghost btn--icon" onClick={onClose} aria-label="Close settings">
             <X size={16} />
           </button>
         </div>
@@ -339,7 +339,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>LLM Provider Failover Chain</h3>
-              <button className="btn btn--ghost" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={onResetProviders}>
+              <button type="button" className="btn btn--ghost" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={onResetProviders}>
                 Reset Cooldowns
               </button>
             </div>
@@ -398,18 +398,22 @@ export function SettingsDrawer({
                         <span className={`provider-badge provider-badge--${health.status}`}>{health.status}</span>
                       )}
                       <button
+                        type="button"
                         className="btn btn--ghost btn--icon"
                         onClick={() => moveProvider(idx, -1)}
                         disabled={idx === 0}
                         title="Move up priority"
+                        aria-label={`Move ${health?.display_name ?? pid} up`}
                       >
                         <ArrowUp size={13} />
                       </button>
                       <button
+                        type="button"
                         className="btn btn--ghost btn--icon"
                         onClick={() => moveProvider(idx, 1)}
                         disabled={idx === order.length - 1}
                         title="Move down priority"
+                        aria-label={`Move ${health?.display_name ?? pid} down`}
                       >
                         <ArrowDown size={13} />
                       </button>
@@ -654,7 +658,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.5.1"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.5.2"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates
@@ -741,10 +745,10 @@ export function SettingsDrawer({
         </div>
 
         <div className="drawer-footer">
-          <button className="btn btn--ghost" onClick={onClose}>
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
             Cancel
           </button>
-          <button id="save-settings-btn" className="btn btn--primary" onClick={handleSave} disabled={saving}>
+          <button id="save-settings-btn" type="button" className="btn btn--primary" onClick={handleSave} disabled={saving}>
             {saving ? "Saving..." : "Save Configuration"}
           </button>
         </div>

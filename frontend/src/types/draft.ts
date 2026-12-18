@@ -335,6 +335,12 @@ export interface SimulatorScenario {
   step_count: number;
 }
 
+export interface SimulatorScenariosResponse {
+  active_scenario_id: string;
+  step_index: number;
+  scenarios: SimulatorScenario[];
+}
+
 export interface ProviderConfig {
   enabled: boolean;
   model: string;
@@ -658,6 +664,7 @@ export interface MayhemOverlayActionPayload {
 export interface BootstrapPayload {
   app: string;
   version: string;
+  ddragon_patch?: string;
   config: AppConfig;
   secrets_status: {
     riot_api_key_configured: boolean;

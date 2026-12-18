@@ -104,14 +104,14 @@ export function MayhemOverlayHUD() {
 
     const connect = () => {
       if (disposed) return;
-      ws = new WebSocket(buildWsUrl());
+      ws = new WebSocket(buildWsUrl("overlay"));
       ws.onopen = () => {
         setWsConnected(true);
         delay = 1200;
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
-          if (ws && ws.readyState === WebSocket.OPEN) ws.send("ping");
-        }, 40_000);
+          if (!document.hidden && ws && ws.readyState === WebSocket.OPEN) ws.send("ping");
+        }, 60_000);
       };
       ws.onclose = () => {
         setWsConnected(false);
@@ -296,7 +296,7 @@ export function MayhemOverlayHUD() {
       <header className="hud-topbar pywebview-drag-area">
         <div className="hud-brand">
           {champIcon ? (
-            <img src={champIcon} alt={champName} className="hud-champ-icon" />
+            <img src={champIcon} alt={champName} className="hud-champ-icon" decoding="async" />
           ) : (
             <span className="hud-champ-fallback">
               <Sparkles size={13} />
@@ -499,6 +499,15 @@ export function MayhemOverlayHUD() {
                   </article>
                 );
               })}
+            </div>
+          )}
+          {!compact && (
+            <div className="hud-shortcut-hint">
+              <span><kbd>1</kbd>–<kbd>3</kbd> Pick</span>
+              <span>·</span>
+              <span><kbd>R</kbd> Scan</span>
+              <span>·</span>
+              <span><kbd>Esc</kbd> Hide</span>
             </div>
           )}
         </div>

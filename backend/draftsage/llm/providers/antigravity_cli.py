@@ -49,7 +49,7 @@ _NO_TOOL_PREAMBLE = (
     "files, or MCP servers; all draft data is inline.\n"
 )
 _MAX_STREAM_TURNS = 4
-_STREAM_IDLE_TTL = 240.0
+_STREAM_IDLE_TTL = 150.0
 _UNSUPPORTED_STREAM_TOKENS = (
     "input-format",
     "stream-json",
@@ -103,6 +103,7 @@ class AntigravityCliProvider(LLMProvider):
         self._stream_lock = asyncio.Lock()
         self._stream_proc: asyncio.subprocess.Process | None = None
         self._stream_stderr_task: asyncio.Task[None] | None = None
+        self._idle_reap_task: asyncio.Task[None] | None = None
         self._stream_stderr_chunks: list[str] = []
         self._stream_turns: int = 0
         self._stream_last_used: float = 0.0
@@ -169,7 +170,45 @@ class AntigravityCliProvider(LLMProvider):
             except Exception:
                 pass
 
+    def _cancel_idle_reaper(self) -> None:
+        task = self._idle_reap_task
+        self._idle_reap_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _schedule_idle_reaper(self) -> None:
+        self._cancel_idle_reaper()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _reap() -> None:
+            try:
+                while self._stream_proc is not None and getattr(self._stream_proc, "returncode", None) is None:
+                    elapsed = time.monotonic() - self._stream_last_used
+                    wait_for = _STREAM_IDLE_TTL - elapsed
+                    if wait_for > 0:
+                        await asyncio.sleep(wait_for)
+                        continue
+                    if self._stream_lock.locked():
+                        await asyncio.sleep(5.0)
+                        continue
+                    self._idle_reap_task = None
+                    async with self._stream_lock:
+                        if (
+                            self._stream_proc is not None
+                            and (time.monotonic() - self._stream_last_used) >= _STREAM_IDLE_TTL
+                        ):
+                            await self._stop_stream_worker_locked()
+                    return
+            except asyncio.CancelledError:
+                return
+
+        self._idle_reap_task = loop.create_task(_reap(), name="draftsage-agy-idle-reaper")
+
     async def _stop_stream_worker_locked(self) -> None:
+        self._cancel_idle_reaper()
         proc = self._stream_proc
         stderr_task = self._stream_stderr_task
         self._stream_proc = None
@@ -197,6 +236,7 @@ class AntigravityCliProvider(LLMProvider):
 
     async def stop_warm_worker(self) -> None:
         """Stop any idle or in-flight persistent `agy` stream worker cleanly."""
+        self._cancel_idle_reaper()
         if self._stream_lock.locked():
             proc = self._stream_proc
             stderr_task = self._stream_stderr_task
@@ -464,6 +504,7 @@ class AntigravityCliProvider(LLMProvider):
         self._stream_turns = 0
         self._stream_last_used = time.monotonic()
         self._stream_prev_usage = (0, 0, 0, 0)
+        self._schedule_idle_reaper()
         return proc
 
     async def prewarm(self) -> None:
@@ -652,6 +693,8 @@ class AntigravityCliProvider(LLMProvider):
                     await self._stop_stream_worker_locked()
                 elif self._stream_turns >= _MAX_STREAM_TURNS:
                     await self._stop_stream_worker_locked()
+                else:
+                    self._schedule_idle_reaper()
                 return (rc_val, result_env, stderr_tail, usage_delta)
 
             except asyncio.TimeoutError as exc:

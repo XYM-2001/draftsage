@@ -10,6 +10,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -63,6 +64,8 @@ from draftsage.services.updater import AutoUpdater, UpdateStatus
 
 logger = logging.getLogger(__name__)
 
+_OVERLAY_WS_EVENTS = frozenset({"mayhem_overlay_state", "live_game_state"})
+
 
 def _refresh_manual_fingerprint(draft: DraftState) -> None:
     """Recompute draft_fingerprint after manual board, ban, bench, or role edits."""
@@ -90,21 +93,28 @@ class ConnectionManager:
     """Broadcasts live draft turns, AI recommendations, and LLM failover events over WebSocket."""
 
     def __init__(self) -> None:
-        self._connections: set[WebSocket] = set()
+        self._connections: dict[WebSocket, str] = {}
 
-    async def connect(self, ws: WebSocket) -> None:
+    async def connect(self, ws: WebSocket, channel: str = "all") -> None:
         await ws.accept()
-        self._connections.add(ws)
+        self._connections[ws] = "overlay" if channel == "overlay" else "all"
 
     def disconnect(self, ws: WebSocket) -> None:
-        self._connections.discard(ws)
+        self._connections.pop(ws, None)
 
     async def broadcast(self, event_type: str, payload: Any) -> None:
         if not self._connections:
             return
+        targets = [
+            ws
+            for ws, ch in list(self._connections.items())
+            if ch != "overlay" or event_type in _OVERLAY_WS_EVENTS
+        ]
+        if not targets:
+            return
         raw = json.dumps({"type": event_type, "payload": payload}, separators=(",", ":"))
         stale: list[WebSocket] = []
-        for ws in list(self._connections):
+        for ws in targets:
             try:
                 await ws.send_text(raw)
             except Exception:
@@ -113,7 +123,7 @@ class ConnectionManager:
             self.disconnect(ws)
 
     async def close_all(self) -> None:
-        for ws in list(self._connections):
+        for ws in list(self._connections.keys()):
             try:
                 await ws.close(code=1001)
             except Exception:
@@ -233,6 +243,8 @@ class AppStateContainer:
         self._matchup_prewarm_task: asyncio.Task[None] | None = None
         self._llm_prewarm_task: asyncio.Task[None] | None = None
         self._llm_stop_task: asyncio.Task[None] | None = None
+        self._scanner_close_task: asyncio.Task[None] | None = None
+        self._reclaim_task: asyncio.Task[None] | None = None
         self._last_matchup_prewarm_key: str = ""
         self._live_sync_task: asyncio.Task[None] | None = None
         self._rec_generation: int = 0
@@ -437,11 +449,90 @@ class AppStateContainer:
             task.cancel()
         self._live_sync_task = None
 
-    def _start_live_game_monitor(self, poll_seconds: float = 4.0) -> None:
-        """Poll official Riot Live Client Data API (127.0.0.1:2999) every 4s ONLY while InProgress.
+    def _schedule_scanner_close(self) -> None:
+        existing = getattr(self, "_scanner_close_task", None)
+        if existing and not existing.done():
+            return
 
-        Handles loading-screen delay before port 2999 opens and automatically pushes
-        Level 3/7/11/15 augment milestones & dead/fountain selection windows with <0.05% CPU.
+        async def _close() -> None:
+            try:
+                await self.augment_scanner.aclose()
+            except Exception:
+                pass
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._scanner_close_task = loop.create_task(_close(), name="draftsage-ocr-close")
+        except RuntimeError:
+            pass
+
+    async def _reclaim_idle_resources(
+        self,
+        *,
+        release_overlay: bool = False,
+        close_scanner: bool = False,
+        close_live_http: bool = False,
+    ) -> None:
+        """Free warm workers, idle subprocesses/WebViews, idle HTTP pools, and expired caches."""
+        try:
+            await self.router.stop_warm_workers()
+        except Exception:
+            pass
+        if close_scanner:
+            try:
+                await self.augment_scanner.aclose()
+            except Exception:
+                pass
+        if release_overlay and self.overlay_controller is not None:
+            rel_fn = getattr(self.overlay_controller, "release_idle", None)
+            if callable(rel_fn):
+                try:
+                    rel_fn()
+                except Exception:
+                    pass
+        if close_live_http:
+            try:
+                await self.live_game.aclose()
+            except Exception:
+                pass
+        try:
+            self.opgg.trim_expired_caches()
+        except Exception:
+            pass
+        try:
+            self.router.trim_expired_cache()
+        except Exception:
+            pass
+        gc.collect()
+
+    def _schedule_idle_reclaim(
+        self,
+        *,
+        release_overlay: bool = False,
+        close_scanner: bool = False,
+        close_live_http: bool = False,
+    ) -> None:
+        existing = getattr(self, "_reclaim_task", None)
+        if existing and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._reclaim_task = loop.create_task(
+                self._reclaim_idle_resources(
+                    release_overlay=release_overlay,
+                    close_scanner=close_scanner,
+                    close_live_http=close_live_http,
+                ),
+                name="draftsage-idle-reclaim",
+            )
+        except RuntimeError:
+            pass
+
+    def _start_live_game_monitor(self, poll_seconds: float = 4.0) -> None:
+        """Poll official Riot Live Client Data API (127.0.0.1:2999) ONLY while InProgress.
+
+        Uses 4s while connecting or in ARAM: Mayhem, and backs off to 15s once
+        a non-Mayhem match (Summoner's Rift / standard ARAM) is confirmed.
         """
         existing = getattr(self, "_live_sync_task", None)
         if existing and not existing.done():
@@ -456,7 +547,15 @@ class AppStateContainer:
                     if sig != last_sig:
                         last_sig = sig
                         await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
-                    await asyncio.sleep(poll_seconds)
+                    if (
+                        live.source == "live_client_api"
+                        and not live.is_mayhem
+                        and live.normalized_mode != "aram_mayhem"
+                    ):
+                        delay = max(poll_seconds, 15.0)
+                    else:
+                        delay = poll_seconds
+                    await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
             except Exception as exc:
@@ -648,6 +747,13 @@ class AppStateContainer:
         self.overlay_state.detection_confidence = 0.0
         self.overlay_state.evaluation = None
         self._sync_overlay_window()
+        if self.overlay_controller is not None:
+            rel_fn = getattr(self.overlay_controller, "release_idle", None)
+            if callable(rel_fn):
+                try:
+                    rel_fn()
+                except Exception:
+                    pass
         await self._broadcast_overlay_state()
 
     async def _process_ocr_scan_result(
@@ -781,6 +887,8 @@ class AppStateContainer:
                         traits=["burst", "mage"],
                         damage_type="AP",
                     )
+                if manual_trigger and hasattr(self.augment_scanner, "reset_frame_cache"):
+                    self.augment_scanner.reset_frame_cache()
                 scan = await self.augment_scanner.scan_once(catalog)
                 return await self._process_ocr_scan_result(scan, manual_trigger=manual_trigger)
             finally:
@@ -806,9 +914,17 @@ class AppStateContainer:
                 ):
                     if self.current_live_game.is_mayhem or self.current_live_game.normalized_mode == "aram_mayhem" or self.current_draft.game_mode == "aram_mayhem":
                         await self.scan_mayhem_screen_once(manual_trigger=False)
-                        delay = 0.9 if (self.current_live_game.can_select_augment_now or self.overlay_state.visible) else 2.2
+                        delay = (
+                            1.1
+                            if (
+                                self.current_live_game.can_select_augment_now
+                                or self.overlay_state.visible
+                                or self._ocr_candidate_streak > 0
+                            )
+                            else 3.5
+                        )
                     else:
-                        delay = 2.5
+                        delay = 3.5
                     await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
@@ -821,6 +937,7 @@ class AppStateContainer:
         if self._mayhem_ocr_task and not self._mayhem_ocr_task.done():
             self._mayhem_ocr_task.cancel()
         self._mayhem_ocr_task = None
+        self._schedule_scanner_close()
 
     async def apply_overlay_action(self, req: MayhemOverlayActionRequest) -> MayhemOverlayState:
         async with self._overlay_lock:
@@ -924,6 +1041,8 @@ class AppStateContainer:
             getattr(self, "_matchup_prewarm_task", None),
             getattr(self, "_llm_prewarm_task", None),
             getattr(self, "_llm_stop_task", None),
+            getattr(self, "_scanner_close_task", None),
+            getattr(self, "_reclaim_task", None),
             getattr(self, "_mayhem_ocr_task", None),
         ):
             if task and not task.done():
@@ -1101,8 +1220,17 @@ class AppStateContainer:
 
         if draft.gameflow_phase in {"InProgress", "Reconnect"}:
             self._start_live_game_monitor()
-            if (draft.game_mode == "aram_mayhem" or self.last_locked_mode == "aram_mayhem") and self.config.overlay.enabled and self.config.overlay.auto_scan_ocr:
+            in_mayhem_match = bool(
+                draft.game_mode == "aram_mayhem" or self.last_locked_mode == "aram_mayhem"
+            )
+            if in_mayhem_match and self.config.overlay.enabled and self.config.overlay.auto_scan_ocr:
                 self._start_mayhem_ocr_loop()
+            elif not in_mayhem_match:
+                self._schedule_idle_reclaim(
+                    release_overlay=True,
+                    close_scanner=True,
+                    close_live_http=False,
+                )
         else:
             self._stop_live_game_monitor()
             self._stop_mayhem_ocr_loop()
@@ -1115,11 +1243,20 @@ class AppStateContainer:
         if not entering_champ_select:
             self._last_matchup_prewarm_key = ""
             if draft.gameflow_phase not in {"ReadyCheck", "ChampSelect"}:
-                stop_task = getattr(self, "_llm_stop_task", None)
-                if not stop_task or stop_task.done():
-                    self._llm_stop_task = asyncio.create_task(
-                        self.router.stop_warm_workers(),
-                        name="draftsage-llm-stop",
+                if draft.gameflow_phase in {"InProgress", "Reconnect"}:
+                    in_mayhem_now = bool(
+                        draft.game_mode == "aram_mayhem" or self.last_locked_mode == "aram_mayhem"
+                    )
+                    self._schedule_idle_reclaim(
+                        release_overlay=not in_mayhem_now,
+                        close_scanner=not in_mayhem_now,
+                        close_live_http=False,
+                    )
+                else:
+                    self._schedule_idle_reclaim(
+                        release_overlay=True,
+                        close_scanner=True,
+                        close_live_http=True,
                     )
             if not self.is_match_busy():
                 await self.updater.on_match_idle()
@@ -1197,7 +1334,7 @@ class AppStateContainer:
                 )
             except Exception as exc:
                 logger.exception("Auto-pushed recommendation failed: %s", exc)
-        elif draft.source == "lcu" and not draft.is_my_turn and self.latest_recommendation is not None:
+        elif not draft.is_my_turn and self.latest_recommendation is not None:
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": "waiting_for_turn"})
         elif had_bg:
@@ -1454,6 +1591,7 @@ def create_app(
         return {
             "app": APP_NAME,
             "version": __version__,
+            "ddragon_patch": state.ddragon.patch,
             "config": state.config.model_dump(mode="json"),
             "secrets_status": state.secrets.status_summary(),
             "providers": [s.model_dump(mode="json") for s in statuses],
@@ -1502,6 +1640,13 @@ def create_app(
         if not state.config.overlay.enabled:
             state.overlay_state.visible = False
         state._sync_overlay_window()
+        if not state.config.overlay.enabled and state.overlay_controller is not None:
+            rel_fn = getattr(state.overlay_controller, "release_idle", None)
+            if callable(rel_fn):
+                try:
+                    rel_fn()
+                except Exception:
+                    pass
         if (
             state.config.overlay.enabled
             and state.config.overlay.auto_scan_ocr
@@ -2309,41 +2454,52 @@ def create_app(
 
     @app.websocket("/ws/draft")
     async def draft_ws(websocket: WebSocket) -> None:
-        await state.ws_manager.connect(websocket)
+        channel = websocket.query_params.get("channel", "all")
+        await state.ws_manager.connect(websocket, channel=channel)
         try:
-            # Push complete initial snapshot immediately upon connect / reconnect
-            await websocket.send_json(
-                {"type": "draft_state", "payload": state.current_draft.model_dump(mode="json")}
-            )
-            statuses = await state.router.get_provider_statuses()
-            await websocket.send_json(
-                {"type": "provider_status", "payload": [s.model_dump(mode="json") for s in statuses]}
-            )
-            if state.updater.status.state != "idle":
-                await websocket.send_json(
-                    {"type": "update_status", "payload": state.updater.status.model_dump(mode="json")}
-                )
-            if state.current_live_game.in_game:
-                await websocket.send_json(
-                    {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
-                )
-            if (
-                state.overlay_state.visible
-                or state.overlay_state.evaluation is not None
-                or state.overlay_state.picked_augments
-                or any(s.strip() for s in state.overlay_state.offered)
-                or state.overlay_state.source != "idle"
-            ):
+            # Overlay HUD receives only live_game_state & mayhem_overlay_state
+            if channel == "overlay":
+                if state.current_live_game.in_game:
+                    await websocket.send_json(
+                        {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                    )
                 await websocket.send_json(
                     {"type": "mayhem_overlay_state", "payload": state.overlay_state.model_dump(mode="json")}
                 )
-            if state.latest_recommendation:
+            else:
+                # Push complete initial snapshot immediately upon connect / reconnect
                 await websocket.send_json(
-                    {
-                        "type": "recommendation_pushed",
-                        "payload": state.latest_recommendation.model_dump(mode="json"),
-                    }
+                    {"type": "draft_state", "payload": state.current_draft.model_dump(mode="json")}
                 )
+                statuses = await state.router.get_provider_statuses()
+                await websocket.send_json(
+                    {"type": "provider_status", "payload": [s.model_dump(mode="json") for s in statuses]}
+                )
+                if state.updater.status.state != "idle":
+                    await websocket.send_json(
+                        {"type": "update_status", "payload": state.updater.status.model_dump(mode="json")}
+                    )
+                if state.current_live_game.in_game:
+                    await websocket.send_json(
+                        {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                    )
+                if (
+                    state.overlay_state.visible
+                    or state.overlay_state.evaluation is not None
+                    or state.overlay_state.picked_augments
+                    or any(s.strip() for s in state.overlay_state.offered)
+                    or state.overlay_state.source != "idle"
+                ):
+                    await websocket.send_json(
+                        {"type": "mayhem_overlay_state", "payload": state.overlay_state.model_dump(mode="json")}
+                    )
+                if state.latest_recommendation:
+                    await websocket.send_json(
+                        {
+                            "type": "recommendation_pushed",
+                            "payload": state.latest_recommendation.model_dump(mode="json"),
+                        }
+                    )
             while True:
                 # Keep-alive / client ping listener
                 msg = await websocket.receive_text()
@@ -2378,4 +2534,13 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

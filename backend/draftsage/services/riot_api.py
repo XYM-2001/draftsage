@@ -186,186 +186,215 @@ class RiotApiClient:
         account_host = f"{region}.api.riotgames.com"
         platform_host = f"{plat}.api.riotgames.com"
 
-        # 1. ACCOUNT-V1: Resolve Riot ID -> PUUID
-        account = await self._get(
-            account_host,
-            f"/riot/account/v1/accounts/by-riot-id/{quote(game_name)}/{quote(tag_line)}",
-        )
-        if not isinstance(account, dict) or not account.get("puuid"):
-            raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
-        puuid = str(account["puuid"])
-
-        # 2. CHAMPION-MASTERY-V4: Top 20 masteries by PUUID
-        raw_masteries = await self._get(
-            platform_host,
-            f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
-            params={"count": 20},
-        )
-        masteries: list[ChampionMasterySummary] = []
-        for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
-            if not isinstance(entry, dict) or entry.get("championId") is None:
-                continue
-            cid = int(entry["championId"])
-            info = self.ddragon.get_by_id(cid)
-            masteries.append(
-                ChampionMasterySummary(
-                    champion_id=cid,
-                    champion_name=info.name if info else f"Champion {cid}",
-                    champion_key=info.key if info else str(cid),
-                    icon_url=info.icon_url if info else "",
-                    mastery_level=int(entry.get("championLevel", 0) or 0),
-                    mastery_points=int(entry.get("championPoints", 0) or 0),
-                    last_play_time=int(entry.get("lastPlayTime", 0) or 0),
-                )
+        try:
+            # 1. ACCOUNT-V1: Resolve Riot ID -> PUUID
+            account = await self._get(
+                account_host,
+                f"/riot/account/v1/accounts/by-riot-id/{quote(game_name)}/{quote(tag_line)}",
             )
+            if not isinstance(account, dict) or not account.get("puuid"):
+                raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
+            puuid = str(account["puuid"])
 
-        # 3. MATCH-V5: Recent match IDs (Ranked Solo/Duo + Draft; exclude Custom/Arena/Brawl)
-        raw_match_ids = await self._get(
-            account_host,
-            f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
-            params={"start": 0, "count": min(match_count, 25)},
-        )
-        match_ids = raw_match_ids if isinstance(raw_match_ids, list) else []
-
-        champ_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        role_counts: dict[str, int] = defaultdict(int)
-        total_games = 0
-        total_wins = 0
-
-        for match_id in match_ids[:15]:
-            match_cache_key = f"riot:match:{match_id}"
-            match_data = self.cache.get(match_cache_key) if self.cache else None
-            if not match_data:
-                try:
-                    match_data = await self._get(
-                        account_host, f"/lol/match/v5/matches/{match_id}"
+            # 2. CHAMPION-MASTERY-V4: Top 20 masteries by PUUID
+            raw_masteries = await self._get(
+                platform_host,
+                f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
+                params={"count": 20},
+            )
+            masteries: list[ChampionMasterySummary] = []
+            for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
+                if not isinstance(entry, dict) or entry.get("championId") is None:
+                    continue
+                cid = int(entry["championId"])
+                info = self.ddragon.get_by_id(cid)
+                masteries.append(
+                    ChampionMasterySummary(
+                        champion_id=cid,
+                        champion_name=info.name if info else f"Champion {cid}",
+                        champion_key=info.key if info else str(cid),
+                        icon_url=info.icon_url if info else "",
+                        mastery_level=int(entry.get("championLevel", 0) or 0),
+                        mastery_points=int(entry.get("championPoints", 0) or 0),
+                        last_play_time=int(entry.get("lastPlayTime", 0) or 0),
                     )
-                    if self.cache and isinstance(match_data, dict):
-                        self.cache.set(match_cache_key, match_data, ttl_seconds=86400 * 7)
-                except Exception as exc:
-                    logger.debug("Skipping match %s due to fetch error: %s", match_id, exc)
+                )
+
+            # 3. MATCH-V5: Recent match IDs (Ranked Solo/Duo + Draft; exclude Custom/Arena/Brawl)
+            raw_match_ids = await self._get(
+                account_host,
+                f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
+                params={"start": 0, "count": min(match_count, 25)},
+            )
+            match_ids = raw_match_ids if isinstance(raw_match_ids, list) else []
+
+            champ_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+            role_counts: dict[str, int] = defaultdict(int)
+            total_games = 0
+            total_wins = 0
+
+            for match_id in match_ids[:15]:
+                match_cache_key = f"riot:match:{match_id}"
+                match_data = self.cache.get(match_cache_key) if self.cache else None
+                if not match_data:
+                    try:
+                        match_data = await self._get(
+                            account_host, f"/lol/match/v5/matches/{match_id}"
+                        )
+                        if self.cache and isinstance(match_data, dict):
+                            info_raw = match_data.get("info")
+                            if isinstance(info_raw, dict):
+                                raw_parts = info_raw.get("participants")
+                                slim_parts = [
+                                    {
+                                        "puuid": p.get("puuid"),
+                                        "championId": p.get("championId"),
+                                        "win": p.get("win"),
+                                        "teamPosition": p.get("teamPosition"),
+                                        "individualPosition": p.get("individualPosition"),
+                                        "totalMinionsKilled": p.get("totalMinionsKilled", 0),
+                                        "neutralMinionsKilled": p.get("neutralMinionsKilled", 0),
+                                        "kills": p.get("kills", 0),
+                                        "deaths": p.get("deaths", 0),
+                                        "assists": p.get("assists", 0),
+                                    }
+                                    for p in (raw_parts if isinstance(raw_parts, list) else [])
+                                    if isinstance(p, dict)
+                                ]
+                                slim_match = {
+                                    "info": {
+                                        "queueId": info_raw.get("queueId", 0),
+                                        "gameDuration": info_raw.get("gameDuration"),
+                                        "participants": slim_parts,
+                                    }
+                                }
+                                self.cache.set(match_cache_key, slim_match, ttl_seconds=86400 * 7)
+                    except Exception as exc:
+                        logger.debug("Skipping match %s due to fetch error: %s", match_id, exc)
+                        continue
+
+                if not isinstance(match_data, dict):
+                    continue
+                info_block = match_data.get("info")
+                if not isinstance(info_block, dict):
+                    continue
+                queue_id = int(info_block.get("queueId", 0) or 0)
+                if queue_id in EXCLUDED_QUEUE_IDS:
                     continue
 
-            if not isinstance(match_data, dict):
-                continue
-            info_block = match_data.get("info")
-            if not isinstance(info_block, dict):
-                continue
-            queue_id = int(info_block.get("queueId", 0) or 0)
-            if queue_id in EXCLUDED_QUEUE_IDS:
-                continue
+                raw_duration = info_block.get("gameDuration")
+                duration_min = max((float(raw_duration) if raw_duration is not None else 1800.0) / 60.0, 1.0)
+                participants = info_block.get("participants")
+                if not isinstance(participants, list):
+                    continue
+                me = next((p for p in participants if isinstance(p, dict) and p.get("puuid") == puuid), None)
+                if not me:
+                    continue
 
-            raw_duration = info_block.get("gameDuration")
-            duration_min = max((float(raw_duration) if raw_duration is not None else 1800.0) / 60.0, 1.0)
-            participants = info_block.get("participants")
-            if not isinstance(participants, list):
-                continue
-            me = next((p for p in participants if isinstance(p, dict) and p.get("puuid") == puuid), None)
-            if not me:
-                continue
+                cid = int(me.get("championId", 0) or 0)
+                won = bool(me.get("win", False))
+                role = (me.get("teamPosition") or me.get("individualPosition") or preferred_role).upper()
+                if role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                    role = preferred_role
+                role_counts[role] += 1
+                total_games += 1
+                if won:
+                    total_wins += 1
 
-            cid = int(me.get("championId", 0) or 0)
-            won = bool(me.get("win", False))
-            role = (me.get("teamPosition") or me.get("individualPosition") or preferred_role).upper()
-            if role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
-                role = preferred_role
-            role_counts[role] += 1
-            total_games += 1
-            if won:
-                total_wins += 1
-
-            cs = int(me.get("totalMinionsKilled", 0)) + int(me.get("neutralMinionsKilled", 0))
-            champ_buckets[cid].append(
-                {
-                    "win": won,
-                    "kills": int(me.get("kills", 0)),
-                    "deaths": int(me.get("deaths", 0)),
-                    "assists": int(me.get("assists", 0)),
-                    "cs_per_min": cs / duration_min,
-                    "role": role,
-                }
-            )
-
-        recent_champions: list[RecentChampionPerf] = []
-        for cid, games in champ_buckets.items():
-            info = self.ddragon.get_by_id(cid)
-            n = len(games)
-            wins = sum(1 for g in games if g["win"])
-            avg_k = sum(g["kills"] for g in games) / n
-            avg_d = sum(g["deaths"] for g in games) / n
-            avg_a = sum(g["assists"] for g in games) / n
-            kda = (avg_k + avg_a) / max(avg_d, 1.0)
-            avg_cs = sum(g["cs_per_min"] for g in games) / n
-            # Streak from newest match onward
-            first_res = games[0]["win"]
-            streak_len = 0
-            for g in games:
-                if g["win"] == first_res:
-                    streak_len += 1
-                else:
-                    break
-            streak_label = f"{'W' if first_res else 'L'}{streak_len}"
-
-            top_role = max(
-                {g["role"] for g in games},
-                key=lambda r: sum(1 for g in games if g["role"] == r),
-            )
-            recent_champions.append(
-                RecentChampionPerf(
-                    champion_id=cid,
-                    champion_name=info.name if info else f"Champion {cid}",
-                    champion_key=info.key if info else str(cid),
-                    icon_url=info.icon_url if info else "",
-                    games=n,
-                    wins=wins,
-                    losses=n - wins,
-                    win_rate=round((wins / n) * 100.0, 1),
-                    avg_kills=round(avg_k, 1),
-                    avg_deaths=round(avg_d, 1),
-                    avg_assists=round(avg_a, 1),
-                    kda=round(kda, 2),
-                    avg_cs_per_min=round(avg_cs, 1),
-                    primary_role=top_role,
-                    recent_streak=streak_label,
+                cs = int(me.get("totalMinionsKilled", 0)) + int(me.get("neutralMinionsKilled", 0))
+                champ_buckets[cid].append(
+                    {
+                        "win": won,
+                        "kills": int(me.get("kills", 0)),
+                        "deaths": int(me.get("deaths", 0)),
+                        "assists": int(me.get("assists", 0)),
+                        "cs_per_min": cs / duration_min,
+                        "role": role,
+                    }
                 )
+
+            recent_champions: list[RecentChampionPerf] = []
+            for cid, games in champ_buckets.items():
+                info = self.ddragon.get_by_id(cid)
+                n = len(games)
+                wins = sum(1 for g in games if g["win"])
+                avg_k = sum(g["kills"] for g in games) / n
+                avg_d = sum(g["deaths"] for g in games) / n
+                avg_a = sum(g["assists"] for g in games) / n
+                kda = (avg_k + avg_a) / max(avg_d, 1.0)
+                avg_cs = sum(g["cs_per_min"] for g in games) / n
+                # Streak from newest match onward
+                first_res = games[0]["win"]
+                streak_len = 0
+                for g in games:
+                    if g["win"] == first_res:
+                        streak_len += 1
+                    else:
+                        break
+                streak_label = f"{'W' if first_res else 'L'}{streak_len}"
+
+                top_role = max(
+                    {g["role"] for g in games},
+                    key=lambda r: sum(1 for g in games if g["role"] == r),
+                )
+                recent_champions.append(
+                    RecentChampionPerf(
+                        champion_id=cid,
+                        champion_name=info.name if info else f"Champion {cid}",
+                        champion_key=info.key if info else str(cid),
+                        icon_url=info.icon_url if info else "",
+                        games=n,
+                        wins=wins,
+                        losses=n - wins,
+                        win_rate=round((wins / n) * 100.0, 1),
+                        avg_kills=round(avg_k, 1),
+                        avg_deaths=round(avg_d, 1),
+                        avg_assists=round(avg_a, 1),
+                        kda=round(kda, 2),
+                        avg_cs_per_min=round(avg_cs, 1),
+                        primary_role=top_role,
+                        recent_streak=streak_label,
+                    )
+                )
+
+            recent_champions.sort(key=lambda c: (c.games, c.win_rate), reverse=True)
+            inferred_role = (
+                max(role_counts.items(), key=lambda kv: kv[1])[0]
+                if role_counts
+                else preferred_role
             )
 
-        recent_champions.sort(key=lambda c: (c.games, c.win_rate), reverse=True)
-        inferred_role = (
-            max(role_counts.items(), key=lambda kv: kv[1])[0]
-            if role_counts
-            else preferred_role
-        )
+            # Build comfort pool from intersection/union of top mastery + recent played
+            comfort_pool: list[str] = []
+            for rc in recent_champions[:6]:
+                if rc.champion_name not in comfort_pool:
+                    comfort_pool.append(rc.champion_name)
+            for m in masteries[:6]:
+                if m.champion_name not in comfort_pool:
+                    comfort_pool.append(m.champion_name)
 
-        # Build comfort pool from intersection/union of top mastery + recent played
-        comfort_pool: list[str] = []
-        for rc in recent_champions[:6]:
-            if rc.champion_name not in comfort_pool:
-                comfort_pool.append(rc.champion_name)
-        for m in masteries[:6]:
-            if m.champion_name not in comfort_pool:
-                comfort_pool.append(m.champion_name)
+            profile = PlayerProfile(
+                riot_id=riot_id,
+                game_name=account.get("gameName", game_name),
+                tag_line=account.get("tagLine", tag_line),
+                platform=plat,
+                region=region,
+                puuid=puuid,
+                primary_role=inferred_role,
+                total_recent_games=total_games,
+                recent_win_rate=round((total_wins / total_games) * 100.0, 1) if total_games else 0.0,
+                masteries=masteries,
+                recent_champions=recent_champions,
+                comfort_pool=comfort_pool[:8],
+                data_source="riot_api",
+                synced_at=time.time(),
+            )
 
-        profile = PlayerProfile(
-            riot_id=riot_id,
-            game_name=account.get("gameName", game_name),
-            tag_line=account.get("tagLine", tag_line),
-            platform=plat,
-            region=region,
-            puuid=puuid,
-            primary_role=inferred_role,
-            total_recent_games=total_games,
-            recent_win_rate=round((total_wins / total_games) * 100.0, 1) if total_games else 0.0,
-            masteries=masteries,
-            recent_champions=recent_champions,
-            comfort_pool=comfort_pool[:8],
-            data_source="riot_api",
-            synced_at=time.time(),
-        )
-
-        if self.cache:
-            self.cache.set(cache_key, profile.model_dump(mode="json"), ttl_seconds=900)
-        return profile
+            if self.cache:
+                self.cache.set(cache_key, profile.model_dump(mode="json"), ttl_seconds=900)
+            return profile
+        finally:
+            await self.aclose()
 
 
 def build_demo_player_profile(
