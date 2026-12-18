@@ -44,10 +44,23 @@ export interface TeamCompSummary {
   dive_count: number;
   assassin_count: number;
   poke_count: number;
+  hard_cc_count?: number;
+  healing_count?: number;
+  shield_count?: number;
+  splitpush_count?: number;
+  early_count?: number;
+  scaling_count?: number;
+  auto_attacker_count?: number;
+  ap_carry_weight?: number;
+  ad_carry_weight?: number;
+  melee_count?: number;
+  range_count?: number;
+  comp_archetype?: string;
   picked_count: number;
   needed_damage_type: string;
   damage_skew_severity?: string;
   needs_engage: boolean;
+  needs_cc?: boolean;
   threat_tags: string[];
   gap_summary: string;
 }
@@ -66,6 +79,9 @@ export interface DraftState {
   turn_action_type: "ban" | "pick" | null;
   turn_action_id: number | null;
   time_left_ms: number;
+  my_pick_position?: number;
+  enemies_remaining_to_pick?: number;
+  allies_remaining_to_pick?: number;
   my_team: DraftSlot[];
   their_team: DraftSlot[];
   my_bans: BanEntry[];
@@ -158,6 +174,10 @@ export interface LaneMatchupRead {
   my_role?: string;
   partner_role?: string;
   is_bot_duo?: boolean;
+  pick_position_mode?: string;
+  self_intent_champion?: string;
+  ally_comp_archetype?: string;
+  enemy_comp_archetype?: string;
   ally_lane_partner?: string;
   enemy_lane_partner?: string;
   enemy_lane_opponent?: string;
@@ -326,6 +346,16 @@ export interface ProviderConfig {
   use_opgg_mcp_directly?: boolean;
 }
 
+export interface OverlayConfig {
+  enabled: boolean;
+  auto_show_on_augment: boolean;
+  auto_hide_after_pick: boolean;
+  auto_scan_ocr: boolean;
+  position: "top" | "bottom" | "top_right";
+  opacity: number;
+  compact_mode: boolean;
+}
+
 export interface AppConfig {
   riot: {
     game_name: string;
@@ -363,6 +393,7 @@ export interface AppConfig {
     check_interval_hours: number;
     github_repo: string;
   };
+  overlay?: OverlayConfig;
 }
 
 export interface UpdateStatus {
@@ -430,8 +461,26 @@ export interface LiveGameState {
   game_time_seconds: number;
   is_dead: boolean;
   items: string[];
+  ally_champions?: string[];
+  enemy_champions?: string[];
+  enemy_tank_count?: number;
+  enemy_ranged_count?: number;
+  enemy_assassin_dive_count?: number;
+  enemy_healer_count?: number;
+  build_archetype?: string;
+  my_stats?: {
+    ap?: number;
+    ad?: number;
+    attack_speed?: number;
+    crit_chance?: number;
+    ability_haste?: number;
+    armor?: number;
+    mr?: number;
+    max_health?: number;
+  };
   augment_breakpoints: number[];
   unlocked_augment_slots: number;
+  augment_round?: number;
   current_augment_milestone: number;
   next_augment_level: number | null;
   can_select_augment_now: boolean;
@@ -494,6 +543,17 @@ export interface EvaluatedAugmentOption {
   tier: number;
   grade: string;
   strength_score: number;
+  base_strength_score?: number;
+  effective_strength_score?: number;
+  effective_grade?: string;
+  context_delta?: number;
+  synergy_delta?: number;
+  build_delta?: number;
+  matchup_delta?: number;
+  timing_delta?: number;
+  sample_confidence?: "high" | "medium" | "low" | string;
+  strength_band?: string;
+  factor_tags?: string[];
   percentile: number;
   pool_rank: number;
   pool_total: number;
@@ -533,6 +593,8 @@ export interface MayhemAugmentEvaluation {
   slots_to_refresh: number[];
   headline: string;
   detail: string;
+  context_summary?: string[];
+  refresh_factors?: string[];
   pool_total: number;
   pool_remaining: number;
   better_remaining_count: number;
@@ -546,6 +608,51 @@ export interface MayhemAugmentEvaluation {
   ranked_options: EvaluatedAugmentOption[];
   top_chase_targets: ChaseTargetAugment[];
   compliance_verified: boolean;
+}
+
+export interface MayhemOverlayState {
+  visible: boolean;
+  native_overlay_supported: boolean;
+  ocr_backend: string;
+  ocr_scanning: boolean;
+  source: "manual" | "auto_ocr" | "picked" | "idle" | string;
+  champion_name: string;
+  champion_icon_url: string;
+  offered: string[];
+  rarity: "auto" | "silver" | "gold" | "prismatic" | string;
+  refreshes_available: boolean[];
+  picked_augments: string[];
+  already_seen: string[];
+  command_line_headliner: boolean;
+  detection_confidence: number;
+  last_scan_latency_ms: number;
+  last_scan_error: string;
+  evaluation: MayhemAugmentEvaluation | null;
+  auto_show_on_augment: boolean;
+  auto_hide_after_pick: boolean;
+  auto_scan_ocr: boolean;
+  position: "top" | "bottom" | "top_right" | string;
+  opacity: number;
+  compact_mode: boolean;
+}
+
+export interface MayhemOverlayActionPayload {
+  action:
+    | "pick_slot"
+    | "refresh_slot"
+    | "set_slots"
+    | "set_picked"
+    | "clear_offer"
+    | "reset_match"
+    | "toggle_compact";
+  slot_index?: number | null;
+  augment_name?: string;
+  offered?: string[];
+  rarity?: "auto" | "silver" | "gold" | "prismatic";
+  refreshes_available?: boolean[];
+  picked_augments?: string[];
+  champion_name?: string;
+  command_line_headliner?: boolean;
 }
 
 export interface BootstrapPayload {
@@ -562,6 +669,7 @@ export interface BootstrapPayload {
   player_profile: PlayerProfile | null;
   draft_state: DraftState;
   live_game?: LiveGameState;
+  overlay_state?: MayhemOverlayState;
   suggested_mayhem_champion?: string;
   latest_recommendation: DraftRecommendationResponse | null;
   update_status?: UpdateStatus;

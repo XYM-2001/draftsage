@@ -12,7 +12,7 @@ interface OpggMetaViewProps {
   onCopyChampion: (name: string) => void;
 }
 
-type DamageFilter = "ALL" | "AD" | "AP" | "MIXED";
+type DamageFilter = "ALL" | "AD" | "AP" | "MIXED" | "UTILITY";
 
 export function OpggMetaView({
   meta,
@@ -129,7 +129,7 @@ export function OpggMetaView({
         </div>
 
         <div className="filter-pills">
-          {(["ALL", "AD", "AP", "MIXED"] as DamageFilter[]).map((df) => (
+          {(["ALL", "AD", "AP", "MIXED", "UTILITY"] as DamageFilter[]).map((df) => (
             <button
               key={df}
               type="button"

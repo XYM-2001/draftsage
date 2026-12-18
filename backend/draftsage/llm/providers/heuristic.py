@@ -136,6 +136,113 @@ _ALLIN_BOT_ADCS: set[str] = {
 _SIEGE_POKE_ADCS: set[str] = {
     "caitlyn", "jhin", "ezreal", "varus", "ashe", "ziggs", "hwei", "seraphine",
 }
+_ICONIC_SOLO_JGL_DUOS: dict[frozenset[str], tuple[float, str]] = {
+    frozenset({"yasuo", "diana"}): (2.8, "Diana Moonfall into Yasuo Last Breath wombo"),
+    frozenset({"yasuo", "malphite"}): (2.7, "Unstoppable Force knockup into Yasuo wombo"),
+    frozenset({"yasuo", "gragas"}): (2.5, "Explosive Cask knockup into Yasuo ult"),
+    frozenset({"yasuo", "wukong"}): (2.6, "Cyclone knockup into Yasuo Last Breath"),
+    frozenset({"yasuo", "vi"}): (2.4, "Point-click Cease and Desist into Yasuo"),
+    frozenset({"yasuo", "zac"}): (2.5, "Elastic Slingshot knockup into Yasuo"),
+    frozenset({"yasuo", "lee sin"}): (2.3, "Dragon's Rage knockup into Yasuo ult"),
+    frozenset({"renekton", "elise"}): (2.7, "Point-click stun into guaranteed tower dive"),
+    frozenset({"renekton", "nidalee"}): (2.6, "Point-click stun into max-range spear burst"),
+    frozenset({"renekton", "taliyah"}): (2.3, "Ruthless Predator stun into Seismic Shove"),
+    frozenset({"ahri", "vi"}): (2.5, "Point-click lockdown into guaranteed Charm pick"),
+    frozenset({"galio", "jarvan iv"}): (2.6, "Cataclysm arena into Hero's Entrance wombo"),
+    frozenset({"galio", "vi"}): (2.5, "Vi dive engage into Hero's Entrance"),
+    frozenset({"galio", "nocturne"}): (2.5, "Paranoia collapse into Hero's Entrance"),
+    frozenset({"galio", "camille"}): (2.5, "Hextech Ultimatum into Hero's Entrance"),
+    frozenset({"twisted fate", "nocturne"}): (2.4, "Global Destiny + Paranoia sidelane collapse"),
+    frozenset({"yone", "diana"}): (2.4, "Double-dive AoE teamfight wombo"),
+    frozenset({"yone", "sejuani"}): (2.4, "Melee skirmish stacks Sejuani Permafrost"),
+    frozenset({"pantheon", "taliyah"}): (2.4, "Point-click W stun into Taliyah W+E burst"),
+    frozenset({"katarina", "amumu"}): (2.4, "AoE Mummy stun into Death Lotus reset"),
+}
+_ORIANNA_BALL_DELIVERY: set[str] = {
+    "malphite", "jarvan iv", "zac", "wukong", "nocturne", "vi", "diana",
+    "hecarim", "camille", "amumu", "kled", "maokai", "lee sin", "xin zhao", "rengar", "akali",
+}
+_SEJUANI_MELEE_PARTNERS: set[str] = {
+    "yasuo", "yone", "jax", "irelia", "camille", "fiora", "riven", "renekton",
+    "darius", "aatrox", "sett", "garen", "sylas", "katarina", "akali", "zed",
+    "talon", "kassadin", "qiyana", "trundle", "ambessa", "ksante", "k'sante", "galio",
+}
+_SYLAS_PRIME_ULTS: set[str] = {
+    "malphite", "alistar", "amumu", "gnar", "neeko", "swain", "ashe", "sejuani",
+    "hecarim", "kennen", "leona", "renata glasc", "fiddlesticks", "diana", "yone",
+    "mordekaiser", "cho'gath", "nautilus", "maokai", "ornn",
+}
+_ANTI_HEAL_DPS_CHAMPS: set[str] = {
+    "varus", "katarina", "kled", "tristana", "brand", "zyra", "singed", "anivia",
+    "miss fortune", "twitch", "lillia", "cassiopeia", "malzahar", "corki", "hwei", "morgana", "mel",
+}
+_ANTI_AA_CHAMPS: set[str] = {
+    "jax", "shen", "teemo", "rammus", "malphite", "nilah", "poppy",
+    "amumu", "leona", "nasus", "taric", "braum", "gragas",
+}
+_CHANNEL_RESET_THREATS: set[str] = {
+    "katarina", "samira", "master yi", "bel'veth", "miss fortune", "vel'koz",
+    "jhin", "malzahar", "fiddlesticks", "karthus", "nunu & willump",
+    "warwick", "xerath", "lucian", "viego",
+}
+_INSTANT_INTERRUPT_COUNTERS: set[str] = {
+    "alistar", "blitzcrank", "leona", "nautilus", "thresh", "vi", "maokai",
+    "pantheon", "galio", "annie", "lissandra", "malzahar", "poppy", "janna",
+    "lulu", "soraka", "syndra", "viktor", "kassadin", "cho'gath",
+    "fiddlesticks", "elise", "skarner", "rek'sai",
+}
+_HIGH_MOBILITY_DASH_THREATS: set[str] = {
+    "akali", "ambessa", "bel'veth", "camille", "ekko", "fizz", "gwen",
+    "irelia", "kalista", "katarina", "kayn", "kha'zix", "kindred", "leblanc",
+    "lee sin", "lucian", "naafiri", "nidalee", "qiyana", "rengar", "riven",
+    "samira", "talon", "tristana", "viego", "yasuo", "yone", "zeri", "zed",
+}
+_ANTI_DASH_LOCKDOWN_CHAMPS: set[str] = {
+    "poppy", "vex", "taliyah", "cassiopeia", "singed", "maokai", "lissandra",
+    "malzahar", "vi", "nautilus", "alistar", "lulu", "galio", "milio",
+    "rammus", "annie", "pantheon", "thresh", "leona",
+}
+_KEY_PROJECTILE_THREATS: set[str] = {
+    "miss fortune", "ezreal", "caitlyn", "jhin", "jinx", "lucian", "nami",
+    "ornn", "seraphine", "lux", "syndra", "ahri", "varus", "ashe", "sivir",
+    "aphelios", "twisted fate", "draven", "kog'maw", "vel'koz", "smolder",
+    "ziggs", "mel",
+}
+_PROJECTILE_DENIAL_CHAMPS: set[str] = {
+    "yasuo", "braum", "samira", "mel", "sivir", "morgana", "fiora",
+}
+_ANTI_MELEE_PUNISHERS: set[str] = {
+    "illaoi", "darius", "braum", "taric", "zyra", "brand", "swain",
+    "fiddlesticks", "lillia", "anivia", "hecarim", "lissandra", "renata glasc",
+    "sett", "rumble", "kennen", "udyr", "mordekaiser", "cassiopeia", "morgana",
+}
+_STEALTH_AMBUSH_THREATS: set[str] = {
+    "akali", "evelynn", "kai'sa", "kha'zix", "leblanc", "neeko", "qiyana",
+    "rengar", "shaco", "talon", "teemo", "twitch", "vayne", "wukong",
+}
+_ANTI_STEALTH_PEEL_CHAMPS: set[str] = {
+    "lee sin", "twisted fate", "rengar", "lulu", "thresh", "leona",
+    "morgana", "karma", "caitlyn", "janna", "alistar", "nautilus", "poppy",
+}
+_SIDELANE_SPLIT_MATCHERS: set[str] = {
+    "jax", "fiora", "camille", "trundle", "tryndamere", "yorick", "gwen",
+    "nasus", "sett", "darius", "ambessa", "shen", "mordekaiser", "riven",
+    "illaoi",
+}
+_DISENGAGE_TEAMFIGHT_COUNTERS: set[str] = {
+    "janna", "milio", "gragas", "poppy", "braum", "renata glasc", "alistar",
+    "anivia", "taliyah", "ziggs", "trundle", "yorick", "fiora", "jax",
+}
+_HIGH_PRESSURE_GANK_JUNGLERS: set[str] = {
+    "elise", "lee sin", "jarvan iv", "vi", "nocturne", "zac", "rek'sai",
+    "xin zhao", "nunu & willump", "hecarim", "shaco", "evelynn", "maokai",
+    "sejuani", "rammus", "nidalee", "briar", "ambessa",
+}
+_GANK_SETUP_LANERS: set[str] = {
+    "renekton", "twisted fate", "lissandra", "annie", "pantheon", "galio",
+    "ahri", "syndra", "leona", "nautilus", "thresh", "blitzcrank", "maokai",
+    "camille", "malzahar", "lux", "morgana", "ryze",
+}
 
 
 class StatisticalFallbackProvider(LLMProvider):
@@ -170,20 +277,49 @@ class StatisticalFallbackProvider(LLMProvider):
             usage=TokenUsage(),
         )
 
-    def _recommend_bans(self, context: dict[str, Any]) -> DraftRecommendationPayload:
-        role = context.get("role", "MIDDLE")
+    @classmethod
+    def score_ban_candidates(cls, context: dict[str, Any]) -> list[dict[str, Any]]:
+        """Score ban candidates using presence-weighted EV, self/ally hover protection,
+        enemy combo denial, and proactive comp-punisher ban intelligence."""
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
         meta_stats: list[dict[str, Any]] = context.get("lane_meta", [])
         all_roles_meta: dict[str, list[dict[str, Any]]] = context.get("all_roles_meta", {})
         unavailable: set[str] = {c.lower() for c in context.get("unavailable_champions", [])}
         comfort_pool: list[str] = context.get("comfort_pool", [])
         ally_all: list[str] = context.get("ally_champions", [])
         ally_lower: set[str] = {c.lower() for c in ally_all}
+        self_intent = str(context.get("self_intent_champion", "") or "")
+        self_intent_low = self_intent.lower()
+        never_ban_lower = unavailable | ally_lower | ({self_intent_low} if self_intent_low else set())
+        self_intent_weaknesses: list[dict[str, Any]] = list(context.get("self_intent_weaknesses", []) or [])
         enemy_champs: list[str] = context.get("enemy_champions", [])
+        comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
+        champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
         min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
-        # Aggregate ALL candidate ban targets across the target role AND high-WR cross-role threats
         threat_scores: dict[str, dict[str, Any]] = {}
+
+        def _add_tag(entry: dict[str, Any], tag_name: str) -> None:
+            if tag_name not in entry["fit_tags"]:
+                entry["fit_tags"].append(tag_name)
+
+        def _find_meta_stat(cname_low: str, fallback_wr: float = 51.0) -> dict[str, Any]:
+            for st in meta_stats:
+                if str(st.get("champion_name", "")).lower() == cname_low:
+                    return st
+            for r_stats in all_roles_meta.values():
+                for st in r_stats:
+                    if str(st.get("champion_name", "")).lower() == cname_low:
+                        return st
+            return {
+                "champion_name": cname_low.title(),
+                "win_rate": round(fallback_wr, 1),
+                "win_rate_rank": 0,
+                "tier": 2,
+                "ban_rate": 10.0,
+                "pick_rate": 6.5,
+            }
 
         def _ensure_entry(stat: dict[str, Any], same_role: bool) -> dict[str, Any]:
             name = stat["champion_name"]
@@ -198,76 +334,236 @@ class StatisticalFallbackProvider(LLMProvider):
                     shrink = max(0.0, min(1.0, pr / max(min_pick_rate, 0.1)))
                     eff_wr = 50.0 + (wr - 50.0) * shrink * 0.5
                     sample_pen = -14.0
-                # Strictly prefer OP.GG win rate over tier when ranking_priority == "win_rate"
+                elif pr < 1.5 and br < 3.0:
+                    sample_pen = -6.0
+                # Presence-weighted EV rewards high-WR threats that also appear frequently
+                presence = pr + br
+                ev_lift = max(0.0, eff_wr - 50.0) * min(1.6, (pr + 3.0) / 8.5) * 1.15
                 wr_weight = 10.5 if ranking_priority == "win_rate" else 5.0
                 tier_weight = 0.25 if ranking_priority == "win_rate" else 3.2
-                base = (eff_wr - 48.0) * wr_weight + br * 1.05 + pr * 0.5 + (4 - tier) * tier_weight + sample_pen
+                base = (
+                    (eff_wr - 48.0) * wr_weight
+                    + br * 1.1
+                    + pr * 0.55
+                    + (4 - tier) * tier_weight
+                    + ev_lift
+                    + sample_pen
+                )
                 if not same_role:
-                    base *= 0.72  # cross-role bans still considered when they hard-counter allies
+                    base *= 0.72
+                fit_tags: list[str] = []
+                if wr >= 52.3 and pr >= min_pick_rate:
+                    fit_tags.append("TOP_WR_BAN")
+                if presence >= 22.0 and pr >= min_pick_rate:
+                    fit_tags.append("HIGH_PRESENCE")
                 threat_scores[name] = {
                     "stat": stat,
                     "score": base,
                     "ally_threats": [],
+                    "counters_hover": [],
                     "counters_pool": [],
                     "synergy_denial": [],
+                    "comp_denial": [],
+                    "fit_tags": fit_tags,
                     "pool_bonus": 0.0,
+                    "hover_bonus": 0.0,
+                    "ally_shield_bonus": 0.0,
+                    "ally_shield_seen": set(),
                     "delta": 0.0,
+                    "presence": round(presence, 1),
+                    "same_role": same_role,
                 }
             return threat_scores[name]
 
         for stat in meta_stats:
             low = stat["champion_name"].lower()
-            if low in unavailable or low in ally_lower:
+            if low in never_ban_lower:
                 continue
             _ensure_entry(stat, same_role=True)
 
-        # Prioritize high-win-rate threats across all roles that counter revealed/hovered allies or complete enemy combos
+        # Protect the player's own hovered champion (self_intent) from hard lane counters!
+        if self_intent_low:
+            seen_hover_ctrs: set[str] = set()
+            for w in self_intent_weaknesses:
+                opp = str(w.get("opponent", "") or "")
+                opp_low = opp.lower()
+                if not opp or opp_low in never_ban_lower or opp_low in seen_hover_ctrs:
+                    continue
+                seen_hover_ctrs.add(opp_low)
+                raw_d = float(w.get("delta", -2.5))
+                my_wr = float(w.get("win_rate", 46.5))
+                delta = abs(raw_d) if raw_d != 0.0 else max(1.0, 50.0 - my_wr)
+                opp_stat = _find_meta_stat(opp_low, 100.0 - my_wr)
+                if opp_stat.get("champion_name", "").lower() == opp_low:
+                    opp_stat = {**opp_stat, "champion_name": opp}
+                entry = _ensure_entry(opp_stat, same_role=True)
+                add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
+                if add_pts > 0:
+                    entry["score"] += add_pts
+                    entry["hover_bonus"] += add_pts
+                entry["counters_hover"].append(
+                    f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
+                )
+                entry["delta"] = max(entry["delta"], delta)
+                _add_tag(entry, "HOVER_CTR")
+
+        # Prioritize high-WR threats across ALL roles that counter allies/hover or complete enemy combos
         for r_name, r_stats in all_roles_meta.items():
             for stat in r_stats:
                 low = stat["champion_name"].lower()
-                if low in unavailable or low in ally_lower:
+                if low in never_ban_lower:
                     continue
                 for edge in stat.get("strong_against", []):
                     opp = edge["opponent"]
-                    if opp.lower() in ally_lower:
+                    opp_low = opp.lower()
+                    if self_intent_low and opp_low == self_intent_low:
                         entry = _ensure_entry(stat, same_role=(r_name == role))
                         delta = abs(float(edge.get("delta", 2.0)))
-                        entry["score"] += delta * 5.0
-                        entry["ally_threats"].append(
-                            f"Counters ally {opp} ({edge['win_rate']}% WR)"
-                        )
+                        add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
+                        if add_pts > 0:
+                            entry["score"] += add_pts
+                            entry["hover_bonus"] += add_pts
+                        if not any(opp.lower() in note.lower() for note in entry["counters_hover"]):
+                            my_wr = round(100.0 - float(edge.get("win_rate", 52.5)), 1)
+                            entry["counters_hover"].append(
+                                f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
+                            )
                         entry["delta"] = max(entry["delta"], delta)
-                # Deny strong enemy combo pieces if enemy already revealed picks
+                        _add_tag(entry, "HOVER_CTR")
+                    elif opp_low in ally_lower:
+                        entry = _ensure_entry(stat, same_role=(r_name == role))
+                        if opp_low not in entry["ally_shield_seen"]:
+                            entry["ally_shield_seen"].add(opp_low)
+                            delta = abs(float(edge.get("delta", 2.0)))
+                            add_pts = min(28.0 - entry["ally_shield_bonus"], delta * 5.2)
+                            if add_pts > 0:
+                                entry["score"] += add_pts
+                                entry["ally_shield_bonus"] += add_pts
+                            entry["ally_threats"].append(
+                                f"Counters ally {opp} ({edge['win_rate']}% WR)"
+                            )
+                            entry["delta"] = max(entry["delta"], delta)
+                            _add_tag(entry, "ALLY_SHIELD")
                 for syn in stat.get("synergies", []):
                     if any(e.lower() == syn["ally"].lower() for e in enemy_champs):
                         entry = _ensure_entry(stat, same_role=(r_name == role))
                         s_delta = abs(float(syn.get("synergy_delta", 2.0)))
-                        entry["score"] += s_delta * 4.5
+                        entry["score"] += s_delta * 4.8
                         entry["synergy_denial"].append(
                             f"Denies {syn['ally']}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
                         )
+                        _add_tag(entry, "COMBO_DENY")
 
-        # Secondary tie-breaker: moderate boost for enemies countering the player's comfort pool (capped <= 9.0 pts)
+        # Protect hovered/picked teammates via live OP.GG weakness edges (deduped per (ban_target, ally))
+        ally_hover_weaknesses: dict[str, list[dict[str, Any]]] = context.get("ally_hover_weaknesses") or {}
+        for ally_name, w_list in ally_hover_weaknesses.items():
+            ally_n_low = str(ally_name or "").lower()
+            if not ally_n_low or ally_n_low == self_intent_low:
+                continue
+            for w in w_list or []:
+                opp = str(w.get("opponent", "") or "")
+                opp_low = opp.lower()
+                if not opp or opp_low in never_ban_lower:
+                    continue
+                raw_d = float(w.get("delta", -2.5))
+                ally_wr = float(w.get("win_rate", 46.5))
+                delta = abs(raw_d) if raw_d != 0.0 else max(1.0, 50.0 - ally_wr)
+                opp_stat = _find_meta_stat(opp_low, 100.0 - ally_wr)
+                if opp_stat.get("champion_name", "").lower() == opp_low:
+                    opp_stat = {**opp_stat, "champion_name": opp}
+                entry = _ensure_entry(opp_stat, same_role=True)
+                if ally_n_low in entry["ally_shield_seen"]:
+                    continue
+                entry["ally_shield_seen"].add(ally_n_low)
+                add_pts = min(28.0 - entry["ally_shield_bonus"], delta * 5.2)
+                if add_pts > 0:
+                    entry["score"] += add_pts
+                    entry["ally_shield_bonus"] += add_pts
+                entry["ally_threats"].append(
+                    f"Counters ally {ally_name} ({100.0 - ally_wr:.1f}% WR)"
+                )
+                entry["delta"] = max(entry["delta"], delta)
+                _add_tag(entry, "ALLY_SHIELD")
+
+        # Proactive Solo Queue Comp-Punisher Bans: eliminate champions that exploit your hovered squad's profile
+        pure_ad_c = int(comp_needs.get("pure_ad_count", comp_needs.get("ad_count", 0)) or 0)
+        pure_ap_c = int(comp_needs.get("pure_ap_count", comp_needs.get("ap_count", 0)) or 0)
+        ad_c = int(comp_needs.get("ad_count", 0) or 0)
+        ap_c = int(comp_needs.get("ap_count", 0) or 0)
+        if self_intent_low and self_intent_low not in ally_lower:
+            s_dmg = champ_traits.get(self_intent_low, {}).get("damage_type", "")
+            if s_dmg == "AD":
+                pure_ad_c += 1
+                ad_c += 1
+            elif s_dmg == "AP":
+                pure_ap_c += 1
+                ap_c += 1
+        all_hovered_low = ally_lower | ({self_intent_low} if self_intent_low else set())
+        has_immobile_ally_carry = bool(all_hovered_low.intersection(_IMMOBILE_HYPERCARRY_ADCS))
+        ally_has_peel = int(comp_needs.get("peel_count", 0) or 0) >= 1
+
+        ban_anti_ad = pure_ad_c >= 3 or (ad_c >= 2 and ap_c == 0)
+        ban_anti_ap = pure_ap_c >= 3 or (ap_c >= 2 and ad_c == 0)
+        if ban_anti_ad or ban_anti_ap or (has_immobile_ally_carry and not ally_has_peel):
+            for entry in threat_scores.values():
+                cname_low = entry["stat"]["champion_name"].lower()
+                c_traits = set(champ_traits.get(cname_low, {}).get("traits", []))
+                pr = float(entry["stat"].get("pick_rate", 5.0))
+                if ban_anti_ad and "anti_ad" in c_traits:
+                    entry["score"] += 11.5
+                    entry["comp_denial"].append("Hard-punishes your AD-heavy draft with armor stacking")
+                    _add_tag(entry, "COMP_PUNISHER")
+                elif ban_anti_ap and "anti_ap" in c_traits:
+                    entry["score"] += 10.5
+                    entry["comp_denial"].append("Hard-punishes your AP-heavy draft with MR scaling")
+                    _add_tag(entry, "COMP_PUNISHER")
+                if (
+                    has_immobile_ally_carry
+                    and not ally_has_peel
+                    and pr >= 3.5
+                    and c_traits.intersection({"assassin", "diver"})
+                ):
+                    entry["score"] += 6.0
+                    entry["comp_denial"].append("Exploits immobile hovered carry without allied peel")
+                    _add_tag(entry, "COMP_PUNISHER")
+
+        # Red-side B1 First-Pick Power Denial & Multi-Role Blind Flex Threat Bans
+        pick_side = str(context.get("my_side") or context.get("pick_side") or "").lower()
+        check_first_pick_deny = pick_side == "red" and len(enemy_champs) == 0
+        check_flex_ban = len(enemy_champs) <= 2
+        if check_first_pick_deny or check_flex_ban:
+            for entry in threat_scores.values():
+                st = entry["stat"]
+                cname_low = st["champion_name"].lower()
+                pr = float(st.get("pick_rate", 5.0))
+                wr = float(st.get("win_rate", 50.0))
+                br = float(st.get("ban_rate", 5.0))
+                tier = int(st.get("tier", 3) or 3)
+                if check_first_pick_deny and pr >= min_pick_rate and (tier == 1 or wr >= 52.5 or br >= 18.0):
+                    entry["score"] += 5.5
+                    entry["comp_denial"].append("Denies Blue-side B1 OP first-pick blind priority")
+                    _add_tag(entry, "FIRST_PICK_DENY")
+                roles_list = champ_traits.get(cname_low, {}).get("roles", [])
+                if check_flex_ban and len(roles_list) >= 2 and pr >= min_pick_rate and wr >= 50.5:
+                    entry["score"] += 3.5
+                    roles_lbl = "/".join(str(r).upper() for r in roles_list[:3])
+                    entry["comp_denial"].append(f"High-priority multi-role flex threat ({roles_lbl})")
+                    _add_tag(entry, "FLEX_THREAT")
+
+        # Secondary tie-breaker: moderate boost for enemies countering personal comfort pool (capped <= 9.0 pts)
         comfort_lower = {c.lower() for c in comfort_pool}
         for stat in meta_stats:
             if stat["champion_name"].lower() not in comfort_lower:
                 continue
             for weak in stat.get("weak_against", []):
                 opp = weak["opponent"]
-                if opp.lower() in unavailable or opp.lower() in ally_lower:
+                opp_low = opp.lower()
+                if opp_low in never_ban_lower:
                     continue
                 delta = abs(float(weak.get("delta", -2.5)))
-                opp_stat = next(
-                    (m for m in meta_stats if m["champion_name"].lower() == opp.lower()),
-                    {
-                        "champion_name": opp,
-                        "win_rate": round(100.0 - float(weak.get("win_rate", 47.0)), 1),
-                        "win_rate_rank": 0,
-                        "tier": 2,
-                        "ban_rate": 10.0,
-                        "pick_rate": 6.5,
-                    },
-                )
+                opp_stat = _find_meta_stat(opp_low, 100.0 - float(weak.get("win_rate", 47.0)))
+                if opp_stat.get("champion_name", "").lower() == opp_low:
+                    opp_stat = {**opp_stat, "champion_name": opp}
                 entry = _ensure_entry(opp_stat, same_role=True)
                 add_pts = min(9.0 - entry["pool_bonus"], delta * 2.6)
                 if add_pts > 0:
@@ -277,8 +573,18 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"Counters your {stat['champion_name']} ({weak['win_rate']}% WR)"
                 )
                 entry["delta"] = max(entry["delta"], delta)
+                _add_tag(entry, "POOL_PROTECT")
 
         ranked = sorted(threat_scores.values(), key=lambda x: x["score"], reverse=True)
+        return ranked
+
+    def _recommend_bans(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
+        comfort_pool: list[str] = context.get("comfort_pool", [])
+        ally_all: list[str] = context.get("ally_champions", [])
+        self_intent = str(context.get("self_intent_champion", "") or "")
+        ranked = self.score_ban_candidates(context)
+
         recs: list[ChampionRecommendation] = []
         for idx, item in enumerate(ranked[:4], start=1):
             stat = item["stat"]
@@ -286,14 +592,22 @@ class StatisticalFallbackProvider(LLMProvider):
             wr = float(stat.get("win_rate", 51.0))
             wr_rank = int(stat.get("win_rate_rank", 0) or 0)
             tier = int(stat.get("tier", 2) or 2)
+            hover_threats = list(dict.fromkeys(item["counters_hover"]))
             ally_threats = list(dict.fromkeys(item["ally_threats"]))
             pool_threats = list(dict.fromkeys(item["counters_pool"]))
+            comp_denials = list(dict.fromkeys(item["comp_denial"]))
             synergy_denials = list(dict.fromkeys(item["synergy_denial"]))
-            all_threats = [*ally_threats, *pool_threats]
+            all_threats = [*hover_threats, *ally_threats, *comp_denials, *pool_threats]
 
             stat_role = str(stat.get("role") or role).upper()
             wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {stat_role})" if wr_rank else "")
-            if ally_threats:
+            if hover_threats:
+                tag = "Hover Counter Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and directly counters your planned {self_intent or 'pick'} "
+                    f"({hover_threats[0]})."
+                )
+            elif ally_threats:
                 tag = "Team Counter Ban"
                 rationale = (
                     f"{name} holds {wr_label} and directly punishes your team draft ({'; '.join(ally_threats[:2])})."
@@ -303,11 +617,33 @@ class StatisticalFallbackProvider(LLMProvider):
                 rationale = (
                     f"{name} holds {wr_label} and completes a dangerous enemy pairing ({synergy_denials[0]})."
                 )
+            elif "COMP_PUNISHER" in item["fit_tags"]:
+                tag = "Comp Shield Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and severely threatens your hovered team comp ({comp_denials[0]})."
+                )
+            elif "FIRST_PICK_DENY" in item["fit_tags"]:
+                tag = "First-Pick Power Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and is a prime Blue-side B1 OP blind pick "
+                    f"({comp_denials[0] if comp_denials else 'high presence power pick'})."
+                )
             elif wr >= 52.3:
                 tag = "Top Win-Rate Ban"
                 rationale = (
                     f"{name} leads {role} with {wr_label} ({stat.get('ban_rate', 8.0)}% BR), "
                     f"outperforming lower-WR popularity picks in actual match outcomes."
+                )
+            elif "FLEX_THREAT" in item["fit_tags"]:
+                tag = "Flex Threat Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and threatens multi-role draft flex deception "
+                    f"({comp_denials[0] if comp_denials else 'multi-lane blind flexibility'})."
+                )
+            elif comp_denials:
+                tag = "Comp Shield Ban"
+                rationale = (
+                    f"{name} holds {wr_label} and severely threatens your hovered team comp ({comp_denials[0]})."
                 )
             elif pool_threats:
                 tag = "Pool Protector Ban"
@@ -322,6 +658,9 @@ class StatisticalFallbackProvider(LLMProvider):
                 )
 
             conf = int(max(64, min(97, round(54 + item["score"] * 0.42))))
+            protected_names = list(
+                dict.fromkeys(([self_intent] if self_intent else []) + ally_all + comfort_pool)
+            )[:3]
             recs.append(
                 ChampionRecommendation(
                     rank=idx,
@@ -336,16 +675,17 @@ class StatisticalFallbackProvider(LLMProvider):
                     counter_notes=all_threats[:3]
                     or [f"{wr_label} · {stat.get('pick_rate', 7.0)}% PR"],
                     synergy_notes=synergy_denials[:2]
-                    or [f"Protects {', '.join((comfort_pool + ally_all)[:3]) or 'your squad'}"],
+                    or [f"Protects {', '.join(protected_names) or 'your squad'}"],
                     tradeoff="Leaves alternative high-WR lane threats open; ban whichever disrupts your planned pick most.",
                 )
             )
 
+        protected_count = len(ally_all) + (1 if self_intent and self_intent.lower() not in {a.lower() for a in ally_all} else 0)
         return DraftRecommendationPayload(
             turn_type="ban",
             strategic_summary=(
-                f"Win-rate-first ban analysis for {role} across {len(threat_scores)} candidates, "
-                f"protecting your pool and all {len(ally_all)} allied hovers/picks."
+                f"Win-rate-first ban analysis for {role} across {len(ranked)} candidates, "
+                f"protecting {protected_count} planned/allied picks."
             ),
             team_comp_gap=context.get(
                 "team_comp_gap", "Early ban phase — eliminate highest win-rate counters to your team."
@@ -399,6 +739,16 @@ class StatisticalFallbackProvider(LLMProvider):
         )
         enemy_partner_low = enemy_lane_partner.lower() if (is_bot_duo and enemy_lane_partner) else ""
         ally_partner_low = ally_lane_partner.lower() if (is_bot_duo and ally_lane_partner) else ""
+        pick_pos_mode = str(lane_read.get("pick_position_mode") or context.get("pick_position_mode") or "").lower()
+        enemies_remaining = int(context.get("enemies_remaining_to_pick", 0) or 0)
+        if not pick_pos_mode:
+            if direct_enemy_low:
+                pick_pos_mode = "counter_pick"
+            elif enemies_remaining >= 3 or (len(enemy_champs) <= 1 and not direct_enemy_low):
+                pick_pos_mode = "blind_pick"
+        is_blind_pick = bool(not direct_enemy_low and pick_pos_mode == "blind_pick")
+        is_counter_pick = bool(direct_enemy_low and pick_pos_mode in {"counter_pick", "last_pick"})
+
         predicted_weights: dict[str, float] = {}
         for idx_p, pred in enumerate(predicted_opps[:3]):
             pname = str(pred.get("champion", "") or "").lower()
@@ -413,21 +763,35 @@ class StatisticalFallbackProvider(LLMProvider):
         allies_pure_ad = int(comp_needs.get("pure_ad_count", allies_ad))
         allies_ap = int(comp_needs.get("ap_count", 0))
         allies_pure_ap = int(comp_needs.get("pure_ap_count", allies_ap))
+        ap_carry_w = float(comp_needs.get("ap_carry_weight", allies_pure_ap))
+        ad_carry_w = float(comp_needs.get("ad_carry_weight", allies_pure_ad))
+        has_explicit_skew = "damage_skew_severity" in comp_needs
         allies_tanks = int(comp_needs.get("tank_count", 0))
         allies_peel = int(comp_needs.get("peel_count", 0))
         allies_waveclear = int(comp_needs.get("waveclear_count", 0))
         allies_enchanters = int(comp_needs.get("enchanter_count", 0))
         allies_hypercarries = int(comp_needs.get("hypercarry_count", 0))
+        needs_cc = (
+            bool(comp_needs["needs_cc"])
+            if "needs_cc" in comp_needs
+            else (allies_picked >= 2 and int(comp_needs.get("hard_cc_count", 1)) == 0)
+        )
+        early_c = int(comp_needs.get("early_count", 0) or 0)
+        scaling_c = int(comp_needs.get("scaling_count", 0) or 0)
 
-        # Infer critical/moderate damage skew even if caller passed partial comp_needs dict
-        if not needed_dmg:
-            if allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_ad == 0):
+        # Infer critical/moderate damage skew ONLY when caller passed a partial comp_needs dict
+        if not needed_dmg and not has_explicit_skew:
+            if ap_carry_w >= 2.5 or (allies_pure_ap >= 2 and allies_ad == 0):
                 needed_dmg = "AD"
-            elif allies_pure_ad >= 3 or (allies_ad >= 2 and allies_pure_ap == 0):
+            elif ad_carry_w >= 2.5 or (allies_ad >= 2 and allies_pure_ap == 0):
                 needed_dmg = "AP"
         if not skew_severity and needed_dmg:
-            if (needed_dmg == "AD" and (allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_picked >= 3 and allies_ad == 0))) or (
-                needed_dmg == "AP" and (allies_pure_ad >= 3 or (allies_ad >= 2 and allies_picked >= 3 and allies_pure_ap == 0))
+            if (
+                needed_dmg == "AD"
+                and (ap_carry_w >= 2.5 or (allies_pure_ap >= 2 and allies_picked >= 3 and allies_ad == 0))
+            ) or (
+                needed_dmg == "AP"
+                and (ad_carry_w >= 2.5 or (allies_ad >= 2 and allies_picked >= 3 and allies_pure_ap == 0))
             ):
                 skew_severity = "critical"
             else:
@@ -437,6 +801,9 @@ class StatisticalFallbackProvider(LLMProvider):
         needs_waveclear = allies_picked >= 3 and allies_waveclear == 0
         ally_names_low = {a.lower() for a in ally_champs}
         has_ally_yasuo = "yasuo" in ally_names_low
+        has_ally_orianna = "orianna" in ally_names_low
+        has_ally_sejuani = "sejuani" in ally_names_low
+        has_enemy_sylas = any(e.lower() == "sylas" for e in enemy_champs)
         has_dive_or_assassin = bool(
             enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
         )
@@ -444,6 +811,39 @@ class StatisticalFallbackProvider(LLMProvider):
         has_multi_tank = "Multi-Tank" in enemy_threats or enemy_tanks >= 2
 
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
+        ally_roles = {str(k).upper(): str(v) for k, v in (context.get("ally_roles") or {}).items() if v}
+        ally_jgl_name = ally_roles.get("JUNGLE", "")
+        ally_jgl_low = ally_jgl_name.lower()
+        ally_mid_name = ally_roles.get("MIDDLE", "")
+        ally_mid_low = ally_mid_name.lower()
+        ally_top_low = ally_roles.get("TOP", "").lower()
+        ally_top_dmg = champ_traits.get(ally_top_low, {}).get("damage_type", "") if ally_top_low else ""
+        has_real_riot_profile = bool(context.get("has_real_riot_profile", False))
+
+        raw_allies_rem = context.get("allies_remaining_to_pick")
+        allies_remaining = -1 if raw_allies_rem is None else int(raw_allies_rem)
+        last_pick_mult = 1.28 if allies_remaining == 0 else 1.0
+        ally_arch = str(context.get("ally_comp_archetype") or comp_needs.get("comp_archetype") or "")
+        enemy_arch = str(context.get("enemy_comp_archetype") or enemy_comp.get("comp_archetype") or "")
+        enemy_melee = int(enemy_comp.get("melee_count", 0) or 0)
+        channel_threat_names = [str(e) for e in enemy_champs if e.lower() in _CHANNEL_RESET_THREATS]
+        channel_reset_cnt = len(channel_threat_names)
+        high_dash_cnt = sum(1 for e in enemy_champs if e.lower() in _HIGH_MOBILITY_DASH_THREATS)
+        projectile_cnt = sum(1 for e in enemy_champs if e.lower() in _KEY_PROJECTILE_THREATS)
+        stealth_cnt = sum(1 for e in enemy_champs if e.lower() in _STEALTH_AMBUSH_THREATS)
+        enemy_gankers = [str(e) for e in enemy_champs if e.lower() in _HIGH_PRESSURE_GANK_JUNGLERS]
+        ally_gank_setup_cnt = sum(
+            1
+            for a in ally_champs
+            if a.lower() in _GANK_SETUP_LANERS
+            or "hard_cc" in champ_traits.get(a.lower(), {}).get("traits", [])
+        )
+        has_enemy_splitpusher = any(
+            "splitpush" in champ_traits.get(e.lower(), {}).get("traits", [])
+            or e.lower() in _SIDELANE_SPLIT_MATCHERS
+            for e in enemy_champs
+        )
+
         has_enemy_anti_ad = any(
             "anti_ad" in champ_traits.get(e.lower(), {}).get("traits", [])
             for e in enemy_champs
@@ -796,7 +1196,7 @@ class StatisticalFallbackProvider(LLMProvider):
 
             # 3A. Damage Profile Balance (HARD draft lever — never stack 4+ AP or 4+ AD!)
             if needed_dmg == "AD":
-                is_crit = skew_severity == "critical" or allies_pure_ap >= 3
+                is_crit = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ap >= 3)
                 if role == "UTILITY":
                     # Supports are low-economy utility/peel/engage roles; apply a gentle damage nudge rather than a carry-sized swing
                     if dmg in {"AD", "MIXED"}:
@@ -823,7 +1223,14 @@ class StatisticalFallbackProvider(LLMProvider):
                     synergy_notes.insert(0, msg)
                     comp_reasons.append(msg)
                 elif dmg == "AP":
-                    pen = (-42.0 if role == "BOTTOM" else -34.0) if is_crit else (-20.0 if role == "BOTTOM" else -14.0)
+                    if is_crit:
+                        pen = -42.0 if role == "BOTTOM" else -34.0
+                    elif role == "BOTTOM":
+                        pen = -20.0
+                    elif allies_remaining >= 2 and "BOTTOM" not in ally_roles:
+                        pen = -9.0
+                    else:
+                        pen = -14.0
                     comp_bonus += pen
                     _add_fit_tag("WARN_4AP")
                     comp_penalty_warn = (
@@ -831,7 +1238,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     )
                     counter_notes.append(f"Comp risk: {comp_penalty_warn}")
             elif needed_dmg == "AP":
-                is_crit = skew_severity == "critical" or allies_pure_ad >= 3
+                is_crit = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ad >= 3)
                 if role == "UTILITY":
                     if dmg in {"AP", "MIXED"}:
                         pts = 8.0 if allies_pure_ap == 0 else 3.5
@@ -874,25 +1281,33 @@ class StatisticalFallbackProvider(LLMProvider):
                     )
                     counter_notes.append(f"Comp risk: {comp_penalty_warn}")
 
-            # 3B. Frontline & Engage Balance (Role-Aware)
+            # 3B. Frontline & Engage Balance (Role-Aware, amplified on final R5/B5 pick)
             if needs_engage and "engage" in traits:
-                eng_pts = 12.0 if allies_picked >= 3 else 9.0
+                eng_pts = (12.0 if allies_picked >= 3 else 9.0) * last_pick_mult
                 comp_bonus += eng_pts
                 _add_fit_tag("ENGAGE")
                 msg = "Provides primary engage your comp lacks"
                 synergy_notes.append(msg)
                 comp_reasons.append(msg)
+            elif (
+                needs_engage
+                and allies_remaining == 0
+                and role in {"TOP", "JUNGLE", "UTILITY"}
+                and "engage" not in traits
+            ):
+                comp_bonus -= 3.5
+                counter_notes.append("Comp risk: final pick leaves team with 0 primary engage")
             if needs_frontline:
                 if role in {"TOP", "JUNGLE", "UTILITY"}:
                     if traits.intersection({"tank", "frontline"}):
-                        fl_pts = 15.0 if allies_picked >= 3 else 11.0
+                        fl_pts = (15.0 if allies_picked >= 3 else 11.0) * last_pick_mult
                         comp_bonus += fl_pts
                         _add_fit_tag("FRONTLINE")
                         msg = "Anchors frontline for your squishy team"
                         synergy_notes.append(msg)
                         comp_reasons.append(msg)
                     elif "bruiser" in traits:
-                        comp_bonus += 7.0
+                        comp_bonus += 7.0 * last_pick_mult
                         _add_fit_tag("FRONTLINE")
                         synergy_notes.append("Adds durable bruiser frontline presence")
                     elif (
@@ -903,7 +1318,7 @@ class StatisticalFallbackProvider(LLMProvider):
                         comp_bonus -= 9.5
                         counter_notes.append("Comp risk: leaves team with 0 frontline tanks/bruisers")
                 elif traits.intersection({"tank", "frontline"}):
-                    comp_bonus += 6.0
+                    comp_bonus += 6.0 * last_pick_mult
                     _add_fit_tag("FRONTLINE")
                     synergy_notes.append("Adds much-needed frontline durability")
 
@@ -977,6 +1392,33 @@ class StatisticalFallbackProvider(LLMProvider):
                 elif "sustain" in traits:
                     comp_bonus += 6.5
                     synergy_notes.append("Neutralizes enemy Poke/Siege chip damage with sustain")
+            if "Heavy Sustain/Healing" in enemy_threats:
+                if "anti_heal" in traits or low in _ANTI_HEAL_DPS_CHAMPS:
+                    comp_bonus += 7.5
+                    _add_fit_tag("ANTI_HEAL")
+                    counter_notes.append("Counters enemy Heavy Sustain/Healing with Grievous Wounds/anti-heal pressure")
+                    comp_reasons.append("checks enemy healing sustain")
+            if "Heavy Shields" in enemy_threats:
+                if "anti_shield" in traits or (dmg == "AD" and "assassin" in traits):
+                    comp_bonus += 7.0
+                    _add_fit_tag("ANTI_SHIELD")
+                    counter_notes.append("Breaks/bypasses enemy Heavy Shields (anti-shield or Serpent's Fang)")
+                    comp_reasons.append("breaks enemy shields")
+            if "Heavy CC/Pick" in enemy_threats:
+                if "anti_cc" in traits:
+                    comp_bonus += 7.5
+                    _add_fit_tag("ANTI_CC")
+                    counter_notes.append("Spellshield/cleanse/unstoppable neutralizes enemy Heavy CC/Pick")
+                    comp_reasons.append("neutralizes enemy heavy CC")
+                elif role == "BOTTOM" and "immobile" in traits and not traits.intersection({"anti_cc", "mobility"}) and not ally_partner_traits.intersection({"anti_cc", "peel"}):
+                    comp_bonus -= 3.5
+            if "Heavy AA" in enemy_threats and (low in _ANTI_AA_CHAMPS or "anti_ad" in traits):
+                comp_bonus += 6.5
+                _add_fit_tag("ANTI_AD")
+                counter_notes.append("Disrupts enemy auto-attackers with attack-speed slow / dodge / armor")
+            if has_enemy_sylas and low in _SYLAS_PRIME_ULTS:
+                comp_bonus -= 4.5
+                counter_notes.append("Caution: enemy Sylas gains major teamfight value stealing your ultimate")
 
             # 3D. 2v2 Bot-Lane Tactical Counter Read (Enemy Support <-> Bot interaction!)
             # Avoid double-counting when live/snapshot edges already quantified that exact enemy partner.
@@ -1016,7 +1458,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     counter_notes.append(f"Punishes/sustains through enemy {direct_enemy_opp} poke")
             comp_bonus += bot_2v2_bonus
 
-            # 3E. Allied Team Archetype & Macro Synergy
+            # 3E. Allied Team Archetype, Solo-Lane/Jungle Synergies, CC, Tempo & Pick-Order Context
             if allies_enchanters >= 1 and "hypercarry" in traits:
                 comp_bonus += 8.0
                 synergy_notes.append("Hypercarry scales massively with allied enchanter peel/buffs")
@@ -1028,17 +1470,275 @@ class StatisticalFallbackProvider(LLMProvider):
                 _add_fit_tag("YASUO_WOMBO")
                 synergy_notes.append("Reliable knockup enables allied Yasuo Last Breath wombo")
             if needs_waveclear and "waveclear" in traits:
-                comp_bonus += 6.5
+                comp_bonus += 6.5 * last_pick_mult
                 _add_fit_tag("WAVECLEAR")
                 synergy_notes.append("Fixes team waveclear gap to defend sieges")
 
-            # 4. Personal Riot Mastery & Recent Form (strictly secondary tie-breaker, capped <= 8.5 pts)
+            # Iconic Top+Jgl & Mid+Jgl Solo Queue duos (when not already quantified by live OP.GG edges)
+            if role in {"TOP", "JUNGLE", "MIDDLE"}:
+                for ally_name in ally_champs:
+                    a_low = ally_name.lower()
+                    if a_low in seen_ally_edges:
+                        continue
+                    pair_key = frozenset({low, a_low})
+                    if pair_key in _ICONIC_SOLO_JGL_DUOS:
+                        ico_delta, ico_desc = _ICONIC_SOLO_JGL_DUOS[pair_key]
+                        synergy_delta += round(ico_delta, 1)
+                        weighted_synergy_pts += ico_delta * 1.15
+                        seen_ally_edges.add(a_low)
+                        synergy_notes.insert(0, f"Skirmish/Wombo Duo with {ally_name} — {ico_desc}")
+                        syn_pos_entries.append((2, ico_delta, f"{ally_name}(duo+)"))
+                        _add_fit_tag("MID_JGL_DUO" if role == "MIDDLE" or a_low == ally_mid_low else "TOP_JGL_DUO")
+
+            # Orianna Ball delivery & Sejuani Permafrost melee synergies
+            if has_ally_orianna and (
+                low in _ORIANNA_BALL_DELIVERY or (traits.intersection({"diver", "engage"}) and "mobility" in traits)
+            ):
+                comp_bonus += 6.5
+                _add_fit_tag("WOMBO")
+                synergy_notes.append("High-reliability Ball delivery target for allied Orianna Shockwave")
+            elif low == "orianna" and any(a in _ORIANNA_BALL_DELIVERY for a in ally_names_low):
+                comp_bonus += 6.5
+                _add_fit_tag("WOMBO")
+                synergy_notes.append("Allied dive/engage reliably delivers Command: Shockwave")
+
+            if has_ally_sejuani and (
+                low in _SEJUANI_MELEE_PARTNERS
+                or (
+                    not traits.intersection({"marksman", "artillery", "mage", "enchanter"})
+                    and traits.intersection({"fighter", "bruiser", "assassin", "skirmisher", "tank"})
+                )
+            ):
+                comp_bonus += 5.5
+                _add_fit_tag("TOP_JGL_DUO" if role == "TOP" else "MID_JGL_DUO")
+                synergy_notes.append("Melee skirmish quickly stacks allied Sejuani Permafrost stun")
+            elif low == "sejuani" and any(
+                a in _SEJUANI_MELEE_PARTNERS
+                or bool({"bruiser", "diver", "assassin", "skirmisher", "tank"}.intersection(champ_traits.get(a, {}).get("traits", [])))
+                for a in ally_names_low
+            ):
+                comp_bonus += 5.0
+                _add_fit_tag("MID_JGL_DUO")
+                synergy_notes.append("Allied melee laners rapidly proc Sejuani Permafrost stuns")
+
+            # Mid + Jungle 2v2 damage split (avoid Top+Jgl+Mid triple same-damage vulnerability in skirmishes)
+            if role == "MIDDLE" and ally_jgl_low and dmg in {"AD", "AP"}:
+                ally_jgl_dmg = champ_traits.get(ally_jgl_low, {}).get("damage_type", "")
+                if ally_jgl_dmg in {"AD", "AP"}:
+                    if dmg != ally_jgl_dmg:
+                        comp_bonus += 3.5
+                        synergy_notes.append(f"Splits Mid+Jgl damage alongside {ally_jgl_name} ({dmg}/{ally_jgl_dmg})")
+                    elif ally_top_dmg == dmg:
+                        comp_bonus -= 3.5
+                        counter_notes.append(f"Caution: Top+Jgl+Mid triple {dmg} invites early armor/MR rush")
+            elif role == "JUNGLE" and ally_mid_low and dmg in {"AD", "AP"}:
+                ally_mid_dmg = champ_traits.get(ally_mid_low, {}).get("damage_type", "")
+                if ally_mid_dmg in {"AD", "AP"}:
+                    if dmg != ally_mid_dmg:
+                        comp_bonus += 3.5
+                        synergy_notes.append(f"Splits Mid+Jgl damage alongside {ally_mid_name} ({dmg}/{ally_mid_dmg})")
+                    elif ally_top_dmg == dmg:
+                        comp_bonus -= 3.5
+                        counter_notes.append(f"Caution: Top+Jgl+Mid triple {dmg} invites early armor/MR rush")
+
+            # Hard CC Deficit fix (amplified on final R5/B5 pick when no teammates remain to cover gaps)
+            if needs_cc:
+                if "hard_cc" in traits:
+                    comp_bonus += 8.5 * last_pick_mult
+                    _add_fit_tag("HARD_CC")
+                    synergy_notes.append("Supplies reliable hard CC missing from your team comp")
+                    comp_reasons.append("fixes team hard-CC deficit")
+                elif allies_picked >= 3 and role in {"TOP", "JUNGLE", "UTILITY"}:
+                    comp_bonus -= 4.0 * last_pick_mult
+                    counter_notes.append("Caution: team lacks reliable hard CC for picks & teamfights")
+
+            # Early vs Scaling Tempo Balance (when comp leans 3+ one way without balance)
+            if scaling_c >= 3 and early_c == 0:
+                if "early" in traits:
+                    comp_bonus += 6.5
+                    _add_fit_tag("TEMPO_FIX")
+                    synergy_notes.append("Bridges early skirmish/objective tempo for your late-scaling teammates")
+                elif "scaling" in traits:
+                    comp_bonus -= 4.0
+                    counter_notes.append("Tempo risk: 4+ scaling picks risk losing early drakes & Voidgrubs")
+            elif early_c >= 3 and scaling_c == 0 and "scaling" in traits:
+                comp_bonus += 6.0
+                _add_fit_tag("TEMPO_FIX")
+                synergy_notes.append("Adds late-game insurance for an early-snowball team comp")
+
+            # Cross-Role Mechanic Counter Matrix (Channels, Dash Stack, Projectiles, Stealth, Heavy Melee, Splitpush)
+            mech_bonus = 0.0
+            if channel_reset_cnt >= 1 and low in _INSTANT_INTERRUPT_COUNTERS:
+                pts = 7.5 if channel_reset_cnt >= 2 else 4.5
+                mech_bonus += pts
+                _add_fit_tag("CHANNEL_STOP")
+                c_list = ", ".join(channel_threat_names[:2])
+                counter_notes.append(f"Instant interrupt CC shuts down enemy {c_list} channels/resets")
+                comp_reasons.append("interrupts key enemy channels")
+            if high_dash_cnt >= 2 and low in _ANTI_DASH_LOCKDOWN_CHAMPS:
+                if has_dive_or_assassin and "anti_dive" in traits:
+                    pts = 4.0 if high_dash_cnt >= 3 else 3.0
+                else:
+                    pts = 6.5 if high_dash_cnt >= 3 else 4.5
+                mech_bonus += pts
+                _add_fit_tag("ANTI_DIVE")
+                counter_notes.append(f"Anti-mobility lockdown neutralizes {high_dash_cnt} high-dash enemies")
+                comp_reasons.append("locks down high-mobility dashes")
+            if projectile_cnt >= 2 and low in _PROJECTILE_DENIAL_CHAMPS:
+                pts = 7.0 if projectile_cnt >= 3 else 5.0
+                mech_bonus += pts
+                _add_fit_tag("PROJ_DENY")
+                counter_notes.append(f"Blocks/reflects high-impact projectiles across {projectile_cnt} enemies")
+                comp_reasons.append("blocks key enemy projectiles")
+            if (enemy_melee >= 3 or "Heavy Melee" in enemy_threats) and low in _ANTI_MELEE_PUNISHERS:
+                pts = 7.0 if enemy_melee >= 4 else 5.5
+                mech_bonus += pts
+                _add_fit_tag("ANTI_MELEE")
+                counter_notes.append(
+                    f"Punishes enemy Heavy Melee ({max(enemy_melee, 3)} melee threats) in choke fights"
+                )
+                comp_reasons.append("punishes heavy melee clump")
+            if (stealth_cnt >= 2 or (stealth_cnt >= 1 and allies_hypercarries >= 1)) and low in _ANTI_STEALTH_PEEL_CHAMPS:
+                mech_bonus += 5.0
+                _add_fit_tag("ANTI_DIVE")
+                counter_notes.append("Anti-stealth reveal/instant peel guards carries vs flankers")
+            if "Splitpush Threat" in enemy_threats or has_enemy_splitpusher:
+                if role in {"TOP", "MIDDLE"} and low in _SIDELANE_SPLIT_MATCHERS:
+                    mech_bonus += 5.0
+                    _add_fit_tag("ANTI_SPLIT")
+                    counter_notes.append("Matches & checks enemy sidelane splitpush pressure 1v1")
+                elif role in {"JUNGLE", "UTILITY"} and traits.intersection({"engage", "global"}):
+                    mech_bonus += 4.0
+                    _add_fit_tag("ANTI_SPLIT")
+                    counter_notes.append("Hard engage / global collapse punishes sidelane splitpush")
+            comp_bonus += max(-8.0, min(10.0, mech_bonus))
+
+            # 5v5 Win-Condition Coherence & Enemy Comp Archetype Counter
+            arch_bonus = 0.0
+            if ally_arch == "Teamfight / Wombo":
+                if traits.intersection({"engage", "teamfight", "knockup"}):
+                    arch_bonus += 5.5
+                    _add_fit_tag("WINCON_FIT")
+                    synergy_notes.append("Amplifies allied Teamfight / Wombo win condition")
+                elif "splitpush" in traits and not traits.intersection({"teamfight", "engage"}):
+                    arch_bonus -= 3.5
+            elif ally_arch == "Protect Carry":
+                if traits.intersection({"peel", "enchanter", "tank", "frontline", "anti_dive", "shield"}):
+                    arch_bonus += 5.5
+                    _add_fit_tag("WINCON_FIT")
+                    synergy_notes.append("Reinforces Protect-the-Carry frontline & peel win condition")
+                elif "assassin" in traits and role in {"TOP", "JUNGLE", "UTILITY"}:
+                    arch_bonus -= 4.0
+            elif ally_arch == "Poke / Siege":
+                if traits.intersection({"poke", "siege", "waveclear", "peel", "anti_engage"}):
+                    arch_bonus += 5.5
+                    _add_fit_tag("WINCON_FIT")
+                    synergy_notes.append("Strengthens allied Poke / Siege zoning win condition")
+                elif "diver" in traits and not traits.intersection({"poke", "peel", "tank"}):
+                    arch_bonus -= 3.5
+            elif ally_arch == "Pick / Dive":
+                if traits.intersection({"diver", "pick", "global", "mobility", "engage", "assassin"}):
+                    arch_bonus += 5.5
+                    _add_fit_tag("WINCON_FIT")
+                    synergy_notes.append("Follows up on allied Pick / Dive collapse win condition")
+            elif ally_arch == "Splitpush":
+                if traits.intersection({"global", "waveclear", "anti_engage", "peel"}):
+                    arch_bonus += 5.5
+                    _add_fit_tag("WINCON_FIT")
+                    synergy_notes.append("Holds mid/4v4 disengage while sidelaner splits")
+
+            if enemy_arch == "Teamfight / Wombo" and (low in _DISENGAGE_TEAMFIGHT_COUNTERS or "splitpush" in traits):
+                arch_bonus += 6.0
+                _add_fit_tag("COMP_CTR")
+                counter_notes.append("Disengages or out-splits enemy Teamfight / Wombo comp")
+            elif enemy_arch == "Protect Carry" and (
+                traits.intersection({"assassin", "diver", "poke", "anti_shield"})
+            ):
+                arch_bonus += 6.0
+                _add_fit_tag("COMP_CTR")
+                counter_notes.append("Threatens enemy Protect-the-Carry backline through shields/peel")
+            elif enemy_arch == "Poke / Siege" and traits.intersection({"diver", "healing"}) and "engage" not in traits:
+                arch_bonus += 4.0
+                _add_fit_tag("COMP_CTR")
+                counter_notes.append("Closes gap or sustains against enemy Poke / Siege")
+            elif enemy_arch == "Pick / Dive" and traits.intersection({"peel", "anti_dive", "tank", "frontline"}):
+                arch_bonus += 3.5
+                _add_fit_tag("COMP_CTR")
+                counter_notes.append("Stabilizes teamfights against enemy Pick / Dive execution")
+            elif enemy_arch == "Splitpush" and (low in _SIDELANE_SPLIT_MATCHERS or "engage" in traits):
+                arch_bonus += 5.0
+                _add_fit_tag("COMP_CTR")
+                counter_notes.append("Neutralizes enemy Splitpush sidelane map pressure")
+            comp_bonus += max(-6.0, min(11.0, arch_bonus))
+
+            # Solo-Lane Gank Safety (TOP/MID) & Jungle Gank-Setup Synergy
+            gank_warn = False
+            if role in {"TOP", "MIDDLE"} and enemy_gankers:
+                if "immobile" in traits and not traits.intersection({"anti_dive", "mobility", "anti_cc", "tank", "frontline"}):
+                    comp_bonus -= 4.5
+                    gank_warn = True
+                    counter_notes.append(f"Gank vulnerability: immobile into enemy {', '.join(enemy_gankers[:2])}")
+                elif "mobility" in traits and "immobile" not in traits:
+                    comp_bonus += 3.0
+                    _add_fit_tag("GANK_SAFE")
+                    synergy_notes.append(f"Slippery/anti-gank kit survives enemy {enemy_gankers[0]} pressure")
+            elif role == "JUNGLE" and allies_picked >= 2:
+                if ally_gank_setup_cnt >= 2 and traits.intersection({"early", "diver", "skirmisher", "assassin"}):
+                    comp_bonus += 4.5
+                    _add_fit_tag("GANK_SYNERGY")
+                    synergy_notes.append("High-tempo skirmish jungler capitalizes on allied lane CC setup")
+                elif ally_gank_setup_cnt == 0:
+                    if "hard_cc" in traits:
+                        comp_bonus += 4.5
+                        if "HARD_CC" not in fit_tags:
+                            _add_fit_tag("HARD_CC")
+                        synergy_notes.append("Supplies hard-CC gank threat for low-CC lanes")
+                    elif low in {"master yi", "shyvana", "karthus", "graves", "nidalee"}:
+                        comp_bonus -= 4.0
+                        counter_notes.append("Caution: zero hard-CC jungler with low-CC laners struggles to force ganks")
+
+            # Pick-Order Awareness: Blind-Pick Safety & Multi-Role Flex Deception vs Counter-Pick
+            if is_blind_pick:
+                if "blind_safe" in traits:
+                    comp_bonus += 9.0 if role in {"TOP", "MIDDLE"} else 7.5
+                    _add_fit_tag("BLIND_SAFE")
+                    synergy_notes.append(
+                        f"Blind-pick safe with neutral matchup spread ({enemies_remaining or 'multiple'} enemy picks left)"
+                    )
+                    comp_reasons.append("safe blind pick with flex laning")
+                elif "counter_vulnerable" in traits:
+                    comp_bonus -= 11.5 if role in {"TOP", "MIDDLE"} else 7.0
+                    _add_fit_tag("BLIND_RISK")
+                    counter_notes.append(
+                        f"Blind-pick risk: sharp hard-counters remain open ({enemies_remaining or 'multiple'} enemy picks left)"
+                    )
+                if len(traits_info.get("roles", [])) >= 2 and (
+                    enemies_remaining >= 2
+                    or lane_read.get("pick_position_mode") == "blind_pick"
+                    or allies_picked >= 1
+                    or bool(enemy_champs)
+                ):
+                    comp_bonus += 3.5
+                    _add_fit_tag("FLEX_PICK")
+                    synergy_notes.append("Multi-role flex hides your lane assignment from enemy counter-picks")
+            elif direct_enemy_low and (weighted_counter_pts >= 2.0 or counter_delta >= 1.5):
+                _add_fit_tag("COUNTER_PICK")
+                if is_counter_pick and weighted_counter_pts >= 2.0:
+                    comp_bonus += 2.0
+
+            # 4. Personal Riot Mastery, Hot-Streak Form & High-Skill Execution Gate (strictly secondary <= 8.5 pts)
             comfort_score = 0.0
+            high_skill_novice = False
             if personal_games >= 3 and personal_wr is not None:
                 form_bonus = (personal_wr - 50.0) * 0.25 + min(personal_games, 15) * 0.12
                 comfort_score += max(-2.5, min(5.0, form_bonus))
+                if personal_games >= 4 and personal_wr >= 56.0:
+                    _add_fit_tag("COMFORT_HOT")
             if mastery_pts >= 50_000:
                 comfort_score += min(mastery_pts / 100_000.0, 3.5)
+            if has_real_riot_profile and "high_skill" in traits and mastery_pts < 20_000 and personal_games < 5:
+                comfort_score -= 2.5
+                high_skill_novice = True
             comfort_score = max(-2.5, min(8.5, comfort_score))
 
             # 5. OP.GG Win Rate STRICTLY prioritized over Tier (with Bayesian low-sample PR shrinkage)
@@ -1060,7 +1760,7 @@ class StatisticalFallbackProvider(LLMProvider):
 
             # 6. Multi-Factor Harmony Bonus: reward well-rounded picks satisfying 3-4 pillars simultaneously!
             harmony_bonus = 0.0
-            has_red_flag = bool({"WARN_4AP", "WARN_4AD", "NO_PEEL_DIVE", "WEAK_DUO"}.intersection(fit_tags))
+            has_red_flag = bool({"WARN_4AP", "WARN_4AD", "NO_PEEL_DIVE", "WEAK_DUO", "BLIND_RISK"}.intersection(fit_tags))
             if (
                 not has_red_flag
                 and sample_penalty == 0.0
@@ -1139,6 +1839,9 @@ class StatisticalFallbackProvider(LLMProvider):
                     "syn_neg": [x[2] for x in syn_neg_entries[:2]],
                     "fit_tags": fit_tags[:3],
                     "traits": traits,
+                    "gank_warn": gank_warn,
+                    "sylas_warn": bool(has_enemy_sylas and low in _SYLAS_PRIME_ULTS),
+                    "high_skill_novice": high_skill_novice,
                 }
             )
 
@@ -1214,14 +1917,21 @@ class StatisticalFallbackProvider(LLMProvider):
         allies_pure_ad = int(comp_needs.get("pure_ad_count", allies_ad))
         allies_ap = int(comp_needs.get("ap_count", 0))
         allies_pure_ap = int(comp_needs.get("pure_ap_count", allies_ap))
-        if not needed_dmg:
-            if allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_ad == 0):
+        ap_carry_w = float(comp_needs.get("ap_carry_weight", allies_pure_ap))
+        ad_carry_w = float(comp_needs.get("ad_carry_weight", allies_pure_ad))
+        has_explicit_skew = "damage_skew_severity" in comp_needs
+        if not needed_dmg and not has_explicit_skew:
+            if ap_carry_w >= 2.5 or (allies_pure_ap >= 2 and allies_ad == 0):
                 needed_dmg = "AD"
-            elif allies_pure_ad >= 3 or (allies_ad >= 2 and allies_pure_ap == 0):
+            elif ad_carry_w >= 2.5 or (allies_ad >= 2 and allies_pure_ap == 0):
                 needed_dmg = "AP"
         if not skew_severity and needed_dmg:
-            if (needed_dmg == "AD" and (allies_pure_ap >= 3 or (allies_pure_ap >= 2 and allies_picked >= 3 and allies_ad == 0))) or (
-                needed_dmg == "AP" and (allies_pure_ad >= 3 or (allies_ad >= 2 and allies_picked >= 3 and allies_pure_ap == 0))
+            if (
+                needed_dmg == "AD"
+                and (ap_carry_w >= 2.5 or (allies_pure_ap >= 2 and allies_picked >= 3 and allies_ad == 0))
+            ) or (
+                needed_dmg == "AP"
+                and (ad_carry_w >= 2.5 or (allies_ad >= 2 and allies_picked >= 3 and allies_pure_ap == 0))
             ):
                 skew_severity = "critical"
             else:
@@ -1234,14 +1944,16 @@ class StatisticalFallbackProvider(LLMProvider):
         scored = self.score_pick_candidates(context)
 
         # Hard comp-sanity filter for selection pool:
-        # When team has a critical AP skew (3+ AP), never let pure AP champions flood the top 4 if viable AD/MIXED exist.
+        # When team has a critical AP skew (3+ AP carry pressure), never let pure AP champions flood the top 4 if viable AD/MIXED exist.
         # Symmetrically, when team has a critical AD skew (3+ AD) in solo/jungle lanes, prefer AP/MIXED options.
         selection_pool = list(scored)
-        if needed_dmg == "AD" and (skew_severity == "critical" or allies_pure_ap >= 3):
+        is_crit_ap = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ap >= 3)
+        is_crit_ad = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ad >= 3)
+        if needed_dmg == "AD" and is_crit_ap:
             non_ap = [c for c in scored if c["damage_type"] != "AP"]
             if len(non_ap) >= 4:
                 selection_pool = non_ap
-        elif needed_dmg == "AP" and (skew_severity == "critical" or allies_pure_ad >= 3) and role in {"MIDDLE", "JUNGLE", "TOP"}:
+        elif needed_dmg == "AP" and is_crit_ad and role in {"MIDDLE", "JUNGLE", "TOP"}:
             non_ad = [c for c in scored if c["damage_type"] != "AD"]
             if len(non_ad) >= 4:
                 selection_pool = non_ad
@@ -1308,12 +2020,21 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"{item['mastery_pts']:,} mastery pts)"
                 )
 
+            item_fit_tags = item.get("fit_tags") or []
             if item["comp_penalty_warn"]:
                 tradeoff = f"{item['comp_penalty_warn']}; only pick if teammates adjust damage profile."
             elif item["syn_neg"]:
                 tradeoff = f"Suboptimal duo pairing ({item['syn_neg'][0]}); play around scaling spikes."
+            elif "BLIND_RISK" in item_fit_tags:
+                tradeoff = "Exposed to sharp lane counter-picks; manage wave states defensively and track jungle."
+            elif item.get("sylas_warn"):
+                tradeoff = "Enemy Sylas gets high value stealing your ultimate; track his hijack cooldown in fights."
             elif "immobile" in item["traits"] and has_dive_or_assassin:
                 tradeoff = "Immobile into enemy dive/assassins — position tightly around peel and track enemy engage cooldowns."
+            elif "immobile" in item["traits"] and item.get("gank_warn"):
+                tradeoff = "Immobile into heavy enemy gank pressure; respect early jungle timers and ward flanks."
+            elif item.get("high_skill_novice"):
+                tradeoff = "High mechanical skill floor with limited recent reps; focus on clean fundamentals."
             elif "scaling" in item["traits"]:
                 tradeoff = "Slower early lane tempo; track jungle pathing until first item spike."
             elif "early" in item["traits"] or "assassin" in item["traits"]:

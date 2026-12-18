@@ -235,6 +235,16 @@ class UpdateConfig(BaseModel):
     github_repo: str = "XYM-2001/draftsage"
 
 
+class OverlayConfig(BaseModel):
+    enabled: bool = True
+    auto_show_on_augment: bool = True
+    auto_hide_after_pick: bool = True
+    auto_scan_ocr: bool = True
+    position: Literal["top", "bottom", "top_right"] = "top"
+    opacity: float = Field(default=0.94, ge=0.65, le=1.0)
+    compact_mode: bool = False
+
+
 class AppConfig(BaseModel):
     riot: RiotConfig = Field(default_factory=RiotConfig)
     opgg: OpggConfig = Field(default_factory=OpggConfig)
@@ -242,6 +252,7 @@ class AppConfig(BaseModel):
     llm: LlmConfig = Field(default_factory=LlmConfig)
     notifications: NotificationConfig = Field(default_factory=NotificationConfig)
     updates: UpdateConfig = Field(default_factory=UpdateConfig)
+    overlay: OverlayConfig = Field(default_factory=OverlayConfig)
     host: str = "127.0.0.1"
     port: int = 8765
     data_dir: str = "data"

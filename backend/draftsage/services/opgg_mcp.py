@@ -1460,17 +1460,43 @@ class OpggMcpClient:
         cached_mem = self._mem_champ_analysis.get(mem_key)
         if cached_mem and now < cached_mem[0]:
             return cached_mem[1]
+        if self.cache is not None:
+            cache_key = f"opgg:champ:v4:{champion_name.lower()}:{norm_role}:{self.tier}"
+            try:
+                cached_raw = self.cache.get(cache_key)
+                if cached_raw:
+                    meta = ChampionMetaStats.model_validate(cached_raw).model_copy(
+                        update={"data_source": "opgg_cached"}
+                    )
+                    self._mem_champ_analysis[mem_key] = (now + 1800.0, meta)
+                    return meta
+            except Exception:
+                pass
         return None
 
     def get_cached_champion_synergies(
         self, champion_name: str, my_role: str, target_role: str
     ) -> list[SynergyEdge] | None:
-        """0ms memory lookup for cached live OP.GG duo/team synergies (zero network wait)."""
+        """0ms memory/SQLite lookup for cached live OP.GG duo/team synergies (zero network wait)."""
         mem_key = f"{champion_name.lower()}:{my_role.upper()}:{target_role.upper()}"
         now = time.monotonic()
         cached_mem = self._mem_synergies.get(mem_key)
         if cached_mem and now < cached_mem[0]:
             return list(cached_mem[1])
+        if self.cache is not None:
+            cache_key = f"opgg:syn:v2:{mem_key}"
+            try:
+                cached_raw = self.cache.get(cache_key)
+                if isinstance(cached_raw, list):
+                    edges = [
+                        SynergyEdge.model_validate(item)
+                        for item in cached_raw
+                        if isinstance(item, (dict, SynergyEdge))
+                    ]
+                    self._mem_synergies[mem_key] = (now + 1800.0, edges)
+                    return list(edges)
+            except Exception:
+                pass
         return None
 
     def get_cached_aram_augments(self, champion_id: int, champion_name: str) -> list[AramAugmentInfo] | None:
@@ -1564,7 +1590,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.4.8"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.0"},
                 },
             )
 
@@ -1620,7 +1646,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.4.8",
+                "client_app": "DraftSage/0.5.0",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1703,7 +1729,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.4.8",
+                        "client_app": "DraftSage/0.5.0",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -1996,7 +2022,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.4.8",
+            "client_app": "DraftSage/0.5.0",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2136,7 +2162,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.8",
+                        "client_app": "DraftSage/0.5.0",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2294,7 +2320,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.4.8",
+                        "client_app": "DraftSage/0.5.0",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2431,7 +2457,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.4.8",
+                        "client_app": "DraftSage/0.5.0",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2620,11 +2646,12 @@ class OpggMcpClient:
                 c_wr = float(entry.get("my_win_rate", entry.get("win_rate", 52.0)))
                 if c_wr <= 1.0:
                     c_wr *= 100.0
+            shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
             strong.append(
                 MatchupEdge(
                     opponent=str(opp),
                     win_rate=round(c_wr, 1),
-                    delta=round(c_wr - 50.0, 1),
+                    delta=round((c_wr - 50.0) * shrink, 1),
                     games=play or 200,
                 )
             )
@@ -2637,17 +2664,26 @@ class OpggMcpClient:
                 continue
             play = int(entry.get("play") or 0)
             win = entry.get("win")
+            explicit_my_raw = entry.get("my_win_rate")
+            explicit_my_wr: float | None = None
+            if explicit_my_raw is not None:
+                explicit_my_wr = float(explicit_my_raw)
+                if explicit_my_wr <= 1.0:
+                    explicit_my_wr *= 100.0
             if play > 0 and win is not None:
-                my_wr = (float(win) / float(play)) * 100.0
+                raw_wr = (float(win) / float(play)) * 100.0
+                if explicit_my_wr is not None and explicit_my_wr < 50.0 and raw_wr > 50.0:
+                    my_wr = 100.0 - raw_wr
+                else:
+                    my_wr = raw_wr
             else:
-                my_wr = float(entry.get("my_win_rate", 47.0))
-                if my_wr <= 1.0:
-                    my_wr *= 100.0
+                my_wr = explicit_my_wr if explicit_my_wr is not None else 47.0
+            shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
             weak.append(
                 MatchupEdge(
                     opponent=str(opp),
                     win_rate=round(my_wr, 1),
-                    delta=round(my_wr - 50.0, 1),
+                    delta=round((my_wr - 50.0) * shrink, 1),
                     games=play or 200,
                 )
             )

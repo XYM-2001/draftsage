@@ -15,6 +15,7 @@ interface SettingsDrawerProps {
     llm?: Partial<AppConfig["llm"]>;
     notifications?: Partial<AppConfig["notifications"]>;
     updates?: Partial<NonNullable<AppConfig["updates"]>>;
+    overlay?: Partial<NonNullable<AppConfig["overlay"]>>;
     secrets?: Record<string, string>;
     persist_secrets?: boolean;
   }) => Promise<void>;
@@ -74,6 +75,16 @@ export function SettingsDrawer({
   const [autoPush, setAutoPush] = useState(config.notifications.auto_push_on_turn);
   const [soundAlerts, setSoundAlerts] = useState(config.notifications.sound_alerts);
   const [desktopNotifs, setDesktopNotifs] = useState(config.notifications.browser_notifications);
+
+  const [overlayEnabled, setOverlayEnabled] = useState(config.overlay?.enabled ?? true);
+  const [overlayAutoShow, setOverlayAutoShow] = useState(config.overlay?.auto_show_on_augment ?? true);
+  const [overlayAutoHide, setOverlayAutoHide] = useState(config.overlay?.auto_hide_after_pick ?? true);
+  const [overlayAutoScan, setOverlayAutoScan] = useState(config.overlay?.auto_scan_ocr ?? true);
+  const [overlayPosition, setOverlayPosition] = useState<"top" | "bottom" | "top_right">(
+    config.overlay?.position ?? "top"
+  );
+  const [overlayCompact, setOverlayCompact] = useState(config.overlay?.compact_mode ?? false);
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(config.overlay?.opacity ?? 0.94);
 
   const [updatesEnabled, setUpdatesEnabled] = useState(config.updates?.enabled ?? true);
   const [autoInstallUpdates, setAutoInstallUpdates] = useState(config.updates?.auto_install ?? true);
@@ -139,6 +150,15 @@ export function SettingsDrawer({
           auto_push_on_turn: autoPush,
           sound_alerts: soundAlerts,
           browser_notifications: desktopNotifs,
+        },
+        overlay: {
+          enabled: overlayEnabled,
+          auto_show_on_augment: overlayAutoShow,
+          auto_hide_after_pick: overlayAutoHide,
+          auto_scan_ocr: overlayAutoScan,
+          position: overlayPosition,
+          compact_mode: overlayCompact,
+          opacity: overlayOpacity,
         },
         updates: {
           enabled: updatesEnabled,
@@ -532,11 +552,105 @@ export function SettingsDrawer({
             </label>
           </div>
 
-          {/* Section 4: Automatic App Updates */}
+          {/* Section 4: In-Game Augment Overlay HUD */}
+          <div className="form-section">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <h3>In-Game Augment Overlay HUD</h3>
+              <span className="meta-pill">Zero-LLM · Auto-OCR</span>
+            </div>
+            <p className="comp-note">
+              Displays a sleek floating HUD directly above your League client (Borderless Windowed recommended)
+              when ARAM: Mayhem augment cards appear.
+            </p>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="overlay-enabled-toggle"
+                type="checkbox"
+                checked={overlayEnabled}
+                onChange={(e) => setOverlayEnabled(e.target.checked)}
+              />
+              Enable Embedded In-Game Augment HUD
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="overlay-autoscan-toggle"
+                type="checkbox"
+                checked={overlayAutoScan}
+                disabled={!overlayEnabled}
+                onChange={(e) => setOverlayAutoScan(e.target.checked)}
+              />
+              Automatically read offered cards on screen via OS OCR
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="overlay-autoshow-toggle"
+                type="checkbox"
+                checked={overlayAutoShow}
+                disabled={!overlayEnabled}
+                onChange={(e) => setOverlayAutoShow(e.target.checked)}
+              />
+              Auto-show HUD when Augment Selection opens
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="overlay-autohide-toggle"
+                type="checkbox"
+                checked={overlayAutoHide}
+                disabled={!overlayEnabled}
+                onChange={(e) => setOverlayAutoHide(e.target.checked)}
+              />
+              Auto-hide HUD cleanly after picking an augment
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <input
+                id="overlay-compact-toggle"
+                type="checkbox"
+                checked={overlayCompact}
+                disabled={!overlayEnabled}
+                onChange={(e) => setOverlayCompact(e.target.checked)}
+              />
+              Compact top-strip HUD mode
+            </label>
+
+            <div className="form-grid" style={{ marginTop: 4 }}>
+              <div className="field">
+                <label htmlFor="overlay-position">Overlay Position</label>
+                <select
+                  id="overlay-position"
+                  value={overlayPosition}
+                  disabled={!overlayEnabled}
+                  onChange={(e) =>
+                    setOverlayPosition(e.target.value as "top" | "bottom" | "top_right")
+                  }
+                >
+                  <option value="top">Top Center (Recommended)</option>
+                  <option value="top_right">Top Right</option>
+                  <option value="bottom">Bottom Center</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="overlay-opacity">
+                  HUD Opacity ({Math.round(overlayOpacity * 100)}%)
+                </label>
+                <input
+                  id="overlay-opacity"
+                  type="range"
+                  min={0.65}
+                  max={1}
+                  step={0.05}
+                  value={overlayOpacity}
+                  disabled={!overlayEnabled}
+                  onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Section 5: Automatic App Updates */}
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.4.8"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.5.0"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates

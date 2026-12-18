@@ -167,7 +167,7 @@ class LLMRouter:
         if any(tok in low for tok in ("not found", "not configured", "missing", "not installed", "not signed in", "invalid api key")):
             cooldown = 60
         elif any(tok in low for tok in ("timed out", "timeout", "unreachable", "connection")):
-            cooldown = 30
+            cooldown = 12
         else:
             cooldown = 20
         self._unavailable_until[provider_id] = time.time() + cooldown
@@ -508,6 +508,28 @@ class LLMRouter:
     def _record_failover(self, event: FailoverEvent) -> None:
         self._recent_failovers.append(event)
         self._recent_failovers = self._recent_failovers[-20:]
+
+    async def prewarm_primary_provider(self) -> None:
+        eligible = self._first_eligible_remote_provider(self._ordered_enabled_providers())
+        if not eligible:
+            return
+        pid, _ = eligible
+        provider = self._providers.get(pid)
+        prewarm = getattr(provider, "prewarm", None)
+        if callable(prewarm):
+            try:
+                await prewarm()
+            except Exception:
+                return
+
+    async def stop_warm_workers(self) -> None:
+        for provider in self._providers.values():
+            stop_worker = getattr(provider, "stop_warm_worker", None)
+            if callable(stop_worker):
+                try:
+                    await stop_worker()
+                except Exception:
+                    continue
 
     @property
     def active_provider_id(self) -> str:

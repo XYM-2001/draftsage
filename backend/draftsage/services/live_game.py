@@ -51,6 +51,15 @@ class LiveGameState(BaseModel):
     current_augment_milestone: int = 0
     next_augment_level: int | None = 3
     can_select_augment_now: bool = False
+    ally_champions: list[str] = Field(default_factory=list)
+    enemy_champions: list[str] = Field(default_factory=list)
+    enemy_tank_count: int = 0
+    enemy_ranged_count: int = 0
+    enemy_assassin_dive_count: int = 0
+    enemy_healer_count: int = 0
+    build_archetype: str = ""
+    my_stats: dict[str, float] = Field(default_factory=dict)
+    augment_round: int = 0
 
 
 def compute_augment_milestones(level: int) -> tuple[int, int, int | None]:
@@ -100,10 +109,110 @@ def _match_active_player(
     return None
 
 
+_STAT_KEYS: tuple[str, ...] = (
+    "abilityPower",
+    "attackDamage",
+    "attackSpeed",
+    "critChance",
+    "maxHealth",
+    "armor",
+    "magicResist",
+    "abilityHaste",
+)
+
+_HEALER_CHAMPIONS: frozenset[str] = frozenset(
+    {
+        "soraka",
+        "sona",
+        "yuumi",
+        "milio",
+        "nami",
+        "seraphine",
+        "aatrox",
+        "vladimir",
+        "swain",
+        "dr. mundo",
+        "briar",
+        "warwick",
+        "sylas",
+        "zac",
+        "maokai",
+    }
+)
+
+
+def _infer_build_archetype(
+    items: list[str],
+    stats: dict[str, float],
+    local_champ: ChampionInfo | None,
+) -> str:
+    joined = " | ".join(items).lower()
+    ap = float(stats.get("abilityPower", 0.0) or 0.0)
+    ad = float(stats.get("attackDamage", 0.0) or 0.0)
+    atk_spd = float(stats.get("attackSpeed", 0.0) or 0.0)
+    raw_crit = float(stats.get("critChance", 0.0) or 0.0)
+    crit = raw_crit / 100.0 if raw_crit > 1.0 else raw_crit
+    hp = float(stats.get("maxHealth", 0.0) or 0.0)
+    resists = float(stats.get("armor", 0.0) or 0.0) + float(stats.get("magicResist", 0.0) or 0.0)
+
+    enchanter_kw = ("moonstone", "shurelya", "ardent", "staff of flowing", "redemption", "mikael", "helia", "dawncore")
+    tank_kw = ("heartsteel", "warmog", "sunfire", "hollow radiance", "kaenic", "jak'sho", "thornmail", "randuin", "frozen heart", "spirit visage", "force of nature", "fimbulwinter", "unending despair", "abyssal")
+    ap_kw = ("rabadon", "luden", "liandry", "zhonya", "shadowflame", "malignance", "blackfire", "stormsurge", "void staff", "cryptbloom", "riftmaker", "nashor", "lich bane", "rod of ages", "archangel", "seraph", "morellonomicon", "horizon focus", "cosmic drive")
+    crit_kw = ("infinity edge", "yun tal", "collector", "lord dominik", "mortal reminder", "phantom dancer", "runaan", "rapid firecannon", "essence reaver", "navori", "shieldbow", "bloodthirster")
+    onhit_kw = ("blade of the ruined", "guinsoo", "kraken", "wit's end", "terminus", "statikk")
+    lethality_kw = ("youmuu", "opportunity", "hubris", "axiom arc", "profane hydra", "edge of night", "serpent's fang", "serylda", "voltaic")
+    bruiser_kw = ("trinity force", "sundered sky", "black cleaver", "sterak", "spear of shojin", "eclipse", "death's dance", "maw of malmortius", "titanic hydra", "ravenous hydra", "stridebreaker", "hexplate")
+
+    ench_hits = sum(1 for kw in enchanter_kw if kw in joined)
+    tank_hits = sum(1 for kw in tank_kw if kw in joined)
+    ap_hits = sum(1 for kw in ap_kw if kw in joined)
+    crit_hits = sum(1 for kw in crit_kw if kw in joined)
+    onhit_hits = sum(1 for kw in onhit_kw if kw in joined)
+    leth_hits = sum(1 for kw in lethality_kw if kw in joined)
+    bruiser_hits = sum(1 for kw in bruiser_kw if kw in joined)
+
+    if ap_hits >= 1 and (crit_hits + onhit_hits + leth_hits + bruiser_hits) >= 1:
+        return "hybrid"
+    if ench_hits >= 1:
+        return "enchanter"
+    if tank_hits >= 2 or (tank_hits >= 1 and (hp >= 3000 or resists >= 200) and ap_hits == 0):
+        return "tank_hp"
+    if ap_hits >= 1 or ap >= 110.0:
+        return "ap_caster"
+    if crit_hits >= 2 or crit >= 0.40:
+        return "ad_crit"
+    if onhit_hits >= 1 or (atk_spd >= 1.55 and crit < 0.25):
+        return "ad_onhit"
+    if leth_hits >= 1:
+        return "ad_lethality"
+    if bruiser_hits >= 1 or (hp >= 2450 and ad >= 130):
+        return "bruiser"
+
+    if local_champ is not None:
+        traits = {t.lower() for t in local_champ.traits}
+        if "enchanter" in traits:
+            return "enchanter"
+        if "tank" in traits:
+            return "tank_hp"
+        if "bruiser" in traits or "juggernaut" in traits or "diver" in traits:
+            return "bruiser"
+        if local_champ.damage_type == "AP":
+            return "ap_caster"
+        if "marksman" in traits:
+            return "ad_crit"
+        if "assassin" in traits and local_champ.damage_type == "AD":
+            return "ad_lethality"
+        if local_champ.damage_type == "MIXED":
+            return "hybrid"
+        if local_champ.damage_type == "AD":
+            return "bruiser"
+    return ""
+
+
 def _resolve_champion_info(
     player_row: dict[str, Any],
     ddragon: DataDragonService | None,
-) -> tuple[str, str, int, str]:
+) -> tuple[str, str, int, str, ChampionInfo | None]:
     """Resolve localized/raw champion name from Riot Live Client API via Data Dragon."""
     display_name = str(player_row.get("championName") or "").strip()
     raw_name = str(player_row.get("rawChampionName") or "").strip()
@@ -117,11 +226,11 @@ def _resolve_champion_info(
             champ = ddragon.get_by_name(display_name)
 
     if champ is not None:
-        return champ.name, champ.key, champ.champion_id, champ.icon_url
+        return champ.name, champ.key, champ.champion_id, champ.icon_url, champ
 
     fallback_name = display_name or raw_key
     fallback_key = raw_key or re.sub(r"[^A-Za-z0-9]+", "", fallback_name)
-    return fallback_name, fallback_key, 0, ""
+    return fallback_name, fallback_key, 0, "", None
 
 
 def parse_live_client_payload(
@@ -155,8 +264,8 @@ def parse_live_client_payload(
     if local_row is None and isinstance(all_players, list) and len(all_players) == 1 and isinstance(all_players[0], dict):
         local_row = all_players[0]
 
-    champ_name, champ_key, champ_id, icon_url = (
-        _resolve_champion_info(local_row, ddragon) if local_row else ("", "", 0, "")
+    champ_name, champ_key, champ_id, icon_url, local_champ_info = (
+        _resolve_champion_info(local_row, ddragon) if local_row else ("", "", 0, "", None)
     )
 
     raw_level = active_player.get("level")
@@ -178,6 +287,52 @@ def parse_live_client_payload(
                 if iname and iname not in items:
                     items.append(iname)
 
+    # Extract local player's own stats (never opponents' stats)
+    my_stats: dict[str, float] = {}
+    raw_stats = active_player.get("championStats")
+    if isinstance(raw_stats, dict):
+        for skey in _STAT_KEYS:
+            val = raw_stats.get(skey)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                my_stats[skey] = round(float(val), 2)
+
+    # Extract strictly anonymized champion rosters (never names/RiotIDs/enemy items)
+    ally_champions: list[str] = []
+    enemy_champions: list[str] = []
+    enemy_tank_count = 0
+    enemy_ranged_count = 0
+    enemy_assassin_dive_count = 0
+    enemy_healer_count = 0
+
+    local_team = str(local_row.get("team") or "").strip().upper() if local_row else ""
+    if local_team and isinstance(all_players, list):
+        for row in all_players:
+            if not isinstance(row, dict) or row is local_row:
+                continue
+            r_team = str(row.get("team") or "").strip().upper()
+            if not r_team:
+                continue
+            c_name, _, _, _, c_info = _resolve_champion_info(row, ddragon)
+            if not c_name:
+                continue
+            if r_team == local_team:
+                if c_name not in ally_champions:
+                    ally_champions.append(c_name)
+            else:
+                if c_name not in enemy_champions:
+                    enemy_champions.append(c_name)
+                    traits = {t.lower() for t in (c_info.traits if c_info else ())}
+                    if traits & {"tank", "juggernaut", "vanguard", "bruiser", "frontline"}:
+                        enemy_tank_count += 1
+                    if (traits & {"marksman", "poke", "artillery", "mage", "enchanter"}) and "melee" not in traits:
+                        enemy_ranged_count += 1
+                    if traits & {"assassin", "diver", "skirmisher", "burst"}:
+                        enemy_assassin_dive_count += 1
+                    if (traits & {"enchanter", "healer", "sustain", "healing"}) or c_name.lower() in _HEALER_CHAMPIONS:
+                        enemy_healer_count += 1
+
+    build_archetype = _infer_build_archetype(items[:7], my_stats, local_champ_info)
+
     # Determine whether this active match is ARAM: Mayhem (KIWI / KIWI_JADE) / ARAM
     is_mayhem = (
         raw_mode in {"KIWI", "KIWI_JADE", "ARAM_MAYHEM", "ARAM: MAYHEM"}
@@ -196,7 +351,7 @@ def parse_live_client_payload(
         norm_mode = "other"
 
     unlocked_slots, current_milestone, next_level = compute_augment_milestones(level)
-    can_select = bool(is_dead or game_time < 55.0)
+    can_select = bool(is_dead or game_time < 70.0)
 
     return LiveGameState(
         in_game=True,
@@ -218,6 +373,15 @@ def parse_live_client_payload(
         current_augment_milestone=current_milestone,
         next_augment_level=next_level,
         can_select_augment_now=can_select,
+        ally_champions=ally_champions[:4],
+        enemy_champions=enemy_champions[:5],
+        enemy_tank_count=enemy_tank_count,
+        enemy_ranged_count=enemy_ranged_count,
+        enemy_assassin_dive_count=enemy_assassin_dive_count,
+        enemy_healer_count=enemy_healer_count,
+        build_archetype=build_archetype,
+        my_stats=my_stats,
+        augment_round=unlocked_slots,
     )
 
 

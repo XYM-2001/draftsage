@@ -1,7 +1,10 @@
 """Google Antigravity CLI (`agy`) personal headless provider.
 
-Invokes the official unmodified `agy` binary in headless JSON schema mode:
-    agy -p "<prompt>" --output-format json --json-schema <schema_file> --model <slug>
+Invokes the official unmodified `agy` binary cleanly:
+- Fast path: warm persistent headless stream worker (`--input-format stream-json --output-format stream-json`)
+  pre-warmed during ReadyCheck / Champ Select with zero AI tokens spent until a Ban/Pick prompt arrives.
+- Automatic fallback: one-shot headless mode (`agy -p ... --output-format json`) with `stdin=DEVNULL`
+  when an older `agy` binary lacks stream-json flags.
 
 Important Policy & Security Guarantees:
 - NEVER reads, copies, or spoofs Antigravity OAuth tokens directly.
@@ -15,9 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -39,6 +44,25 @@ from draftsage.llm.schemas import (
     parse_llm_recommendation_payload,
 )
 
+_NO_TOOL_PREAMBLE = (
+    "Direct JSON reply only. Do NOT call any tools, web search, shell commands, "
+    "files, or MCP servers; all draft data is inline.\n"
+)
+_MAX_STREAM_TURNS = 4
+_STREAM_IDLE_TTL = 240.0
+_UNSUPPORTED_STREAM_TOKENS = (
+    "input-format",
+    "stream-json",
+    "unknown flag",
+    "unknown option",
+    "flag provided but not defined",
+    "unrecognized",
+    "unexpected argument",
+    "effort",
+    "disable-slash-commands",
+    "invalid model selection",
+)
+
 
 def _strip_json_fences(raw: str) -> str:
     cleaned = raw.strip()
@@ -46,6 +70,18 @@ def _strip_json_fences(raw: str) -> str:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return cleaned.strip()
+
+
+def _parse_json_object(raw_response: str) -> Any:
+    cleaned = _strip_json_fences(raw_response)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if 0 <= start < end:
+            return json.loads(cleaned[start : end + 1])
+        raise
 
 
 class AntigravityCliProvider(LLMProvider):
@@ -63,9 +99,17 @@ class AntigravityCliProvider(LLMProvider):
         self._schema_path: Path | None = None
         self._scratch_dir: Path | None = None
         self._supports_fast_flags: bool = True
+        self._supports_stream_json: bool = True
+        self._stream_lock = asyncio.Lock()
+        self._stream_proc: asyncio.subprocess.Process | None = None
+        self._stream_stderr_task: asyncio.Task[None] | None = None
+        self._stream_stderr_chunks: list[str] = []
+        self._stream_turns: int = 0
+        self._stream_last_used: float = 0.0
+        self._stream_prev_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def _get_scratch_dir(self) -> Path:
-        """Isolated empty working directory so `agy -p` skips workspace indexing & file discovery."""
+        """Isolated empty working directory so `agy` skips workspace indexing & file discovery."""
         if self._scratch_dir is not None and self._scratch_dir.is_dir():
             return self._scratch_dir
         self._scratch_dir = Path(tempfile.mkdtemp(prefix="draftsage_agy_"))
@@ -82,7 +126,106 @@ class AntigravityCliProvider(LLMProvider):
         self._schema_path = schema_file
         return self._schema_path
 
+    @staticmethod
+    def _subprocess_env() -> dict[str, str]:
+        return {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+
+    @staticmethod
+    def _subprocess_kwargs() -> dict[str, Any]:
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": creation_flags} if creation_flags else {}
+
+    async def _terminate_process(self, proc: Any) -> None:
+        if proc is None:
+            return
+        if getattr(proc, "returncode", None) is None:
+            pid = getattr(proc, "pid", None)
+            if sys.platform.startswith("win") and pid:
+                try:
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(pid),
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        **self._subprocess_kwargs(),
+                    )
+                    await asyncio.wait_for(killer.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+
+    async def _stop_stream_worker_locked(self) -> None:
+        proc = self._stream_proc
+        stderr_task = self._stream_stderr_task
+        self._stream_proc = None
+        self._stream_stderr_task = None
+        self._stream_turns = 0
+        self._stream_last_used = 0.0
+        self._stream_prev_usage = (0, 0, 0, 0)
+
+        if proc is not None:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except Exception:
+                    pass
+            await self._terminate_process(proc)
+
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except BaseException:
+                pass
+        self._stream_stderr_chunks.clear()
+
+    async def stop_warm_worker(self) -> None:
+        """Stop any idle or in-flight persistent `agy` stream worker cleanly."""
+        if self._stream_lock.locked():
+            proc = self._stream_proc
+            stderr_task = self._stream_stderr_task
+            self._stream_proc = None
+            self._stream_stderr_task = None
+            self._stream_turns = 0
+            self._stream_last_used = 0.0
+            self._stream_prev_usage = (0, 0, 0, 0)
+            if proc is not None:
+                stdin = getattr(proc, "stdin", None)
+                if stdin is not None:
+                    try:
+                        stdin.close()
+                    except Exception:
+                        pass
+                await self._terminate_process(proc)
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                try:
+                    await stderr_task
+                except BaseException:
+                    pass
+            return
+
+        async with self._stream_lock:
+            await self._stop_stream_worker_locked()
+
     async def aclose(self) -> None:
+        await self.stop_warm_worker()
         if self._schema_path is not None:
             try:
                 self._schema_path.unlink(missing_ok=True)
@@ -97,16 +240,38 @@ class AntigravityCliProvider(LLMProvider):
             self._scratch_dir = None
 
     def _binary_path(self) -> str | None:
-        return shutil.which(self.config.cli_binary or "agy")
+        name = self.config.cli_binary or "agy"
+        found = shutil.which(name)
+        if found:
+            return found
+        if name.lower() in {"agy", "agy.exe", "agy.cmd"}:
+            candidates: list[Path] = []
+            if sys.platform.startswith("win"):
+                local_app = os.getenv("LOCALAPPDATA", "").strip()
+                if local_app:
+                    candidates.extend([
+                        Path(local_app) / "agy" / "bin" / "agy.exe",
+                        Path(local_app) / "agy" / "bin" / "agy.cmd",
+                    ])
+                home = Path.home()
+                candidates.extend([
+                    home / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+                    home / "AppData" / "Local" / "agy" / "bin" / "agy.cmd",
+                ])
+            else:
+                candidates.append(Path.home() / ".local" / "bin" / "agy")
+            for cand in candidates:
+                if cand.is_file():
+                    return str(cand)
+        return None
 
-    @staticmethod
-    def _subprocess_kwargs() -> dict[str, Any]:
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return {"creationflags": creation_flags} if creation_flags else {}
-
-    def _resolve_effort_flag(self) -> str:
-        """Map config/model into the lightest supported Antigravity CLI `--effort` level."""
+    def _resolve_effort_flag(self) -> str | None:
+        """Map config/model into the lightest supported `--effort` level (None for Orchestrator)."""
         model_l = (self.config.model or "").lower()
+        if "orchestrator" in model_l:
+            return None
+        if model_l.endswith("-xhigh"):
+            return "xhigh"
         if model_l.endswith("-high"):
             return "high"
         if model_l.endswith("-medium"):
@@ -123,12 +288,15 @@ class AntigravityCliProvider(LLMProvider):
             return self._quota_cache_pct
 
         result_pct: float | None = None
+        proc: Any | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 binary,
                 "usage",
                 "--json",
                 cwd=str(self._get_scratch_dir()),
+                env=self._subprocess_env(),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 **self._subprocess_kwargs(),
@@ -136,14 +304,13 @@ class AntigravityCliProvider(LLMProvider):
             try:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
             except asyncio.TimeoutError:
-                try:
-                    proc.kill()
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except Exception:
-                    pass
+                await self._terminate_process(proc)
                 self._quota_cache_ts = now
                 self._quota_cache_pct = None
                 return None
+            except BaseException:
+                await self._terminate_process(proc)
+                raise
 
             if proc.returncode == 0:
                 data = json.loads(stdout.decode("utf-8", errors="ignore"))
@@ -166,7 +333,11 @@ class AntigravityCliProvider(LLMProvider):
                                             break
                                 if result_pct is not None:
                                     break
+        except asyncio.CancelledError:
+            await self._terminate_process(proc)
+            raise
         except Exception:
+            await self._terminate_process(proc)
             result_pct = None
 
         self._quota_cache_pct = result_pct
@@ -195,49 +366,334 @@ class AntigravityCliProvider(LLMProvider):
         effective_timeout: float,
         use_fast_flags: bool,
     ) -> list[str]:
+        prompt_arg = combined_prompt
+        if sys.platform.startswith("win"):
+            prompt_arg = re.sub(r"[\r\n]+", " ", prompt_arg).strip()
         cmd = [
             binary,
             "-p",
-            combined_prompt,
+            prompt_arg,
             "--output-format",
             "json",
             "--json-schema",
             str(schema_path),
             "--print-timeout",
-            f"{int(effective_timeout)}s",
+            f"{max(1, int(effective_timeout))}s",
         ]
         if self.config.model:
             cmd.extend(["--model", self.config.model])
         if use_fast_flags:
-            cmd.extend(["--effort", self._resolve_effort_flag(), "--disable-slash-commands"])
+            effort = self._resolve_effort_flag()
+            if effort:
+                cmd.extend(["--effort", effort])
+            cmd.append("--disable-slash-commands")
         return cmd
+
+    def _build_stream_cmd(
+        self,
+        binary: str,
+        schema_path: Path,
+        use_fast_flags: bool,
+    ) -> list[str]:
+        cmd = [
+            binary,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--json-schema",
+            str(schema_path),
+        ]
+        if self.config.model:
+            cmd.extend(["--model", self.config.model])
+        if use_fast_flags:
+            effort = self._resolve_effort_flag()
+            if effort:
+                cmd.extend(["--effort", effort])
+            cmd.append("--disable-slash-commands")
+        return cmd
+
+    async def _drain_stream_stderr(self, stderr: Any) -> None:
+        try:
+            while True:
+                chunk = await stderr.read(2048)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="ignore")
+                if text:
+                    self._stream_stderr_chunks.append(text)
+                    joined = "".join(self._stream_stderr_chunks)
+                    if len(joined) > 8192:
+                        self._stream_stderr_chunks = [joined[-8192:]]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _start_stream_worker(
+        self,
+        binary: str,
+        schema_path: Path,
+    ) -> Any | None:
+        cmd = self._build_stream_cmd(binary, schema_path, self._supports_fast_flags)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(self._get_scratch_dir()),
+            env=self._subprocess_env(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=4 * 1024 * 1024,
+            **self._subprocess_kwargs(),
+        )
+        if getattr(proc, "stdin", None) is None or getattr(proc, "stdout", None) is None:
+            await self._terminate_process(proc)
+            self._supports_stream_json = False
+            return None
+
+        self._stream_proc = proc
+        self._stream_stderr_chunks = []
+        stderr = getattr(proc, "stderr", None)
+        self._stream_stderr_task = (
+            asyncio.create_task(self._drain_stream_stderr(stderr))
+            if stderr is not None
+            else None
+        )
+        self._stream_turns = 0
+        self._stream_last_used = time.monotonic()
+        self._stream_prev_usage = (0, 0, 0, 0)
+        return proc
+
+    async def prewarm(self) -> None:
+        """Start the persistent stream-json worker ahead of turn start (0 AI tokens spent)."""
+        if not self._supports_stream_json:
+            return
+        binary = self._binary_path()
+        if not binary:
+            return
+        if (
+            self._quota_cache_pct is not None
+            and (time.monotonic() - self._quota_cache_ts) < 120.0
+            and self._quota_cache_pct <= 0.5
+        ):
+            return
+
+        async with self._stream_lock:
+            now = time.monotonic()
+            if (
+                self._stream_proc is not None
+                and getattr(self._stream_proc, "returncode", None) is None
+                and self._stream_turns < _MAX_STREAM_TURNS
+                and (now - self._stream_last_used) <= _STREAM_IDLE_TTL
+            ):
+                return
+            await self._stop_stream_worker_locked()
+            try:
+                schema_path = self._get_schema_path()
+                proc = await self._start_stream_worker(binary, schema_path)
+                if proc is None:
+                    return
+                await asyncio.sleep(0.08)
+                if getattr(proc, "returncode", None) is not None:
+                    if self._stream_stderr_task is not None and not self._stream_stderr_task.done():
+                        try:
+                            await asyncio.wait_for(self._stream_stderr_task, timeout=0.2)
+                        except Exception:
+                            pass
+                    stderr_text = "".join(self._stream_stderr_chunks).strip().lower()
+                    await self._stop_stream_worker_locked()
+                    if any(tok in stderr_text for tok in _UNSUPPORTED_STREAM_TOKENS):
+                        if (
+                            self._supports_fast_flags
+                            and (
+                                "effort" in stderr_text
+                                or "disable-slash-commands" in stderr_text
+                                or "invalid model selection" in stderr_text
+                            )
+                            and "input-format" not in stderr_text
+                            and "stream-json" not in stderr_text
+                        ):
+                            self._supports_fast_flags = False
+                        else:
+                            self._supports_stream_json = False
+            except asyncio.CancelledError:
+                await self._stop_stream_worker_locked()
+                raise
+            except Exception:
+                await self._stop_stream_worker_locked()
+
+    async def _run_stream_turn(
+        self,
+        binary: str,
+        combined_prompt: str,
+        schema_path: Path,
+        effective_timeout: float,
+        deadline: float,
+    ) -> tuple[int, dict[str, Any], str, tuple[int, int, int, int]] | None:
+        async with self._stream_lock:
+            now = time.monotonic()
+            need_restart = (
+                self._stream_proc is None
+                or getattr(self._stream_proc, "returncode", None) is not None
+                or self._stream_turns >= _MAX_STREAM_TURNS
+                or (self._stream_last_used > 0.0 and (now - self._stream_last_used) > _STREAM_IDLE_TTL)
+            )
+            if need_restart:
+                await self._stop_stream_worker_locked()
+                proc = await self._start_stream_worker(binary, schema_path)
+                if proc is None:
+                    return None
+            else:
+                proc = self._stream_proc
+
+            content = (
+                f"New independent draft turn; ignore previous turns.\n{combined_prompt}"
+                if self._stream_turns > 0
+                else combined_prompt
+            )
+            payload_line = json.dumps(
+                {"event": "user", "message": {"content": content}},
+                separators=(",", ":"),
+            ) + "\n"
+
+            try:
+                result_env: dict[str, Any] | None = None
+                wrote_prompt = False
+                try:
+                    proc.stdin.write(payload_line.encode("utf-8"))
+                    await asyncio.wait_for(proc.stdin.drain(), timeout=2.0)
+                    wrote_prompt = True
+                except (BrokenPipeError, ConnectionResetError):
+                    result_env = None
+
+                if wrote_prompt:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.05:
+                            raise asyncio.TimeoutError()
+                        raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                        if not raw_line:
+                            break
+                        line_str = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line_str:
+                            continue
+                        try:
+                            event_obj = json.loads(line_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(event_obj, dict):
+                            continue
+                        if event_obj.get("event") == "result":
+                            inner = event_obj.get("result")
+                            result_env = inner if isinstance(inner, dict) else event_obj
+                            break
+
+                if result_env is None:
+                    if self._stream_stderr_task is not None and not self._stream_stderr_task.done():
+                        try:
+                            await asyncio.wait_for(self._stream_stderr_task, timeout=0.3)
+                        except Exception:
+                            pass
+                    stderr_text = "".join(self._stream_stderr_chunks).strip()
+                    try:
+                        rc = await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    except Exception:
+                        rc = proc.returncode
+                    rc = int(rc or 0)
+                    await self._stop_stream_worker_locked()
+
+                    low_err = stderr_text.lower()
+                    if any(tok in low_err for tok in _UNSUPPORTED_STREAM_TOKENS):
+                        if (
+                            self._supports_fast_flags
+                            and (
+                                "effort" in low_err
+                                or "disable-slash-commands" in low_err
+                                or "invalid model selection" in low_err
+                            )
+                            and "input-format" not in low_err
+                            and "stream-json" not in low_err
+                        ):
+                            self._supports_fast_flags = False
+                        else:
+                            self._supports_stream_json = False
+                        return None
+                    if looks_like_quota_error(stderr_text):
+                        self._quota_cache_pct = 0.0
+                        self._quota_cache_ts = time.monotonic()
+                        raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {stderr_text}")
+                    raise ProviderUnavailableError(
+                        f"Antigravity CLI stream ended unexpectedly (exit={rc}): "
+                        f"{stderr_text or 'no result event returned'}"
+                    )
+
+                raw_usage = result_env.get("usage") or {}
+                cur_in = int(raw_usage.get("input_tokens", 0) or 0)
+                cur_out = int(raw_usage.get("output_tokens", 0) or 0)
+                cur_think = int(raw_usage.get("thinking_tokens", 0) or 0)
+                cur_tot = int(raw_usage.get("total_tokens", 0) or 0)
+                prev_in, prev_out, prev_think, prev_tot = self._stream_prev_usage
+                usage_delta = (
+                    cur_in - prev_in if cur_in >= prev_in else cur_in,
+                    cur_out - prev_out if cur_out >= prev_out else cur_out,
+                    cur_think - prev_think if cur_think >= prev_think else cur_think,
+                    cur_tot - prev_tot if cur_tot >= prev_tot else cur_tot,
+                )
+                self._stream_prev_usage = (cur_in, cur_out, cur_think, cur_tot)
+                self._stream_turns += 1
+                self._stream_last_used = time.monotonic()
+
+                stderr_tail = "".join(self._stream_stderr_chunks).strip()
+                rc_val = int(getattr(proc, "returncode", 0) or 0)
+                status = str(result_env.get("status", "")).upper()
+                if status and status != "SUCCESS":
+                    await self._stop_stream_worker_locked()
+                elif self._stream_turns >= _MAX_STREAM_TURNS:
+                    await self._stop_stream_worker_locked()
+                return (rc_val, result_env, stderr_tail, usage_delta)
+
+            except asyncio.TimeoutError as exc:
+                await self._stop_stream_worker_locked()
+                raise ProviderUnavailableError(
+                    f"Antigravity CLI timed out after {int(effective_timeout)}s."
+                ) from exc
+            except BaseException:
+                await self._stop_stream_worker_locked()
+                raise
 
     async def _run_cli(
         self,
         cmd: list[str],
         effective_timeout: float,
+        deadline: float | None = None,
     ) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self._get_scratch_dir()),
+            env=self._subprocess_env(),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **self._subprocess_kwargs(),
         )
+        wait_timeout = (
+            max(0.2, deadline - time.monotonic())
+            if deadline is not None
+            else (effective_timeout + 3.0)
+        )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(),
-                timeout=effective_timeout + 3.0,
+                timeout=wait_timeout,
             )
         except asyncio.TimeoutError as exc:
-            try:
-                proc.kill()
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                pass
+            await self._terminate_process(proc)
             raise ProviderUnavailableError(
                 f"Antigravity CLI timed out after {int(effective_timeout)}s."
             ) from exc
+        except BaseException:
+            await self._terminate_process(proc)
+            raise
 
         return (
             proc.returncode or 0,
@@ -258,7 +714,7 @@ class AntigravityCliProvider(LLMProvider):
             )
 
         # Check cached quota without blocking on a separate `agy usage` subprocess;
-        # reactive quota errors from `agy -p` still trigger immediate failover.
+        # reactive quota errors from `agy` still trigger immediate failover.
         if (
             self._quota_cache_pct is not None
             and (time.monotonic() - self._quota_cache_ts) < 120.0
@@ -269,40 +725,73 @@ class AntigravityCliProvider(LLMProvider):
             )
 
         effective_timeout = float(self.config.timeout_seconds)
+        deadline = time.monotonic() + effective_timeout + min(3.0, effective_timeout * 0.5)
         schema_path = self._get_schema_path()
-        combined_prompt = f"{system_instruction}\nReturn JSON only.\n{user_prompt}"
+        combined_prompt = f"{_NO_TOOL_PREAMBLE}{system_instruction}\nReturn JSON only.\n{user_prompt}"
 
-        use_fast = self._supports_fast_flags
-        cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, use_fast)
-        rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout)
-
-        # Graceful fallback if an older local `agy` binary does not recognize --effort or --disable-slash-commands
-        if (
-            use_fast
-            and rc != 0
-            and any(
-                tok in stderr_text.lower()
-                for tok in (
-                    "unknown flag",
-                    "unknown option",
-                    "flag provided but not defined",
-                    "unrecognized",
-                    "unexpected argument",
-                )
-            )
-        ):
-            self._supports_fast_flags = False
-            cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, False)
-            rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout)
-
+        rc = 0
+        stdout_text = ""
+        stderr_text = ""
         envelope: dict[str, Any] = {}
-        if stdout_text:
-            try:
-                parsed = json.loads(stdout_text)
-                if isinstance(parsed, dict):
-                    envelope = parsed
-            except json.JSONDecodeError:
-                envelope = {}
+        stream_usage_delta: tuple[int, int, int, int] | None = None
+        used_stream = False
+
+        if self._supports_stream_json:
+            stream_res = await self._run_stream_turn(
+                binary, combined_prompt, schema_path, effective_timeout, deadline
+            )
+            if stream_res is not None:
+                rc, envelope, stderr_text, stream_usage_delta = stream_res
+                used_stream = True
+                # If fast flags failed inside stream mode, retry once cleanly if time allows
+                if (
+                    rc != 0
+                    or (envelope.get("status") and str(envelope.get("status")).upper() != "SUCCESS")
+                ):
+                    err_low = str(envelope.get("error", "") or stderr_text).lower()
+                    if any(tok in err_low for tok in ("effort", "disable-slash-commands", "invalid model selection")):
+                        self._supports_fast_flags = False
+                        used_stream = False
+
+        if not used_stream:
+            if deadline - time.monotonic() <= 0.2:
+                raise ProviderUnavailableError(
+                    f"Antigravity CLI timed out after {int(effective_timeout)}s."
+                )
+            use_fast = self._supports_fast_flags
+            cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, use_fast)
+            rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout, deadline)
+
+            # Graceful fallback if an older local `agy` binary rejects --effort or --disable-slash-commands
+            if (
+                use_fast
+                and rc != 0
+                and (deadline - time.monotonic()) > 0.5
+                and any(
+                    tok in stderr_text.lower()
+                    for tok in (
+                        "unknown flag",
+                        "unknown option",
+                        "flag provided but not defined",
+                        "unrecognized",
+                        "unexpected argument",
+                        "effort",
+                        "invalid model selection",
+                    )
+                )
+            ):
+                self._supports_fast_flags = False
+                cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, False)
+                rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout, deadline)
+
+            envelope = {}
+            if stdout_text:
+                try:
+                    parsed = json.loads(stdout_text)
+                    if isinstance(parsed, dict):
+                        envelope = parsed
+                except json.JSONDecodeError:
+                    envelope = {}
 
         status = str(envelope.get("status", "")).upper()
         error_msg = str(envelope.get("error", "") or stderr_text)
@@ -318,10 +807,10 @@ class AntigravityCliProvider(LLMProvider):
 
         structured = envelope.get("structured_output")
         if structured is None:
-            raw_response = _strip_json_fences(str(envelope.get("response", "")))
-            if raw_response:
+            raw_response = str(envelope.get("response", "") or "")
+            if raw_response.strip():
                 try:
-                    structured = json.loads(raw_response)
+                    structured = _parse_json_object(raw_response)
                 except json.JSONDecodeError as exc:
                     raise ProviderUnavailableError(
                         f"Antigravity CLI returned non-JSON response: {exc}"
@@ -337,12 +826,20 @@ class AntigravityCliProvider(LLMProvider):
                 f"Antigravity CLI output failed schema validation: {exc}"
             ) from exc
 
-        raw_usage = envelope.get("usage") or {}
+        if stream_usage_delta is not None:
+            in_tok, out_tok, think_tok, tot_tok = stream_usage_delta
+        else:
+            raw_usage = envelope.get("usage") or {}
+            in_tok = int(raw_usage.get("input_tokens", 0) or 0)
+            out_tok = int(raw_usage.get("output_tokens", 0) or 0)
+            think_tok = int(raw_usage.get("thinking_tokens", 0) or 0)
+            tot_tok = int(raw_usage.get("total_tokens", 0) or 0)
+
         usage = TokenUsage(
-            input_tokens=int(raw_usage.get("input_tokens", 0) or 0),
-            output_tokens=int(raw_usage.get("output_tokens", 0) or 0),
-            thinking_tokens=int(raw_usage.get("thinking_tokens", 0) or 0),
-            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            total_tokens=tot_tok,
         )
         if usage.total_tokens == 0:
             usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens

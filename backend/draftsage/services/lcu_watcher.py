@@ -116,10 +116,23 @@ class TeamCompSummary(BaseModel):
     waveclear_count: int = 0
     enchanter_count: int = 0
     hypercarry_count: int = 0
+    hard_cc_count: int = 0
+    healing_count: int = 0
+    shield_count: int = 0
+    splitpush_count: int = 0
+    early_count: int = 0
+    scaling_count: int = 0
+    auto_attacker_count: int = 0
+    ap_carry_weight: float = 0.0
+    ad_carry_weight: float = 0.0
+    melee_count: int = 0
+    range_count: int = 0
+    comp_archetype: str = ""
     picked_count: int = 0
     needed_damage_type: str = ""
     damage_skew_severity: str = ""  # "" | "moderate" | "critical"
     needs_engage: bool = False
+    needs_cc: bool = False
     threat_tags: list[str] = Field(default_factory=list)
     gap_summary: str = "Early draft — balanced composition options open."
 
@@ -138,6 +151,9 @@ class DraftState(BaseModel):
     turn_action_type: Literal["ban", "pick"] | None = None
     turn_action_id: int | None = None
     time_left_ms: int = 0
+    my_pick_position: int = 0
+    enemies_remaining_to_pick: int = 0
+    allies_remaining_to_pick: int = 0
     my_team: list[DraftSlot] = Field(default_factory=list)
     their_team: list[DraftSlot] = Field(default_factory=list)
     my_bans: list[BanEntry] = Field(default_factory=list)
@@ -408,11 +424,30 @@ def build_non_draft_state(
     )
 
 
+_RANGED_CHAMPIONS: frozenset[str] = frozenset({
+    "ahri", "akshan", "anivia", "annie", "aphelios", "ashe", "aurelion sol", "aurora",
+    "azir", "bard", "brand", "caitlyn", "cassiopeia", "corki", "draven", "elise",
+    "ezreal", "fiddlesticks", "gnar", "graves", "heimerdinger", "hwei", "ivern", "janna",
+    "jayce", "jhin", "jinx", "kai'sa", "kalista", "karma", "karthus", "kayle", "kennen",
+    "kindred", "kog'maw", "leblanc", "lillia", "lissandra", "lucian", "lulu", "lux",
+    "malzahar", "mel", "milio", "miss fortune", "morgana", "nami", "neeko", "nidalee",
+    "orianna", "quinn", "renata glasc", "ryze", "samira", "senna", "seraphine", "sivir",
+    "smolder", "sona", "soraka", "swain", "syndra", "taliyah", "teemo", "thresh",
+    "tristana", "twitch", "twisted fate", "urgot", "varus", "vayne", "veigar", "vel'koz",
+    "vex", "viktor", "vladimir", "xayah", "xerath", "yunara", "yuumi", "zeri", "ziggs",
+    "zilean", "zoe", "zyra",
+})
+
+
 def compute_team_comp(
     slots: list[DraftSlot], ddragon: DataDragonService, is_enemy: bool = False
 ) -> TeamCompSummary:
     ad = ap = pure_ad = pure_ap = mixed = tanks = engage = peel = dive = assassins = poke = 0
     waveclear = enchanters = hypercarries = 0
+    hard_cc = healing = shields = splitpush = early = scaling = auto_attackers = 0
+    melee_count = range_count = teamfight_count = knockup_count = siege_count = pick_count = global_count = 0
+    ap_carry_weight = 0.0
+    ad_carry_weight = 0.0
     picked_count = 0
     for slot in slots:
         name = slot.champion_name or slot.intent_champion_name
@@ -422,17 +457,30 @@ def compute_team_comp(
         if not info:
             continue
         picked_count += 1
+        traits = set(info.traits)
+        if info.name.lower() in _RANGED_CHAMPIONS:
+            range_count += 1
+        else:
+            melee_count += 1
         if info.damage_type == "AD":
             ad += 1
             pure_ad += 1
+            ad_carry_weight += 0.75 if "tank" in traits else 1.0
         elif info.damage_type == "AP":
             ap += 1
             pure_ap += 1
+            if "tank" in traits:
+                ap_carry_weight += 0.65
+            elif "enchanter" in traits and "burst_mage" not in traits:
+                ap_carry_weight += 0.45
+            else:
+                ap_carry_weight += 1.0
         elif info.damage_type == "MIXED":
             # Hybrid/mixed auto-attackers (Jax, Yone, Kai'Sa) provide physical/mixed threat
             ad += 1
             mixed += 1
-        traits = set(info.traits)
+            ad_carry_weight += 0.55
+            ap_carry_weight += 0.55
         if "tank" in traits or "frontline" in traits:
             tanks += 1
         if "engage" in traits:
@@ -451,6 +499,30 @@ def compute_team_comp(
             enchanters += 1
         if "hypercarry" in traits or "marksman" in traits:
             hypercarries += 1
+        if "hard_cc" in traits:
+            hard_cc += 1
+        if "healing" in traits:
+            healing += 1
+        if "shield" in traits:
+            shields += 1
+        if "splitpush" in traits:
+            splitpush += 1
+        if "early" in traits or "lane_bully" in traits:
+            early += 1
+        if "scaling" in traits or "hypercarry" in traits:
+            scaling += 1
+        if "auto_attacker" in traits:
+            auto_attackers += 1
+        if "teamfight" in traits:
+            teamfight_count += 1
+        if "knockup" in traits:
+            knockup_count += 1
+        if "siege" in traits:
+            siege_count += 1
+        if "pick" in traits:
+            pick_count += 1
+        if "global" in traits:
+            global_count += 1
 
     # Display AP count includes pure AP champions (plus 1 if 2+ mixed champions provide meaningful magic damage)
     effective_ap = pure_ap + (1 if mixed >= 2 and pure_ap == 0 else 0)
@@ -471,6 +543,52 @@ def compute_team_comp(
             threat_tags.append("Double Assassin")
         if poke >= 2:
             threat_tags.append("Poke/Siege")
+        if healing >= 2:
+            threat_tags.append("Heavy Sustain/Healing")
+        if shields >= 2:
+            threat_tags.append("Heavy Shields")
+        if hard_cc >= 3:
+            threat_tags.append("Heavy CC/Pick")
+        if auto_attackers >= 2:
+            threat_tags.append("Heavy AA")
+        if splitpush >= 2:
+            threat_tags.append("Splitpush Threat")
+        if is_enemy and melee_count >= 3:
+            threat_tags.append("Heavy Melee")
+
+    comp_archetype = ""
+    if picked_count >= 2:
+        wombo_sc = (
+            engage * 1.4 + teamfight_count * 1.5 + knockup_count * 0.6
+            if engage >= 1 and (teamfight_count >= 2 or engage >= 2)
+            else 0.0
+        )
+        protect_sc = (
+            hypercarries * 1.5 + (enchanters + peel) * 1.4 + (1.0 if tanks >= 1 else 0.0)
+            if hypercarries >= 1 and (enchanters >= 1 or peel >= 2)
+            else 0.0
+        )
+        poke_sc = poke * 1.8 + siege_count * 1.0 + waveclear * 0.3 if poke >= 2 else 0.0
+        dive_sc = (dive + assassins) * 1.3 + pick_count * 0.7 if (dive + assassins) >= 2 else 0.0
+        split_sc = (
+            splitpush * 2.0 + global_count * 0.8
+            if (splitpush >= 2 or (splitpush >= 1 and global_count >= 1 and picked_count <= 3))
+            else 0.0
+        )
+        best_label, best_score = max(
+            (
+                ("Teamfight / Wombo", wombo_sc),
+                ("Protect Carry", protect_sc),
+                ("Poke / Siege", poke_sc),
+                ("Pick / Dive", dive_sc),
+                ("Splitpush", split_sc),
+            ),
+            key=lambda kv: kv[1],
+        )
+        if best_score >= 3.0:
+            comp_archetype = best_label
+        elif picked_count >= 3:
+            comp_archetype = "Balanced"
 
     needed_dmg = ""
     skew_severity = ""
@@ -483,19 +601,41 @@ def compute_team_comp(
         else:
             summary_text = f"Enemy showing balanced damage across {picked_count} revealed picks."
     else:
-        if picked_count >= 2:
+        # Complete 5-champion comp with both AD and AP carries and <=3 of either pure type is already balanced
+        complete_balanced = (
+            picked_count >= 5
+            and ad >= 1
+            and effective_ap >= 1
+            and pure_ap <= 3
+            and pure_ad <= 3
+        )
+        if picked_count >= 2 and not complete_balanced:
             if pure_ap >= 3:
-                needed_dmg = "AD"
-                skew_severity = "critical"
-                gaps.append(
-                    f"CRITICAL: {pure_ap} AP allies already drafted — MUST add AD physical DPS to stop MR stacking"
-                )
+                if ad == 0 or ap_carry_weight >= 2.5:
+                    needed_dmg = "AD"
+                    skew_severity = "critical"
+                    gaps.append(
+                        f"CRITICAL: {pure_ap} AP allies already drafted — MUST add AD physical DPS to stop MR stacking"
+                    )
+                elif ap_carry_weight >= 2.1:
+                    needed_dmg = "AD"
+                    skew_severity = "moderate"
+                    gaps.append(
+                        f"AP-leaning draft ({pure_ap} AP, mixed tank/utility) — favor AD physical DPS"
+                    )
             elif pure_ad >= 3:
-                needed_dmg = "AP"
-                skew_severity = "critical"
-                gaps.append(
-                    f"CRITICAL: {pure_ad} AD allies already drafted — MUST add AP magic damage to stop armor stacking"
-                )
+                if pure_ap == 0 or ad_carry_weight >= 2.5:
+                    needed_dmg = "AP"
+                    skew_severity = "critical"
+                    gaps.append(
+                        f"CRITICAL: {pure_ad} AD allies already drafted — MUST add AP magic damage to stop armor stacking"
+                    )
+                elif ad_carry_weight >= 2.1:
+                    needed_dmg = "AP"
+                    skew_severity = "moderate"
+                    gaps.append(
+                        f"AD-leaning draft ({pure_ad} AD) — favor AP magic damage"
+                    )
             elif pure_ap >= 2 and ad == 0:
                 needed_dmg = "AD"
                 skew_severity = "critical" if picked_count >= 3 else "moderate"
@@ -505,12 +645,19 @@ def compute_team_comp(
                 skew_severity = "critical" if picked_count >= 3 else "moderate"
                 gaps.append("Heavy AD draft (0 AP) — prioritize AP magic damage to prevent enemy armor stacking")
         needs_engage = picked_count >= 2 and engage == 0
+        needs_cc = picked_count >= 2 and hard_cc == 0
         if needs_engage:
             gaps.append("No primary engage tool yet")
+        if needs_cc:
+            gaps.append("No reliable hard CC/lockdown yet")
         if picked_count >= 2 and tanks == 0:
             gaps.append("Squishy frontline — consider tank/bruiser or strong disengage")
         if picked_count >= 3 and waveclear == 0:
             gaps.append("Low waveclear — vulnerable to enemy siege")
+        if picked_count >= 3 and scaling >= 3 and early == 0:
+            gaps.append("3+ late-scaling allies — vulnerable early; avoid another weak-early pick")
+        elif picked_count >= 3 and early >= 3 and scaling == 0:
+            gaps.append("All-early snowball comp — consider scaling insurance or teamfight reliability")
         summary_text = "; ".join(gaps) + "." if gaps else "Balanced damage profile and draft flexibility."
 
     return TeamCompSummary(
@@ -528,10 +675,23 @@ def compute_team_comp(
         waveclear_count=waveclear,
         enchanter_count=enchanters,
         hypercarry_count=hypercarries,
+        hard_cc_count=hard_cc,
+        healing_count=healing,
+        shield_count=shields,
+        splitpush_count=splitpush,
+        early_count=early,
+        scaling_count=scaling,
+        auto_attacker_count=auto_attackers,
+        ap_carry_weight=round(ap_carry_weight, 2),
+        ad_carry_weight=round(ad_carry_weight, 2),
+        melee_count=melee_count,
+        range_count=range_count,
+        comp_archetype=comp_archetype,
         picked_count=picked_count,
         needed_damage_type=needed_dmg,
         damage_skew_severity=skew_severity,
         needs_engage=(picked_count >= 2 and engage == 0) if not is_enemy else False,
+        needs_cc=(picked_count >= 2 and hard_cc == 0) if not is_enemy else False,
         threat_tags=threat_tags,
         gap_summary=summary_text,
     )
@@ -938,6 +1098,19 @@ def parse_champ_select_session(
             else "Enemy picks stay hidden until Loading Screen in ARAM: Mayhem — optimize 5v5 comp + Augment synergy."
         )
 
+    my_pick_position = 0
+    if not is_aram_mode and local_cell_id in pick_order_rank:
+        ordered_pick_cells = [
+            cid for cid, _ in sorted(pick_order_rank.items(), key=lambda kv: kv[1])
+        ]
+        my_pick_position = ordered_pick_cells.index(local_cell_id) + 1
+    enemies_remaining_to_pick = 0 if is_aram_mode else sum(
+        1 for s in their_slots if not s.champion_name
+    )
+    allies_remaining_to_pick = 0 if is_aram_mode else sum(
+        1 for s in my_slots if not s.is_self and not s.champion_name
+    )
+
     fingerprint_raw = json.dumps(
         {
             "game_mode": game_mode,
@@ -999,6 +1172,9 @@ def parse_champ_select_session(
         turn_action_type=turn_type,
         turn_action_id=turn_action_id,
         time_left_ms=time_left,
+        my_pick_position=my_pick_position,
+        enemies_remaining_to_pick=enemies_remaining_to_pick,
+        allies_remaining_to_pick=allies_remaining_to_pick,
         my_team=my_slots,
         their_team=their_slots,
         my_bans=[_to_ban(cid, my_ban_actor_by_cid) for cid in my_ban_ids],
@@ -1140,6 +1316,9 @@ class LcuWatcher:
         self._gameflow_meta: dict[str, Any] | None = None
         self._last_process_scan_at: float = 0.0
         self._offline_streak: int = 0
+        self._manual_role_override: str = ""
+        self._override_base_lcu_role: str = ""
+        self._last_raw_lcu_role: str = ""
         self.connected = False
         self.gameflow_phase: str = "Offline"
         self.latest_live_state: DraftState = build_non_draft_state(
@@ -1147,6 +1326,18 @@ class LcuWatcher:
             lcu_connected=False,
             default_role=default_role,
         )
+
+    def set_manual_role_override(self, role: str, base_lcu_role: str = "") -> None:
+        norm = normalize_role(role, default="")
+        if norm in _ORDERED_ROLES:
+            if not self._manual_role_override:
+                base = self._last_raw_lcu_role or normalize_role(base_lcu_role, default="")
+                self._override_base_lcu_role = base
+            self._manual_role_override = norm
+
+    def clear_manual_role_override(self) -> None:
+        self._manual_role_override = ""
+        self._override_base_lcu_role = ""
 
     def start(self) -> None:
         if self._running:
@@ -1261,6 +1452,8 @@ class LcuWatcher:
                 self._last_turn_key = ""
                 self._turn_initial_ally_intents = {}
                 self._gameflow_meta = None
+                self.clear_manual_role_override()
+                self._last_raw_lcu_role = ""
                 state = build_non_draft_state(
                     gameflow_phase="Offline",
                     lcu_connected=False,
@@ -1296,6 +1489,20 @@ class LcuWatcher:
                         raw_game_mode=str(gf_meta.get("raw_game_mode", "") or ""),
                         queue_name=str(gf_meta.get("queue_name", "") or ""),
                     )
+                    raw_lcu_role = state.local_role
+                    self._last_raw_lcu_role = raw_lcu_role
+                    if state.game_mode == "draft" and self._manual_role_override:
+                        if not self._override_base_lcu_role or raw_lcu_role == self._override_base_lcu_role:
+                            state.local_role = self._manual_role_override
+                            for slot in state.my_team:
+                                if slot.is_self:
+                                    slot.assigned_role = self._manual_role_override
+                            state.draft_fingerprint = hashlib.sha256(
+                                f"{state.draft_fingerprint}:role:{self._manual_role_override}".encode("utf-8")
+                            ).hexdigest()[:16]
+                        else:
+                            self.clear_manual_role_override()
+
                     self.latest_live_state = state
                     if not state.is_my_turn:
                         # Reset immediately so swapping away & back (or next turn) pushes instantly
@@ -1325,6 +1532,8 @@ class LcuWatcher:
             self._last_turn_key = ""
             self._turn_initial_ally_intents = {}
             self._gameflow_meta = None
+            self.clear_manual_role_override()
+            self._last_raw_lcu_role = ""
             state = build_non_draft_state(
                 gameflow_phase=phase_str,
                 lcu_connected=True,
@@ -1343,6 +1552,8 @@ class LcuWatcher:
             self.gameflow_phase = "Offline"
             self._last_turn_key = ""
             self._turn_initial_ally_intents = {}
+            self.clear_manual_role_override()
+            self._last_raw_lcu_role = ""
             logger.debug("LCU poll waiting for League Client: %s", exc)
             state = build_non_draft_state(
                 gameflow_phase="Offline",

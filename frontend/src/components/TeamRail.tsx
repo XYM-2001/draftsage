@@ -142,21 +142,37 @@ export const TeamRail = memo(function TeamRail({
       {/* Team Composition / Enemy Threat Profile */}
       {comp && (
         <div className="comp-body" style={{ borderTop: "1px solid var(--border-subtle)" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
             <span className="kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
               {isEnemyComp ? <AlertTriangle size={12} color="var(--red-side)" /> : <ShieldCheck size={12} />}
               {isEnemyComp ? "Enemy Threat Profile" : "Allied Comp Profile"}
             </span>
-            {!isEnemyComp && comp.needed_damage_type && (
-              <span
-                className={`meta-pill ${
-                  comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
-                }`}
-                title={comp.gap_summary}
-              >
-                {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
-              </span>
-            )}
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+              {comp.comp_archetype && (
+                <span
+                  className={`comp-arch-pill ${
+                    isEnemyComp ? "comp-arch-pill--enemy" : "comp-arch-pill--ally"
+                  }`}
+                  title={isEnemyComp ? "Detected enemy 5v5 win condition" : "Detected allied 5v5 win condition"}
+                >
+                  {comp.comp_archetype}
+                </span>
+              )}
+              {!isEnemyComp && comp.needed_damage_type ? (
+                <span
+                  className={`meta-pill ${
+                    comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
+                  }`}
+                  title={comp.gap_summary}
+                >
+                  {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
+                </span>
+              ) : !isEnemyComp && comp.needs_cc ? (
+                <span className="meta-pill meta-pill--gold" title={comp.gap_summary}>
+                  Need CC
+                </span>
+              ) : null}
+            </div>
           </div>
 
           {isEnemyComp && comp.threat_tags.length > 0 && (

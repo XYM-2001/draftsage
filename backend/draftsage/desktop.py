@@ -17,16 +17,207 @@ from __future__ import annotations
 import json
 import logging
 import os
+import inspect
 import socket
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from draftsage import APP_NAME, __version__
+
+
+def compute_overlay_geometry(
+    position: str = "top",
+    compact: bool = False,
+    screen_width: int = 1920,
+    screen_height: int = 1080,
+) -> tuple[int, int, int, int]:
+    """Compute (x, y, width, height) for the frameless in-game augment HUD."""
+    sw = max(800, int(screen_width))
+    sh = max(600, int(screen_height))
+
+    if compact:
+        w = min(680, max(500, sw - 80))
+        h = min(156, max(128, sh - 200))
+    else:
+        w = min(840, max(560, sw - 80))
+        h = min(286, max(210, sh - 160))
+
+    pos = (position or "top").lower()
+    if pos == "top_right":
+        x = max(12, sw - w - 18)
+        y = 14
+    elif pos == "bottom":
+        x = max(12, (sw - w) // 2)
+        y = max(12, sh - h - 24)
+    else:
+        x = max(12, (sw - w) // 2)
+        y = 14
+
+    return x, y, w, h
+
+
+def _detect_primary_screen_size(webview_mod: Any) -> tuple[int, int]:
+    """Safely detect primary display dimensions from pywebview when available."""
+    try:
+        screens = getattr(webview_mod, "screens", None) or []
+        if screens:
+            s0 = screens[0]
+            w = int(getattr(s0, "width", 1920) or 1920)
+            h = int(getattr(s0, "height", 1080) or 1080)
+            if w >= 640 and h >= 480:
+                return w, h
+    except Exception:
+        pass
+    return 1920, 1080
+
+
+class OverlayWindowController:
+    """Manages a hidden frameless always-on-top pywebview HUD for in-game augments."""
+
+    def __init__(
+        self,
+        webview_mod: Any,
+        overlay_url: str,
+        *,
+        main_window: Any | None = None,
+        position: str = "top",
+        compact: bool = False,
+        on_user_hide: Callable[[], None] | None = None,
+    ) -> None:
+        self._webview = webview_mod
+        self._position = position
+        self._compact = compact
+        self._on_user_hide = on_user_hide
+        self._visible = False
+        self._shutting_down = False
+        self._lock = threading.Lock()
+        self._window: Any | None = None
+
+        try:
+            sw, sh = _detect_primary_screen_size(webview_mod)
+            x, y, w, h = compute_overlay_geometry(
+                position=position,
+                compact=compact,
+                screen_width=sw,
+                screen_height=sh,
+            )
+            sig_params = set(inspect.signature(webview_mod.create_window).parameters.keys())
+            kwargs: dict[str, Any] = {
+                "title": f"{APP_NAME} — Augment HUD",
+                "url": overlay_url,
+                "width": w,
+                "height": h,
+                "x": x,
+                "y": y,
+                "frameless": True,
+                "on_top": True,
+                "hidden": True,
+                "resizable": False,
+                "easy_drag": True,
+                "background_color": "#0b0f14",
+            }
+            if "focus" in sig_params:
+                kwargs["focus"] = False
+            if "shadow" in sig_params:
+                kwargs["shadow"] = True
+            filtered_kwargs = {k: v for k, v in kwargs.items() if k in sig_params}
+            win = webview_mod.create_window(**filtered_kwargs)
+            self._window = win
+
+            def _on_closing() -> bool:
+                if self._shutting_down:
+                    return True
+                self.hide()
+                if self._on_user_hide is not None:
+                    try:
+                        self._on_user_hide()
+                    except Exception:
+                        pass
+                return False
+
+            if hasattr(win, "events") and hasattr(win.events, "closing"):
+                win.events.closing += _on_closing
+            if main_window is not None and hasattr(main_window, "events") and hasattr(main_window.events, "closed"):
+                main_window.events.closed += self.destroy
+        except Exception:
+            self._window = None
+
+    @property
+    def is_native_supported(self) -> bool:
+        return self._window is not None
+
+    @property
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def show(self) -> bool:
+        with self._lock:
+            if self._window is None or self._shutting_down:
+                return False
+            try:
+                self._window.show()
+                try:
+                    self._window.on_top = True
+                except Exception:
+                    pass
+                self._visible = True
+                return True
+            except Exception:
+                return False
+
+    def hide(self) -> bool:
+        with self._lock:
+            if self._window is None:
+                self._visible = False
+                return False
+            try:
+                self._window.hide()
+                self._visible = False
+                return True
+            except Exception:
+                return False
+
+    def configure(
+        self,
+        *,
+        position: str | None = None,
+        compact: bool | None = None,
+    ) -> None:
+        with self._lock:
+            if position is not None:
+                self._position = position
+            if compact is not None:
+                self._compact = compact
+            if self._window is None:
+                return
+            try:
+                sw, sh = _detect_primary_screen_size(self._webview)
+                x, y, w, h = compute_overlay_geometry(
+                    position=self._position,
+                    compact=self._compact,
+                    screen_width=sw,
+                    screen_height=sh,
+                )
+                self._window.resize(w, h)
+                self._window.move(x, y)
+            except Exception:
+                pass
+
+    def destroy(self) -> None:
+        with self._lock:
+            self._shutting_down = True
+            self._visible = False
+            win = self._window
+            self._window = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
 from draftsage.config import app_storage_dir, bundle_root
 
 logger = logging.getLogger(__name__)
@@ -228,6 +419,25 @@ def launch_desktop_app(
             fastapi_app.state.focus_window = _focus_native_window
             fastapi_app.state.request_shutdown = _request_graceful_shutdown
 
+            container = getattr(fastapi_app.state, "container", None)
+            overlay_cfg = getattr(getattr(container, "config", None), "overlay", None)
+
+            def _on_overlay_user_hide() -> None:
+                if container is not None and hasattr(container, "notify_overlay_user_hidden"):
+                    container.notify_overlay_user_hidden()
+
+            overlay_controller = OverlayWindowController(
+                webview,
+                f"{url}/?mode=overlay",
+                main_window=window,
+                position=getattr(overlay_cfg, "position", "top"),
+                compact=bool(getattr(overlay_cfg, "compact_mode", False)),
+                on_user_hide=_on_overlay_user_hide,
+            )
+            fastapi_app.state.overlay_controller = overlay_controller
+            if container is not None and hasattr(container, "attach_overlay_controller"):
+                container.attach_overlay_controller(overlay_controller)
+
             start_kwargs: dict[str, Any] = {"debug": False}
             if sys.platform.startswith("win"):
                 start_kwargs["gui"] = "edgechromium"
@@ -236,6 +446,7 @@ def launch_desktop_app(
                 start_kwargs["icon"] = icon_path
 
             webview.start(**start_kwargs)
+            overlay_controller.destroy()
             # Native window closed cleanly -> shut down FastAPI + LCU watcher gracefully
             server.should_exit = True
             server_thread.join(timeout=3.5)

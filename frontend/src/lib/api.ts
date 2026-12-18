@@ -8,9 +8,12 @@ import type {
   LiveGameState,
   MayhemAugmentEvaluation,
   MayhemAugmentsCatalogResponse,
+  MayhemOverlayActionPayload,
+  MayhemOverlayState,
   OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
+  RoleName,
   UpdateStatus,
 } from "../types/draft";
 
@@ -67,6 +70,16 @@ export const api = {
       timeoutMs: 90_000,
     }),
 
+  switchRole: (role: RoleName, auto_recommend = true) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/role",
+      {
+        method: "POST",
+        body: JSON.stringify({ role, auto_recommend }),
+        timeoutMs: 30_000,
+      }
+    ),
+
   getOpggMeta: (role?: string, force_refresh = false, gameMode?: string) => {
     const params = new URLSearchParams();
     if (role) params.set("role", role);
@@ -88,6 +101,7 @@ export const api = {
     llm?: Partial<AppConfig["llm"]>;
     notifications?: Partial<AppConfig["notifications"]>;
     updates?: Partial<NonNullable<AppConfig["updates"]>>;
+    overlay?: Partial<NonNullable<AppConfig["overlay"]>>;
     secrets?: Record<string, string>;
     persist?: boolean;
     persist_secrets?: boolean;
@@ -136,8 +150,35 @@ export const api = {
     already_seen?: string[];
     command_line_headliner?: boolean;
     force_refresh?: boolean;
+    picked_augments?: string[];
+    player_level?: number | null;
+    game_time_seconds?: number | null;
+    items?: string[];
+    build_archetype?: string;
+    enemy_champions?: string[];
   }) =>
     request<MayhemAugmentEvaluation>("/api/mayhem/evaluate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 10_000,
+    }),
+
+  getOverlayState: () => request<MayhemOverlayState>("/api/overlay/state", { timeoutMs: 8_000 }),
+
+  showOverlay: () =>
+    request<MayhemOverlayState>("/api/overlay/show", { method: "POST", timeoutMs: 8_000 }),
+
+  hideOverlay: () =>
+    request<MayhemOverlayState>("/api/overlay/hide", { method: "POST", timeoutMs: 8_000 }),
+
+  toggleOverlay: () =>
+    request<MayhemOverlayState>("/api/overlay/toggle", { method: "POST", timeoutMs: 8_000 }),
+
+  scanOverlayScreen: () =>
+    request<MayhemOverlayState>("/api/overlay/scan", { method: "POST", timeoutMs: 12_000 }),
+
+  overlayAction: (payload: MayhemOverlayActionPayload) =>
+    request<MayhemOverlayState>("/api/overlay/action", {
       method: "POST",
       body: JSON.stringify(payload),
       timeoutMs: 10_000,

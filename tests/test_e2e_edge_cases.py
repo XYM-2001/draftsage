@@ -28,7 +28,6 @@ from draftsage.config import AppConfig, SecretStore
 from draftsage.llm.providers.base import (
     LLMCallResult,
     LLMProvider,
-    ProviderUnavailableError,
     QuotaExhaustedError,
 )
 from draftsage.llm.providers.heuristic import StatisticalFallbackProvider

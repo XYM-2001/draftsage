@@ -47,11 +47,16 @@ from draftsage.services.lcu_watcher import (
     BenchChampion,
     DraftState,
     LcuWatcher,
+    _compute_auto_push_turn_key,
     build_non_draft_state,
     compute_team_comp,
 )
+from draftsage.services.augment_screen_scanner import (
+    AugmentScreenScanner,
+    ScreenScanResult,
+)
 from draftsage.services.live_game import LiveGameState, ReadOnlyLiveGameClient
-from draftsage.services.mayhem_advisor import evaluate_augment_offer
+from draftsage.services.mayhem_advisor import MayhemAugmentEvaluation, evaluate_augment_offer
 from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
 from draftsage.services.updater import AutoUpdater, UpdateStatus
@@ -114,6 +119,51 @@ class ConnectionManager:
             except Exception:
                 pass
             self.disconnect(ws)
+
+
+class MayhemOverlayState(BaseModel):
+    """Live runtime state for the embedded in-game ARAM: Mayhem augment HUD."""
+
+    visible: bool = False
+    native_overlay_supported: bool = False
+    ocr_backend: str = "unavailable"
+    ocr_scanning: bool = False
+    source: str = "idle"
+    champion_name: str = ""
+    champion_icon_url: str = ""
+    offered: list[str] = Field(default_factory=lambda: ["", "", ""])
+    rarity: str = "auto"
+    refreshes_available: list[bool] = Field(default_factory=lambda: [True, True, True])
+    picked_augments: list[str] = Field(default_factory=list)
+    already_seen: list[str] = Field(default_factory=list)
+    command_line_headliner: bool = False
+    detection_confidence: float = 0.0
+    last_scan_latency_ms: int = 0
+    last_scan_error: str = ""
+    evaluation: MayhemAugmentEvaluation | None = None
+    auto_show_on_augment: bool = True
+    auto_hide_after_pick: bool = True
+    auto_scan_ocr: bool = True
+    position: str = "top"
+    opacity: float = 0.94
+    compact_mode: bool = False
+
+
+class MayhemOverlayActionRequest(BaseModel):
+    """Interactive action from either the floating in-game HUD or main Mayhem view."""
+
+    action: str = Field(
+        ...,
+        pattern="^(pick_slot|refresh_slot|set_slots|set_picked|clear_offer|reset_match|toggle_compact)$",
+    )
+    slot_index: int | None = Field(default=None, ge=0, le=2)
+    augment_name: str = ""
+    offered: list[str] | None = None
+    rarity: str | None = Field(default=None, pattern="^(auto|silver|gold|prismatic)$")
+    refreshes_available: list[bool] | None = None
+    picked_augments: list[str] | None = None
+    champion_name: str | None = None
+    command_line_headliner: bool | None = None
 
 
 class AppStateContainer:
@@ -181,9 +231,29 @@ class AppStateContainer:
         self._bg_llm_task: asyncio.Task[None] | None = None
         self._mayhem_prewarm_task: asyncio.Task[None] | None = None
         self._matchup_prewarm_task: asyncio.Task[None] | None = None
+        self._llm_prewarm_task: asyncio.Task[None] | None = None
+        self._llm_stop_task: asyncio.Task[None] | None = None
         self._last_matchup_prewarm_key: str = ""
         self._live_sync_task: asyncio.Task[None] | None = None
         self._rec_generation: int = 0
+        self.augment_scanner = AugmentScreenScanner()
+        self.overlay_controller: Any = None
+        self._mayhem_ocr_task: asyncio.Task[None] | None = None
+        self._ocr_candidate_slots: list[str] | None = None
+        self._ocr_candidate_streak: int = 0
+        self._ocr_miss_streak: int = 0
+        self._overlay_dismissed_signature: tuple[str, ...] | None = None
+        self._overlay_lock = asyncio.Lock()
+        self.overlay_state = MayhemOverlayState(
+            native_overlay_supported=False,
+            ocr_backend=self.augment_scanner.backend_name,
+            auto_show_on_augment=self.config.overlay.auto_show_on_augment,
+            auto_hide_after_pick=self.config.overlay.auto_hide_after_pick,
+            auto_scan_ocr=self.config.overlay.auto_scan_ocr,
+            position=self.config.overlay.position,
+            opacity=self.config.overlay.opacity,
+            compact_mode=self.config.overlay.compact_mode,
+        )
 
     def is_match_busy(self) -> bool:
         """Return True while the player is in Champ Select, Ready Check, or an active match."""
@@ -200,6 +270,7 @@ class AppStateContainer:
         await self.ws_manager.broadcast("update_status", status.model_dump(mode="json"))
 
     async def startup(self) -> None:
+        self._main_loop = asyncio.get_running_loop()
         await self.ddragon.refresh()
         # Rebuild simulator now that Data Dragon catalog is refreshed
         self.simulator = DraftSimulator(self.ddragon)
@@ -245,6 +316,21 @@ class AppStateContainer:
             await self.opgg.get_all_roles_meta()
         except Exception as exc:
             logger.debug("Background OP.GG prewarm skipped: %s", exc)
+
+    async def _prewarm_llm(self) -> None:
+        try:
+            await self.router.prewarm_primary_provider()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Background LLM prewarm skipped: %s", exc)
+
+    def _schedule_llm_prewarm(self) -> None:
+        task = getattr(self, "_llm_prewarm_task", None)
+        if not task or task.done():
+            self._llm_prewarm_task = asyncio.create_task(
+                self._prewarm_llm(), name="draftsage-llm-prewarm"
+            )
 
     def _schedule_matchup_prewarm(self, draft: DraftState) -> None:
         """Silently warm OP.GG counters/synergies for revealed picks & bans while waiting for your turn."""
@@ -380,6 +466,7 @@ class AppStateContainer:
 
     async def sync_live_game(self, broadcast: bool = False) -> LiveGameState:
         """Read-only probe of Riot's Live Client Data API (127.0.0.1:2999) with Champ Select carryover."""
+        was_in_game = self.current_live_game.in_game
         live = await self.live_game.fetch_live_game(
             hint_mode=self.last_locked_mode or self.current_draft.game_mode,
             hint_queue_id=self.last_locked_queue_id or self.current_draft.queue_id,
@@ -408,20 +495,444 @@ class AppStateContainer:
         self.current_live_game = live
         if live.in_game and live.champion_name and (live.is_mayhem or live.normalized_mode == "aram"):
             self._schedule_mayhem_prewarm(live.champion_name)
+            if live.champion_name.lower() != self.overlay_state.champion_name.lower():
+                if self.overlay_state.champion_name:
+                    self._ocr_candidate_slots = None
+                    self._ocr_candidate_streak = 0
+                    self._ocr_miss_streak = 0
+                    self._overlay_dismissed_signature = None
+                    self.overlay_state.visible = False
+                    self.overlay_state.source = "idle"
+                    self.overlay_state.offered = ["", "", ""]
+                    self.overlay_state.rarity = "auto"
+                    self.overlay_state.refreshes_available = [True, True, True]
+                    self.overlay_state.picked_augments = []
+                    self.overlay_state.already_seen = []
+                    self.overlay_state.command_line_headliner = False
+                    self.overlay_state.detection_confidence = 0.0
+                    self.overlay_state.evaluation = None
+                    self._sync_overlay_window()
+                self.overlay_state.champion_name = live.champion_name
+                self.overlay_state.champion_icon_url = live.icon_url
+                await self._broadcast_overlay_state()
+            if (live.is_mayhem or live.normalized_mode == "aram_mayhem") and self.config.overlay.enabled and self.config.overlay.auto_scan_ocr:
+                self._start_mayhem_ocr_loop()
+            elif not (live.is_mayhem or live.normalized_mode == "aram_mayhem"):
+                self._stop_mayhem_ocr_loop()
+        elif was_in_game and not live.in_game:
+            self._stop_mayhem_ocr_loop()
+            await self.reset_overlay_for_new_match()
+
         if broadcast:
             await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
         return live
 
+    def attach_overlay_controller(self, controller: Any) -> None:
+        self.overlay_controller = controller
+        self.overlay_state.native_overlay_supported = bool(
+            getattr(controller, "is_native_supported", False)
+        )
+        if controller is not None and hasattr(controller, "configure"):
+            controller.configure(
+                position=self.config.overlay.position,
+                compact=self.config.overlay.compact_mode,
+            )
+
+    def notify_overlay_user_hidden(self) -> None:
+        self.overlay_state.visible = False
+        sig = tuple(s.strip().lower() for s in self.overlay_state.offered if s.strip())
+        if sig:
+            self._overlay_dismissed_signature = sig
+        loop = getattr(self, "_main_loop", None)
+        if loop is not None and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self._broadcast_overlay_state(), loop)
+
+    def _sync_overlay_window(self) -> None:
+        self.overlay_state.auto_show_on_augment = self.config.overlay.auto_show_on_augment
+        self.overlay_state.auto_hide_after_pick = self.config.overlay.auto_hide_after_pick
+        self.overlay_state.auto_scan_ocr = self.config.overlay.auto_scan_ocr
+        self.overlay_state.position = self.config.overlay.position
+        self.overlay_state.opacity = self.config.overlay.opacity
+        self.overlay_state.compact_mode = self.config.overlay.compact_mode
+        ctrl = self.overlay_controller
+        if ctrl is None:
+            return
+        try:
+            ctrl.configure(
+                position=self.config.overlay.position,
+                compact=self.config.overlay.compact_mode,
+            )
+            if self.overlay_state.visible and self.config.overlay.enabled:
+                ctrl.show()
+            else:
+                ctrl.hide()
+        except Exception:
+            pass
+
+    async def _broadcast_overlay_state(self) -> None:
+        await self.ws_manager.broadcast(
+            "mayhem_overlay_state",
+            self.overlay_state.model_dump(mode="json"),
+        )
+
+    def _resolve_overlay_champion(self, explicit_champion: str = "") -> str:
+        if explicit_champion.strip():
+            return explicit_champion.strip()
+        if self.current_live_game.in_game and self.current_live_game.champion_name:
+            return self.current_live_game.champion_name
+        if self.overlay_state.champion_name:
+            return self.overlay_state.champion_name
+        return self.suggested_mayhem_champion()
+
+    async def _recompute_overlay_evaluation(self, force_refresh: bool = False) -> None:
+        champ_name = self._resolve_overlay_champion()
+        info = self.ddragon.get_by_name(champ_name) if champ_name else None
+        if not info:
+            self.overlay_state.evaluation = None
+            return
+        self.overlay_state.champion_name = info.name
+        self.overlay_state.champion_icon_url = info.icon_url
+
+        has_offered = any(s.strip() for s in self.overlay_state.offered)
+        if not has_offered:
+            self.overlay_state.evaluation = None
+            return
+
+        catalog, data_source = await self.opgg.get_champion_mayhem_augments(
+            champion_name=info.name,
+            champion_key=info.key,
+            champion_id=info.champion_id,
+            traits=list(info.traits),
+            damage_type=info.damage_type,
+            force_refresh=force_refresh,
+        )
+        live = self.current_live_game
+        same_live_champ = bool(
+            live.in_game and live.champion_name and live.champion_name.lower() == info.name.lower()
+        )
+        evaluation = evaluate_augment_offer(
+            champion_name=info.name,
+            catalog=catalog,
+            offered=self.overlay_state.offered,
+            data_source=data_source,
+            rarity=self.overlay_state.rarity,
+            refreshes_available=self.overlay_state.refreshes_available,
+            already_seen=self.overlay_state.already_seen,
+            command_line_headliner=self.overlay_state.command_line_headliner,
+            picked_augments=self.overlay_state.picked_augments,
+            player_level=live.level if same_live_champ else None,
+            game_time_seconds=live.game_time_seconds if same_live_champ else None,
+            items=list(live.items) if same_live_champ else None,
+            build_archetype=live.build_archetype if same_live_champ else "",
+            enemy_champions=list(live.enemy_champions) if same_live_champ else None,
+            enemy_tank_count=live.enemy_tank_count if same_live_champ else 0,
+            enemy_ranged_count=live.enemy_ranged_count if same_live_champ else 0,
+            enemy_assassin_dive_count=live.enemy_assassin_dive_count if same_live_champ else 0,
+            enemy_healer_count=live.enemy_healer_count if same_live_champ else 0,
+        )
+        self.overlay_state.evaluation = evaluation
+
+    async def reset_overlay_for_new_match(self) -> None:
+        self._ocr_candidate_slots = None
+        self._ocr_candidate_streak = 0
+        self._ocr_miss_streak = 0
+        self._overlay_dismissed_signature = None
+        self.overlay_state.visible = False
+        self.overlay_state.source = "idle"
+        self.overlay_state.offered = ["", "", ""]
+        self.overlay_state.rarity = "auto"
+        self.overlay_state.refreshes_available = [True, True, True]
+        self.overlay_state.picked_augments = []
+        self.overlay_state.already_seen = []
+        self.overlay_state.command_line_headliner = False
+        self.overlay_state.detection_confidence = 0.0
+        self.overlay_state.evaluation = None
+        self._sync_overlay_window()
+        await self._broadcast_overlay_state()
+
+    async def _process_ocr_scan_result(
+        self,
+        scan: ScreenScanResult,
+        *,
+        manual_trigger: bool = False,
+    ) -> MayhemOverlayState:
+        self.overlay_state.ocr_backend = scan.backend
+        self.overlay_state.last_scan_latency_ms = scan.latency_ms
+        self.overlay_state.last_scan_error = scan.error
+
+        if scan.screen_detected and any(s.strip() for s in scan.slots):
+            new_slots = [s.strip() for s in (scan.slots + ["", "", ""])[:3]]
+            new_sig = tuple(s.lower() for s in new_slots if s)
+            prev_slots = [s.strip() for s in (self.overlay_state.offered + ["", "", ""])[:3]]
+            prev_sig = tuple(s.lower() for s in prev_slots if s)
+            self._ocr_miss_streak = 0
+
+            if not manual_trigger:
+                cand_sig = tuple(s.lower() for s in (self._ocr_candidate_slots or []) if s)
+                if cand_sig == new_sig:
+                    self._ocr_candidate_streak += 1
+                else:
+                    self._ocr_candidate_slots = new_slots
+                    self._ocr_candidate_streak = 1
+                if self._ocr_candidate_streak < 2:
+                    return self.overlay_state
+            else:
+                self._ocr_candidate_slots = new_slots
+                self._ocr_candidate_streak = 2
+
+            if (
+                not manual_trigger
+                and new_sig == self._overlay_dismissed_signature
+                and self.overlay_state.source == "picked"
+            ):
+                return self.overlay_state
+
+            if (
+                not manual_trigger
+                and new_sig == prev_sig
+                and self.overlay_state.evaluation is not None
+            ):
+                would_show = bool(
+                    self.config.overlay.enabled
+                    and self.config.overlay.auto_show_on_augment
+                    and new_sig != self._overlay_dismissed_signature
+                )
+                if self.overlay_state.visible or not would_show:
+                    if scan.confidence > self.overlay_state.detection_confidence:
+                        self.overlay_state.detection_confidence = scan.confidence
+                    return self.overlay_state
+
+            # Distinguish a single/double-slot reroll from a brand-new augment round
+            same_indices = [
+                i for i in range(3)
+                if prev_slots[i] and new_slots[i] and prev_slots[i].lower() == new_slots[i].lower()
+            ]
+            changed_indices = [
+                i for i in range(3)
+                if prev_slots[i] and new_slots[i] and prev_slots[i].lower() != new_slots[i].lower()
+            ]
+            if new_sig != prev_sig:
+                if same_indices and changed_indices and self.overlay_state.source in {"auto_ocr", "manual"}:
+                    seen_lower = {x.lower() for x in self.overlay_state.already_seen}
+                    for i in changed_indices:
+                        old_name = prev_slots[i]
+                        if old_name and old_name.lower() not in seen_lower:
+                            self.overlay_state.already_seen.append(old_name)
+                            seen_lower.add(old_name.lower())
+                        self.overlay_state.refreshes_available[i] = False
+                elif not same_indices:
+                    self.overlay_state.refreshes_available = [True, True, True]
+                    self.overlay_state.rarity = scan.detected_rarity or "auto"
+                    self._overlay_dismissed_signature = None
+
+            self.overlay_state.offered = new_slots
+            if scan.detected_rarity in {"silver", "gold", "prismatic"}:
+                self.overlay_state.rarity = scan.detected_rarity
+            self.overlay_state.detection_confidence = scan.confidence
+            self.overlay_state.source = "auto_ocr"
+
+            if self.config.overlay.enabled:
+                if manual_trigger or (
+                    self.config.overlay.auto_show_on_augment
+                    and new_sig != self._overlay_dismissed_signature
+                ):
+                    self.overlay_state.visible = True
+
+            await self._recompute_overlay_evaluation()
+            self._sync_overlay_window()
+            await self._broadcast_overlay_state()
+            return self.overlay_state
+
+        self._ocr_candidate_slots = None
+        self._ocr_candidate_streak = 0
+        self._ocr_miss_streak += 1
+        if (
+            not manual_trigger
+            and self.overlay_state.visible
+            and self.overlay_state.source == "auto_ocr"
+            and self.config.overlay.auto_hide_after_pick
+            and self._ocr_miss_streak >= 2
+        ):
+            self.overlay_state.visible = False
+            self.overlay_state.source = "idle"
+            self._sync_overlay_window()
+            await self._broadcast_overlay_state()
+        return self.overlay_state
+
+    async def scan_mayhem_screen_once(self, *, manual_trigger: bool = True) -> MayhemOverlayState:
+        async with self._overlay_lock:
+            self.overlay_state.ocr_scanning = True
+            try:
+                champ_name = self._resolve_overlay_champion() or "Ahri"
+                info = self.ddragon.get_by_name(champ_name)
+                if info:
+                    catalog, _ = await self.opgg.get_champion_mayhem_augments(
+                        champion_name=info.name,
+                        champion_key=info.key,
+                        champion_id=info.champion_id,
+                        traits=list(info.traits),
+                        damage_type=info.damage_type,
+                    )
+                else:
+                    catalog, _ = await self.opgg.get_champion_mayhem_augments(
+                        champion_name="Ahri",
+                        champion_key="Ahri",
+                        champion_id=103,
+                        traits=["burst", "mage"],
+                        damage_type="AP",
+                    )
+                scan = await self.augment_scanner.scan_once(catalog)
+                return await self._process_ocr_scan_result(scan, manual_trigger=manual_trigger)
+            finally:
+                self.overlay_state.ocr_scanning = False
+
+    def _start_mayhem_ocr_loop(self) -> None:
+        if not self.augment_scanner.is_available:
+            return
+        if not (self.config.overlay.enabled and self.config.overlay.auto_scan_ocr):
+            return
+        if self._mayhem_ocr_task and not self._mayhem_ocr_task.done():
+            return
+
+        async def _ocr_loop() -> None:
+            try:
+                while (
+                    self.config.overlay.enabled
+                    and self.config.overlay.auto_scan_ocr
+                    and (
+                        self.current_live_game.in_game
+                        or self.current_draft.gameflow_phase in {"InProgress", "Reconnect"}
+                    )
+                ):
+                    if self.current_live_game.is_mayhem or self.current_live_game.normalized_mode == "aram_mayhem" or self.current_draft.game_mode == "aram_mayhem":
+                        await self.scan_mayhem_screen_once(manual_trigger=False)
+                        delay = 0.9 if (self.current_live_game.can_select_augment_now or self.overlay_state.visible) else 2.2
+                    else:
+                        delay = 2.5
+                    await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("Mayhem OCR background loop stopped: %s", exc)
+
+        self._mayhem_ocr_task = asyncio.create_task(_ocr_loop(), name="draftsage-mayhem-ocr")
+
+    def _stop_mayhem_ocr_loop(self) -> None:
+        if self._mayhem_ocr_task and not self._mayhem_ocr_task.done():
+            self._mayhem_ocr_task.cancel()
+        self._mayhem_ocr_task = None
+
+    async def apply_overlay_action(self, req: MayhemOverlayActionRequest) -> MayhemOverlayState:
+        async with self._overlay_lock:
+            action = req.action
+            if req.champion_name is not None:
+                info = self.ddragon.get_by_name(req.champion_name)
+                if info:
+                    self.overlay_state.champion_name = info.name
+                    self.overlay_state.champion_icon_url = info.icon_url
+
+            if req.command_line_headliner is not None:
+                self.overlay_state.command_line_headliner = req.command_line_headliner
+
+            if action == "pick_slot":
+                idx = req.slot_index if req.slot_index is not None else -1
+                old_sig = tuple(s.strip().lower() for s in self.overlay_state.offered if s.strip())
+                picked_name = req.augment_name.strip()
+                if not picked_name and 0 <= idx < len(self.overlay_state.offered):
+                    picked_name = self.overlay_state.offered[idx].strip()
+                if picked_name:
+                    picked_lower = {x.lower() for x in self.overlay_state.picked_augments}
+                    if picked_name.lower() not in picked_lower:
+                        self.overlay_state.picked_augments = [
+                            *self.overlay_state.picked_augments,
+                            picked_name,
+                        ][:4]
+                seen_lower = {x.lower() for x in self.overlay_state.already_seen}
+                for s in self.overlay_state.offered:
+                    if s.strip() and s.strip().lower() != picked_name.lower() and s.strip().lower() not in seen_lower:
+                        self.overlay_state.already_seen.append(s.strip())
+                        seen_lower.add(s.strip().lower())
+                self.overlay_state.offered = ["", "", ""]
+                self.overlay_state.refreshes_available = [True, True, True]
+                self.overlay_state.evaluation = None
+                self.overlay_state.source = "picked"
+                self._overlay_dismissed_signature = old_sig if old_sig else None
+                if self.config.overlay.auto_hide_after_pick:
+                    self.overlay_state.visible = False
+            elif action == "refresh_slot":
+                idx = req.slot_index if req.slot_index is not None else -1
+                if 0 <= idx <= 2:
+                    old_name = self.overlay_state.offered[idx].strip()
+                    if old_name and old_name.lower() not in {x.lower() for x in self.overlay_state.already_seen}:
+                        self.overlay_state.already_seen.append(old_name)
+                    if req.augment_name.strip():
+                        self.overlay_state.offered[idx] = req.augment_name.strip()
+                    if req.refreshes_available is not None and len(req.refreshes_available) == 3:
+                        self.overlay_state.refreshes_available = list(req.refreshes_available)
+                    else:
+                        self.overlay_state.refreshes_available[idx] = False
+                    await self._recompute_overlay_evaluation()
+            elif action == "set_slots":
+                if req.offered is not None:
+                    self.overlay_state.offered = [s.strip() for s in (list(req.offered) + ["", "", ""])[:3]]
+                    self._overlay_dismissed_signature = None
+                if req.rarity is not None:
+                    self.overlay_state.rarity = req.rarity
+                if req.refreshes_available is not None and len(req.refreshes_available) == 3:
+                    self.overlay_state.refreshes_available = list(req.refreshes_available)
+                if req.picked_augments is not None:
+                    self.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
+                if self.overlay_state.source in {"idle", "picked"}:
+                    self.overlay_state.source = "manual"
+                await self._recompute_overlay_evaluation()
+            elif action == "set_picked":
+                if req.picked_augments is not None:
+                    self.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
+                await self._recompute_overlay_evaluation()
+            elif action == "clear_offer":
+                self.overlay_state.offered = ["", "", ""]
+                self.overlay_state.refreshes_available = [True, True, True]
+                self.overlay_state.evaluation = None
+                self.overlay_state.source = "idle"
+            elif action == "reset_match":
+                await self.reset_overlay_for_new_match()
+                return self.overlay_state
+            elif action == "toggle_compact":
+                self.config.overlay.compact_mode = not self.config.overlay.compact_mode
+                self.overlay_state.compact_mode = self.config.overlay.compact_mode
+                try:
+                    save_config(self.config)
+                except OSError:
+                    pass
+
+            self._sync_overlay_window()
+            await self._broadcast_overlay_state()
+            return self.overlay_state
+
     async def shutdown(self) -> None:
         self._cancel_background_llm()
         self._stop_live_game_monitor()
+        self._stop_mayhem_ocr_loop()
+        if self.overlay_controller is not None:
+            try:
+                self.overlay_controller.destroy()
+            except Exception:
+                pass
         for task in (
             getattr(self, "_prewarm_task", None),
             getattr(self, "_mayhem_prewarm_task", None),
             getattr(self, "_matchup_prewarm_task", None),
+            getattr(self, "_llm_prewarm_task", None),
+            getattr(self, "_llm_stop_task", None),
+            getattr(self, "_mayhem_ocr_task", None),
         ):
             if task and not task.done():
                 task.cancel()
+        try:
+            await self.router.stop_warm_workers()
+        except Exception:
+            pass
+        await self.augment_scanner.aclose()
         await self.lcu_watcher.stop()
         await self.updater.aclose()
         await self.live_game.aclose()
@@ -482,6 +993,8 @@ class AppStateContainer:
                 (self.current_draft.source == "lcu" and self.current_draft.gameflow_phase != "ChampSelect")
                 or not self.current_draft.is_my_turn
             ):
+                if gen == self._rec_generation and self.latest_recommendation is not None:
+                    self.latest_recommendation.is_preliminary = False
                 return
             # Re-sanitize against any simultaneous teammate bans/picks that landed while LLM was running
             ai_rec = await self.agent.sanitize_live_unavailable(
@@ -500,7 +1013,16 @@ class AppStateContainer:
         except Exception as exc:
             logger.warning("Background LLM refinement failed (%s); keeping instant non-LLM recommendation.", exc)
             if gen == self._rec_generation:
+                if self.latest_recommendation is not None:
+                    self.latest_recommendation.is_preliminary = False
                 await self.ws_manager.broadcast("ai_refinement_stopped", {"reason": str(exc)})
+                try:
+                    statuses = await self.router.get_provider_statuses()
+                    await self.ws_manager.broadcast(
+                        "provider_status", [s.model_dump(mode="json") for s in statuses]
+                    )
+                except Exception:
+                    pass
 
     async def push_instant_then_background_llm(
         self,
@@ -560,6 +1082,7 @@ class AppStateContainer:
             prewarm = getattr(self, "_prewarm_task", None)
             if not prewarm or prewarm.done():
                 self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
+            self._schedule_llm_prewarm()
 
         # Clear stale recommendations when exiting Champ Select (e.g., dodge -> Lobby or start -> InProgress)
         if not entering_champ_select and self.latest_recommendation is not None:
@@ -578,14 +1101,26 @@ class AppStateContainer:
 
         if draft.gameflow_phase in {"InProgress", "Reconnect"}:
             self._start_live_game_monitor()
+            if (draft.game_mode == "aram_mayhem" or self.last_locked_mode == "aram_mayhem") and self.config.overlay.enabled and self.config.overlay.auto_scan_ocr:
+                self._start_mayhem_ocr_loop()
         else:
             self._stop_live_game_monitor()
+            self._stop_mayhem_ocr_loop()
             if self.current_live_game.in_game:
                 self.current_live_game = LiveGameState()
                 await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
+            if self.overlay_state.visible or self.overlay_state.picked_augments or any(self.overlay_state.offered):
+                await self.reset_overlay_for_new_match()
 
         if not entering_champ_select:
             self._last_matchup_prewarm_key = ""
+            if draft.gameflow_phase not in {"ReadyCheck", "ChampSelect"}:
+                stop_task = getattr(self, "_llm_stop_task", None)
+                if not stop_task or stop_task.done():
+                    self._llm_stop_task = asyncio.create_task(
+                        self.router.stop_warm_workers(),
+                        name="draftsage-llm-stop",
+                    )
             if not self.is_match_busy():
                 await self.updater.on_match_idle()
             return
@@ -613,6 +1148,12 @@ class AppStateContainer:
                 for s in (*draft.my_team, *draft.their_team)
                 if s.champion_name and not (s.is_self and not s.locked_in)
             }
+            if self.latest_recommendation.turn_type == "ban":
+                live_unavail |= {
+                    s.intent_champion_name.lower()
+                    for s in draft.my_team
+                    if s.intent_champion_name
+                }
             if live_unavail and any(
                 r.champion_name.lower() in live_unavail
                 for r in self.latest_recommendation.recommendations
@@ -718,6 +1259,7 @@ class ConfigUpdateRequest(BaseModel):
     llm: dict[str, Any] | None = None
     notifications: dict[str, Any] | None = None
     updates: dict[str, Any] | None = None
+    overlay: dict[str, Any] | None = None
     secrets: dict[str, str] | None = None
     persist: bool = True
     persist_secrets: bool = True
@@ -788,6 +1330,12 @@ class MayhemEvaluateRequest(BaseModel):
     already_seen: list[str] = Field(default_factory=list)
     command_line_headliner: bool = False
     force_refresh: bool = False
+    picked_augments: list[str] | None = None
+    player_level: int | None = None
+    game_time_seconds: float | None = None
+    items: list[str] = Field(default_factory=list)
+    build_archetype: str = ""
+    enemy_champions: list[str] = Field(default_factory=list)
 
 
 def create_app(
@@ -913,6 +1461,7 @@ def create_app(
             "player_profile": state.current_profile.model_dump(mode="json") if state.current_profile else None,
             "draft_state": state.current_draft.model_dump(mode="json"),
             "live_game": state.current_live_game.model_dump(mode="json"),
+            "overlay_state": state.overlay_state.model_dump(mode="json"),
             "suggested_mayhem_champion": state.suggested_mayhem_champion(),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
             if state.latest_recommendation
@@ -936,7 +1485,7 @@ def create_app(
         prev_openai_sig = (prev_openai.base_url, prev_openai.model) if prev_openai else ("", "")
 
         merged = state.config.model_dump(mode="json")
-        for section in ("riot", "opgg", "lcu", "llm", "notifications", "updates"):
+        for section in ("riot", "opgg", "lcu", "llm", "notifications", "updates", "overlay"):
             patch = getattr(req, section)
             if isinstance(patch, dict):
                 if section == "llm" and "providers" in patch and isinstance(patch["providers"], dict):
@@ -950,6 +1499,25 @@ def create_app(
         state.config = AppConfig.model_validate(merged)
         state.config.riot.region = state.config.riot.resolved_region()
         state.updater.config = state.config.updates
+        if not state.config.overlay.enabled:
+            state.overlay_state.visible = False
+        state._sync_overlay_window()
+        if (
+            state.config.overlay.enabled
+            and state.config.overlay.auto_scan_ocr
+            and (
+                state.current_live_game.is_mayhem
+                or state.current_live_game.normalized_mode == "aram_mayhem"
+                or state.current_draft.game_mode == "aram_mayhem"
+            )
+            and (
+                state.current_live_game.in_game
+                or state.current_draft.gameflow_phase in {"InProgress", "Reconnect"}
+            )
+        ):
+            state._start_mayhem_ocr_loop()
+        else:
+            state._stop_mayhem_ocr_loop()
         if state.start_lcu and state.config.updates.enabled:
             state.updater.start_background_loop(initial_delay_seconds=1.0)
 
@@ -1008,6 +1576,7 @@ def create_app(
         await state.ws_manager.broadcast(
             "provider_status", [s.model_dump(mode="json") for s in statuses]
         )
+        await state._broadcast_overlay_state()
         return {
             "config": state.config.model_dump(mode="json"),
             "secrets_status": state.secrets.status_summary(),
@@ -1149,6 +1718,10 @@ def create_app(
             draft.game_mode = "draft"
             draft.bench_enabled = False
             draft.bench_champions = []
+        elif draft.game_mode == "draft":
+            state.lcu_watcher.set_manual_role_override(
+                norm, base_lcu_role=state.current_draft.local_role
+            )
         state.lcu_watcher.default_role = norm
         for slot in draft.my_team:
             if slot.is_self:
@@ -1168,6 +1741,8 @@ def create_app(
             (draft.source == "simulator" and draft.is_my_turn)
             or (draft.gameflow_phase == "ChampSelect" and draft.is_my_turn)
         )
+        if draft.source == "lcu" and req.auto_recommend and in_active_turn:
+            state.lcu_watcher._last_turn_key = _compute_auto_push_turn_key(draft)
         await state._handle_draft_update(draft, auto_push=(req.auto_recommend and in_active_turn))
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),
@@ -1600,6 +2175,40 @@ def create_app(
             damage_type=info.damage_type,
             force_refresh=req.force_refresh,
         )
+        live = state.current_live_game
+        same_live_champ = bool(
+            live.in_game and live.champion_name and live.champion_name.lower() == info.name.lower()
+        )
+        eff_level = req.player_level if req.player_level is not None else (live.level if same_live_champ else None)
+        eff_time = req.game_time_seconds if req.game_time_seconds is not None else (live.game_time_seconds if same_live_champ else None)
+        eff_items = req.items if req.items else (list(live.items) if same_live_champ else [])
+        eff_arch = req.build_archetype or (live.build_archetype if same_live_champ else "")
+        eff_enemies = req.enemy_champions if req.enemy_champions else (list(live.enemy_champions) if same_live_champ else [])
+
+        if same_live_champ and not req.enemy_champions:
+            e_tanks = live.enemy_tank_count
+            e_ranged = live.enemy_ranged_count
+            e_dive = live.enemy_assassin_dive_count
+            e_healers = live.enemy_healer_count
+        else:
+            e_tanks = 0
+            e_ranged = 0
+            e_dive = 0
+            e_healers = 0
+            for ename in eff_enemies:
+                eci = state.ddragon.get_by_name(ename)
+                if not eci:
+                    continue
+                et = set(eci.traits)
+                if "frontline" in et:
+                    e_tanks += 1
+                if "poke" in et or "marksman" in et:
+                    e_ranged += 1
+                if "assassin" in et or "engage" in et:
+                    e_dive += 1
+                if "enchanter" in et:
+                    e_healers += 1
+
         evaluation = evaluate_augment_offer(
             champion_name=info.name,
             catalog=catalog,
@@ -1609,8 +2218,90 @@ def create_app(
             refreshes_available=req.refreshes_available,
             already_seen=req.already_seen,
             command_line_headliner=req.command_line_headliner,
+            picked_augments=req.picked_augments or [],
+            player_level=eff_level,
+            game_time_seconds=eff_time,
+            items=eff_items,
+            build_archetype=eff_arch,
+            enemy_champions=eff_enemies,
+            enemy_tank_count=e_tanks,
+            enemy_ranged_count=e_ranged,
+            enemy_assassin_dive_count=e_dive,
+            enemy_healer_count=e_healers,
         )
+
+        # Keep live overlay HUD in sync whenever user evaluates manually
+        async with state._overlay_lock:
+            state.overlay_state.champion_name = info.name
+            state.overlay_state.champion_icon_url = info.icon_url
+            state.overlay_state.offered = [s.strip() for s in (list(req.offered) + ["", "", ""])[:3]]
+            state.overlay_state.rarity = req.rarity
+            if req.refreshes_available is not None and len(req.refreshes_available) == 3:
+                state.overlay_state.refreshes_available = list(req.refreshes_available)
+            if req.picked_augments is not None:
+                state.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
+            if req.already_seen:
+                state.overlay_state.already_seen = [x.strip() for x in req.already_seen if x.strip()]
+            state.overlay_state.command_line_headliner = req.command_line_headliner
+            if state.overlay_state.source in {"idle", "picked"}:
+                state.overlay_state.source = "manual"
+            state.overlay_state.evaluation = evaluation
+            await state._broadcast_overlay_state()
+
         return evaluation.model_dump(mode="json")
+
+    @app.get("/api/overlay/state")
+    async def get_overlay_state() -> dict[str, Any]:
+        return state.overlay_state.model_dump(mode="json")
+
+    @app.post("/api/overlay/show")
+    async def show_overlay() -> dict[str, Any]:
+        async with state._overlay_lock:
+            state.overlay_state.visible = True
+            state._overlay_dismissed_signature = None
+            if state.overlay_state.evaluation is None and any(s.strip() for s in state.overlay_state.offered):
+                await state._recompute_overlay_evaluation()
+            state._sync_overlay_window()
+            await state._broadcast_overlay_state()
+            return state.overlay_state.model_dump(mode="json")
+
+    @app.post("/api/overlay/hide")
+    async def hide_overlay() -> dict[str, Any]:
+        async with state._overlay_lock:
+            state.overlay_state.visible = False
+            sig = tuple(s.strip().lower() for s in state.overlay_state.offered if s.strip())
+            if sig:
+                state._overlay_dismissed_signature = sig
+            state._sync_overlay_window()
+            await state._broadcast_overlay_state()
+            return state.overlay_state.model_dump(mode="json")
+
+    @app.post("/api/overlay/toggle")
+    async def toggle_overlay() -> dict[str, Any]:
+        async with state._overlay_lock:
+            next_vis = not state.overlay_state.visible
+            state.overlay_state.visible = next_vis
+            if not next_vis:
+                sig = tuple(s.strip().lower() for s in state.overlay_state.offered if s.strip())
+                if sig:
+                    state._overlay_dismissed_signature = sig
+            else:
+                state._overlay_dismissed_signature = None
+                if state.overlay_state.evaluation is None and any(s.strip() for s in state.overlay_state.offered):
+                    await state._recompute_overlay_evaluation()
+            state._sync_overlay_window()
+            await state._broadcast_overlay_state()
+            return state.overlay_state.model_dump(mode="json")
+
+    @app.post("/api/overlay/scan")
+    async def scan_overlay_screen() -> dict[str, Any]:
+        updated = await state.scan_mayhem_screen_once(manual_trigger=True)
+        return updated.model_dump(mode="json")
+
+    @app.post("/api/overlay/action")
+    async def handle_overlay_action(req: MayhemOverlayActionRequest) -> dict[str, Any]:
+        updated = await state.apply_overlay_action(req)
+        return updated.model_dump(mode="json")
 
     @app.get("/api/compliance/report")
     async def compliance_report() -> dict[str, Any]:
@@ -1635,6 +2326,16 @@ def create_app(
             if state.current_live_game.in_game:
                 await websocket.send_json(
                     {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                )
+            if (
+                state.overlay_state.visible
+                or state.overlay_state.evaluation is not None
+                or state.overlay_state.picked_augments
+                or any(s.strip() for s in state.overlay_state.offered)
+                or state.overlay_state.source != "idle"
+            ):
+                await websocket.send_json(
+                    {"type": "mayhem_overlay_state", "payload": state.overlay_state.model_dump(mode="json")}
                 )
             if state.latest_recommendation:
                 await websocket.send_json(

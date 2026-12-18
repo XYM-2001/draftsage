@@ -28,7 +28,6 @@ from draftsage.llm.schemas import (
 from draftsage.services.ddragon import DataDragonService
 from draftsage.services.draft_simulator import DraftSimulator
 from draftsage.services.lcu_watcher import (
-    LcuWatcher,
     _compute_auto_push_turn_key,
     parse_champ_select_session,
 )

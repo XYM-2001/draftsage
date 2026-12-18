@@ -12,6 +12,7 @@ import {
   Crosshair,
   Download,
   ExternalLink,
+  Eye,
   Keyboard,
   RefreshCw,
   Settings,
@@ -61,6 +62,7 @@ import type {
   DraftState,
   FailoverEvent,
   LiveGameState,
+  MayhemOverlayState,
   OpggMetaResponse,
   PlayerProfile,
   ProviderHealth,
@@ -197,6 +199,7 @@ export default function App() {
   // Clean production views: Live Draft | OP.GG Meta | In-Game Augments
   const [appView, setAppView] = useState<AppView>("draft");
   const [liveGame, setLiveGame] = useState<LiveGameState | null>(null);
+  const [overlayState, setOverlayState] = useState<MayhemOverlayState | null>(null);
   const [suggestedMayhemChamp, setSuggestedMayhemChamp] = useState<string>("Jinx");
   const [centerTab, setCenterTab] = useState<"advice" | "opgg_meta">("advice");
   const [metaMode, setMetaMode] = useState<MetaMode>("draft");
@@ -216,6 +219,7 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
   const [refiningAi, setRefiningAi] = useState(false);
+  const [refiningSeconds, setRefiningSeconds] = useState(0);
   const [aiPushNotice, setAiPushNotice] = useState<AiPushNotice | null>(null);
   const [aiFlashActive, setAiFlashActive] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
@@ -230,10 +234,12 @@ export default function App() {
   const [loadingCompliance, setLoadingCompliance] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [switchingRole, setSwitchingRole] = useState(false);
 
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
   const lastChimeKeyRef = useRef<string>("");
+  const lastTurnIdRef = useRef<string>("");
   const lastAiNotifiedAtRef = useRef<number>(0);
   const lastAutoOpenedMatchRef = useRef<string>("");
   const lastUnlockedSlotsRef = useRef<number>(0);
@@ -257,6 +263,21 @@ export default function App() {
       if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const resetTimer = window.setTimeout(() => setRefiningSeconds(0), 0);
+    if (!refiningAi) {
+      return () => window.clearTimeout(resetTimer);
+    }
+    const startedAt = Date.now();
+    const interval = window.setInterval(() => {
+      setRefiningSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => {
+      window.clearTimeout(resetTimer);
+      window.clearInterval(interval);
+    };
+  }, [refiningAi, recommendation?.generated_at]);
 
   const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -393,6 +414,9 @@ export default function App() {
             setAppView("mayhem_ingame");
           }
         }
+        if (data.overlay_state) {
+          setOverlayState(data.overlay_state);
+        }
         if (data.suggested_mayhem_champion) {
           setSuggestedMayhemChamp(data.suggested_mayhem_champion);
         }
@@ -410,6 +434,7 @@ export default function App() {
             lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
           }
           setRecommendation(data.latest_recommendation);
+          setRefiningAi(Boolean(data.latest_recommendation.is_preliminary));
         } else if (
           data.draft_state.is_my_turn &&
           (data.draft_state.turn_action_type === "ban" || data.draft_state.turn_action_type === "pick")
@@ -417,7 +442,10 @@ export default function App() {
           setLoadingRec(true);
           try {
             const rec = await api.recommend();
-            if (mounted) setRecommendation(rec);
+            if (mounted) {
+              setRecommendation(rec);
+              setRefiningAi(Boolean(rec.is_preliminary));
+            }
           } finally {
             if (mounted) setLoadingRec(false);
           }
@@ -591,6 +619,10 @@ export default function App() {
               }
               break;
             }
+            case "mayhem_overlay_state": {
+              setOverlayState(msg.payload as MayhemOverlayState);
+              break;
+            }
             case "recommendation_loading":
               setRefiningAi(true);
               setRecommendation((prev) => {
@@ -599,9 +631,12 @@ export default function App() {
               });
               break;
             case "recommendation_cleared":
+              lastTurnIdRef.current = "";
               setRecommendation(null);
               setLoadingRec(false);
               setRefiningAi(false);
+              setExpandedCards({});
+              setRecFilter("all");
               clearAiPushNotice();
               lastChimeKeyRef.current = "";
               break;
@@ -613,22 +648,34 @@ export default function App() {
               pushToast(detail, "warn");
               break;
             }
-            case "ai_refinement_stopped":
+            case "ai_refinement_stopped": {
               setLoadingRec(false);
               setRefiningAi(false);
+              const stopReason = String(
+                (msg.payload as { reason?: string } | undefined)?.reason || ""
+              );
+              if (stopReason && stopReason !== "superseded") {
+                pushToast(`AI background skipped: ${stopReason.slice(0, 120)}`, "warn");
+              }
               break;
+            }
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
               const isPrelim = Boolean(rec.is_preliminary);
               const isAgenticAi = isAgenticRecommendation(rec);
+              const turnKey = `${rec.game_mode}:${rec.turn_type}:${rec.role}`;
+              const isSameTurn = lastTurnIdRef.current === turnKey;
+              lastTurnIdRef.current = turnKey;
               setRecommendation(rec);
               setLoadingRec(false);
               setRefiningAi(isPrelim);
               setErrorMsg("");
+              if (!isSameTurn) {
+                setExpandedCards({});
+                setRecFilter("all");
+              }
               if (isPrelim) {
                 clearAiPushNotice();
-              } else {
-                setExpandedCards({});
               }
               if (isAgenticAi) {
                 if (rec.generated_at !== lastAiNotifiedAtRef.current) {
@@ -653,6 +700,15 @@ export default function App() {
               ) {
                 setFailoverAlert(evt);
                 pushToast(`LLM Failover: ${evt.from_provider} → ${evt.to_provider}`, "warn");
+              } else if (
+                evt.from_provider !== "statistical_fallback" &&
+                evt.to_provider === "statistical_fallback"
+              ) {
+                const detail = evt.detail || evt.reason || "unavailable";
+                pushToast(
+                  `${formatProviderLabel(evt.from_provider)} fallback → Statistical (${detail.slice(0, 100)})`,
+                  "warn"
+                );
               }
               break;
             }
@@ -693,10 +749,19 @@ export default function App() {
   const applyRestRecommendation = useCallback(
     (rec: DraftRecommendationResponse | null) => {
       if (!rec) {
+        lastTurnIdRef.current = "";
         clearAiPushNotice();
         setRecommendation(null);
         setRefiningAi(false);
+        setExpandedCards({});
+        setRecFilter("all");
         return;
+      }
+      const turnKey = `${rec.game_mode}:${rec.turn_type}:${rec.role}`;
+      if (lastTurnIdRef.current !== turnKey) {
+        lastTurnIdRef.current = turnKey;
+        setExpandedCards({});
+        setRecFilter("all");
       }
       if (rec.is_preliminary) {
         clearAiPushNotice();
@@ -705,6 +770,9 @@ export default function App() {
         triggerAgenticAiNotice(rec);
       }
       setRecommendation((prev) => {
+        if (prev && prev.generated_at > rec.generated_at) {
+          return prev;
+        }
         // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
         if (
           prev &&
@@ -740,6 +808,29 @@ export default function App() {
       }
     },
     [applyRestRecommendation, pushToast]
+  );
+
+  const handleInlineRoleSwitch = useCallback(
+    async (nextRole: RoleName) => {
+      if (switchingRole) return;
+      setSwitchingRole(true);
+      const reqId = ++navReqIdRef.current;
+      try {
+        const autoRec = Boolean(draft?.is_my_turn);
+        const res = await api.switchRole(nextRole, autoRec);
+        if (reqId !== navReqIdRef.current) return;
+        setDraft(res.draft_state);
+        applyRestRecommendation(res.latest_recommendation);
+        pushToast(`Switched lane focus to ${nextRole}`, "info");
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        const msg = err instanceof Error ? err.message : "Failed to switch lane role.";
+        pushToast(msg, "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) setSwitchingRole(false);
+      }
+    },
+    [switchingRole, draft, applyRestRecommendation, pushToast]
   );
 
   const handleSyncLiveClient = useCallback(async () => {
@@ -916,11 +1007,27 @@ export default function App() {
 
   const filteredRecommendations = useMemo(() => {
     const recs = recommendation?.recommendations ?? [];
+    const isBanTurn = recommendation?.turn_type === "ban";
     if (recFilter === "all") return recs;
     if (recFilter === "winrate") {
       return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate || a.rank - b.rank);
     }
     if (recFilter === "comfort") {
+      if (isBanTurn) {
+        const protectScore = (r: (typeof recs)[number]) => {
+          const badges = r.signal_badges ?? [];
+          const notes = r.counter_notes.join(" ").toLowerCase();
+          let sc = 0;
+          if (badges.some((b) => b.includes("Hover Counter"))) sc += 40;
+          if (badges.some((b) => b.includes("Ally Shield"))) sc += 30;
+          if (badges.some((b) => b.includes("Pool Shield"))) sc += 20;
+          if (badges.some((b) => b.includes("Comp Threat") || b.includes("B1 Power Ban") || b.includes("Flex Threat"))) sc += 15;
+          if (notes.includes("hover")) sc += 20;
+          if (notes.includes("ally")) sc += 12;
+          return sc;
+        };
+        return [...recs].sort((a, b) => protectScore(b) - protectScore(a) || a.rank - b.rank);
+      }
       return [...recs].sort((a, b) => {
         const aHas = a.personal_games > 0 || a.mastery_points >= 50_000 ? 1 : 0;
         const bHas = b.personal_games > 0 || b.mastery_points >= 50_000 ? 1 : 0;
@@ -941,10 +1048,31 @@ export default function App() {
         const notesText = r.synergy_notes.join(" ").toLowerCase();
         let sc = 0;
         if (badges.some((b) => b.includes("Duo") && !b.startsWith("⚠"))) sc += 30;
-        if (badges.some((b) => b.includes("Balance") || b.includes("Frontline") || b.includes("Engage"))) sc += 15;
+        if (badges.some((b) => /Mid\+Jgl|Top\+Jgl|Wombo/i.test(b))) sc += 26;
+        if (
+          badges.some((b) =>
+            /Balance|Frontline|Engage|Hard CC|Blind-Safe|Tempo|Combo Deny|Comp Threat|Win-Con Fit|Gank Synergy|Flex Blind|Gank-Safe/i.test(
+              b
+            )
+          )
+        ) {
+          sc += 16;
+        }
         if (badges.some((b) => b.includes("Weak Duo"))) sc -= 25;
-        if (r.tag.toLowerCase().includes("synergy") || r.tag.toLowerCase().includes("comp")) sc += 12;
-        if (notesText.includes("bot+sup") || notesText.includes("duo wr")) sc += 10;
+        if (
+          r.tag.toLowerCase().includes("synergy") ||
+          r.tag.toLowerCase().includes("comp") ||
+          r.tag.toLowerCase().includes("combo")
+        ) {
+          sc += 12;
+        }
+        if (
+          notesText.includes("bot+sup") ||
+          notesText.includes("duo wr") ||
+          notesText.includes("denies")
+        ) {
+          sc += 10;
+        }
         return sc;
       };
       return [...recs].sort((a, b) => synScore(b) - synScore(a) || a.rank - b.rank);
@@ -1245,6 +1373,35 @@ export default function App() {
             <Sparkles size={13} />
             In-Game Augments
           </button>
+
+          {(appView === "mayhem_ingame" || liveGame?.is_mayhem || overlayState?.visible) && (
+            <button
+              id="nav-hud-toggle-btn"
+              type="button"
+              className={`mode-nav-btn ${
+                overlayState?.visible ? "mode-nav-btn--active mode-nav-btn--live" : ""
+              }`}
+              onClick={() => {
+                void api
+                  .toggleOverlay()
+                  .then((next) => {
+                    setOverlayState(next);
+                    if (next.visible && !next.native_overlay_supported) {
+                      window.open(
+                        "/?mode=overlay",
+                        "draftsage_augment_hud",
+                        "width=860,height=320,menubar=no,toolbar=no,location=no,status=no"
+                      );
+                    }
+                  })
+                  .catch(() => {});
+              }}
+              title="Toggle embedded in-game Augment HUD overlay"
+            >
+              <Eye size={13} />
+              {overlayState?.visible ? "HUD On" : "HUD"}
+            </button>
+          )}
         </nav>
 
         <div className="header-controls">
@@ -1462,6 +1619,10 @@ export default function App() {
               championCatalog={championCatalog}
               onLiveGameUpdate={setLiveGame}
               onToast={pushToast}
+              overlayState={overlayState}
+              onOverlayStateChange={setOverlayState}
+              overlayConfig={config?.overlay}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           </Suspense>
         </main>
@@ -1768,8 +1929,29 @@ export default function App() {
                       <span className={`mode-badge ${isMayhemMode ? "mode-badge--mayhem" : "mode-badge--aram"}`}>
                         {isMayhemMode ? "ARAM: MAYHEM · AUGMENTS" : "ARAM · HOWLING ABYSS"}
                       </span>
+                    ) : draft ? (
+                      <select
+                        className="inline-role-select"
+                        aria-label="Active lane role"
+                        value={(draft.local_role || "MIDDLE").toUpperCase()}
+                        disabled={switchingRole}
+                        onChange={(e) => void handleInlineRoleSwitch(e.target.value as RoleName)}
+                        title="Switch analyzed lane role (persists across live polling)"
+                      >
+                        {META_ROLES.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.id === "MIDDLE"
+                              ? "MID LANE"
+                              : r.id === "UTILITY"
+                              ? "SUP LANE"
+                              : r.id === "BOTTOM"
+                              ? "BOT LANE"
+                              : `${r.id} LANE`}
+                          </option>
+                        ))}
+                      </select>
                     ) : (
-                      <span>{draft?.local_role || "MIDDLE"} LANE</span>
+                      <span>MIDDLE LANE</span>
                     )}
                     <span>·</span>
                     <span>
@@ -1932,14 +2114,29 @@ export default function App() {
                           gap: 6,
                         }}
                       >
-                        <Zap size={11} /> Instant (Non-LLM) · AI running in background...
+                        <Zap size={11} />{" "}
+                        {refiningSeconds > 0
+                          ? `Instant (Non-LLM) · AI running in background (${refiningSeconds}s)...`
+                          : "Instant (Non-LLM) · AI running in background..."}
                       </span>
                     ) : (
                       <>
                         <span className="meta-pill meta-pill--emerald">
                           OP.GG: {recommendation.opgg_ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}
                         </span>
-                        <span className="meta-pill meta-pill--gold">
+                        <span
+                          className="meta-pill meta-pill--gold"
+                          title={
+                            recommendation.failover_events && recommendation.failover_events.length > 0
+                              ? recommendation.failover_events
+                                  .map(
+                                    (f) =>
+                                      `${formatProviderLabel(f.from_provider)} → ${formatProviderLabel(f.to_provider)}: ${f.detail || f.reason}`
+                                  )
+                                  .join(" | ")
+                              : undefined
+                          }
+                        >
                           {recommendation.provider_used === "instant_opgg_engine"
                             ? "Instant (Non-LLM)"
                             : formatProviderLabel(recommendation.provider_used)}
@@ -2027,9 +2224,9 @@ export default function App() {
                         </p>
 
                         {recommendation.team_comp_gap && (() => {
-                          const isCriticalCompGap =
-                            recommendation.team_comp_gap.toUpperCase().includes("CRITICAL") ||
-                            draft?.team_comp.damage_skew_severity === "critical";
+                          const isCriticalCompGap = recommendation.team_comp_gap
+                            .toUpperCase()
+                            .includes("CRITICAL");
                           return (
                             <div
                               id="team-comp-gap-banner"
@@ -2054,7 +2251,11 @@ export default function App() {
                           (laneRead.enemy_lane_opponent ||
                             (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ||
                             laneRead.ally_lane_partner ||
-                            laneRead.enemy_lane_partner) && (() => {
+                            laneRead.enemy_lane_partner ||
+                            laneRead.pick_position_mode ||
+                            laneRead.self_intent_champion ||
+                            laneRead.ally_comp_archetype ||
+                            laneRead.enemy_comp_archetype) && (() => {
                             const shortRole = (r?: string) =>
                               ({
                                 TOP: "TOP",
@@ -2068,6 +2269,55 @@ export default function App() {
                               <div id="lane-matchup-read" className="lane-read-banner">
                                 <Crosshair size={13} className="lane-read-icon" />
                                 <div className="lane-read-chips">
+                                  {laneRead.pick_position_mode && (
+                                    <span
+                                      className={`lane-read-chip ${
+                                        laneRead.pick_position_mode === "blind_pick"
+                                          ? "lane-read-chip--blind"
+                                          : "lane-read-chip--counter"
+                                      }`}
+                                      title="Pick-order context for Summoner's Rift Solo Queue"
+                                    >
+                                      {laneRead.pick_position_mode === "blind_pick"
+                                        ? "Pick Order: Blind Pick"
+                                        : laneRead.pick_position_mode === "last_pick"
+                                        ? "Pick Order: Last Pick"
+                                        : laneRead.pick_position_mode === "counter_pick"
+                                        ? "Pick Order: Counter Pick"
+                                        : `Pick Order: ${laneRead.pick_position_mode}`}
+                                    </span>
+                                  )}
+
+                                  {laneRead.self_intent_champion && (
+                                    <span
+                                      className="lane-read-chip lane-read-chip--hover"
+                                      title="Ban targets & checks actively protect your hovered champion"
+                                    >
+                                      Protecting Hover: <strong>{laneRead.self_intent_champion}</strong>
+                                    </span>
+                                  )}
+
+                                  {(laneRead.ally_comp_archetype || laneRead.enemy_comp_archetype) && (
+                                    <span
+                                      className="lane-read-chip lane-read-chip--wincon"
+                                      title="Detected 5v5 Win-Condition Archetype Matchup"
+                                    >
+                                      Win-Con:{" "}
+                                      {laneRead.ally_comp_archetype && laneRead.enemy_comp_archetype ? (
+                                        <>
+                                          <strong>{laneRead.ally_comp_archetype}</strong> vs{" "}
+                                          <strong>{laneRead.enemy_comp_archetype}</strong>
+                                        </>
+                                      ) : laneRead.ally_comp_archetype ? (
+                                        <strong>{laneRead.ally_comp_archetype}</strong>
+                                      ) : (
+                                        <>
+                                          vs <strong>{laneRead.enemy_comp_archetype}</strong>
+                                        </>
+                                      )}
+                                    </span>
+                                  )}
+
                                   {laneRead.enemy_lane_status === "predicted" &&
                                   (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ? (
                                     <span
@@ -2146,23 +2396,26 @@ export default function App() {
                       </div>
 
                       <div className="filter-pills">
-                        {(
-                          [
-                            ["all", "All"],
-                            ["winrate", "Sort: WR%"],
-                            ["comfort", "Comfort"],
-                            ["counter", isAramMode ? "Comp Fit" : "Counters"],
-                            ["synergy", "Synergy"],
-                          ] as [RecFilter, string][]
-                        ).map(([fid, label]) => (
-                          <button
-                            key={fid}
-                            className={`pill-btn ${recFilter === fid ? "pill-btn--active" : ""}`}
-                            onClick={() => setRecFilter(fid)}
-                          >
-                            {label}
-                          </button>
-                        ))}
+                        {(() => {
+                          const isBanTurn = recommendation.turn_type === "ban";
+                          return (
+                            [
+                              ["all", "All"],
+                              ["winrate", "Sort: WR%"],
+                              ["comfort", isBanTurn ? "Protect" : "Comfort"],
+                              ["counter", isAramMode ? "Comp Fit" : isBanTurn ? "Threat Δ" : "Counters"],
+                              ["synergy", isBanTurn ? "Combo/Comp" : "Synergy"],
+                            ] as [RecFilter, string][]
+                          ).map(([fid, label]) => (
+                            <button
+                              key={fid}
+                              className={`pill-btn ${recFilter === fid ? "pill-btn--active" : ""}`}
+                              onClick={() => setRecFilter(fid)}
+                            >
+                              {label}
+                            </button>
+                          ));
+                        })()}
                       </div>
                     </div>
                   )}
@@ -2193,7 +2446,7 @@ export default function App() {
                           ? "archetype-tag archetype-tag--wr"
                           : "archetype-tag";
 
-                        const cardKey = `${rec.rank}-${rec.champion_name}`;
+                        const cardKey = rec.champion_name;
                         const isExpanded = expandedCards[cardKey] ?? rec.rank <= 2;
                         const wrBarPct = Math.max(8, Math.min(100, ((rec.meta_win_rate - 46) / 9) * 100));
                         const poolStatus = rec.pool_status || "";
@@ -2344,11 +2597,19 @@ export default function App() {
                               <div className="signal-badge-row" aria-label="Draft intelligence signals">
                                 {signalBadges.map((badge) => {
                                   const isWarn = badge.startsWith("⚠");
-                                  const isDuo = /duo|2v2|wombo/i.test(badge);
+                                  const isDuo = /duo|2v2|wombo|gank synergy|win-con/i.test(badge);
+                                  const isCounter =
+                                    !isWarn &&
+                                    !isDuo &&
+                                    /counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(
+                                      badge
+                                    );
                                   const badgeCls = isWarn
                                     ? "signal-badge signal-badge--warn"
                                     : isDuo
                                     ? "signal-badge signal-badge--duo"
+                                    : isCounter
+                                    ? "signal-badge signal-badge--counter"
                                     : "signal-badge signal-badge--good";
                                   return (
                                     <span key={badge} className={badgeCls}>
