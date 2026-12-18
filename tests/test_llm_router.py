@@ -6,13 +6,17 @@ from typing import Any
 
 import pytest
 
-from draftsage.config import AppConfig, SecretStore
+from draftsage.config import AppConfig, ProviderConfig, SecretStore
+from draftsage.llm.providers.antigravity_cli import AntigravityCliProvider
 from draftsage.llm.providers.base import (
     LLMCallResult,
     LLMProvider,
     QuotaExhaustedError,
 )
-from draftsage.llm.providers.gemini_api import normalize_gemini_model
+from draftsage.llm.providers.gemini_api import (
+    normalize_gemini_model,
+    resolve_gemini_thinking_level,
+)
 from draftsage.llm.router import LLMRouter
 from draftsage.llm.schemas import (
     ChampionRecommendation,
@@ -226,8 +230,34 @@ async def test_falls_back_to_zero_token_statistical_engine_when_all_llms_exhaust
     assert len(events) == 2
 
 
-def test_deprecated_gemini_models_replaced_with_gemini_4_hydrogen():
-    assert normalize_gemini_model("gemini-2.5-flash") == "gemini-4-hydrogen"
-    assert normalize_gemini_model("gemini-2.0-flash") == "gemini-4-hydrogen"
-    assert normalize_gemini_model("gemini-1.5-pro") == "gemini-4-hydrogen"
+def test_deprecated_gemini_models_replaced_with_gemini_helium_and_aliases():
+    assert normalize_gemini_model("gemini-2.5-flash") == "gemini-helium"
+    assert normalize_gemini_model("gemini-2.0-flash") == "gemini-helium"
+    assert normalize_gemini_model("gemini-1.5-pro") == "gemini-helium"
+    assert normalize_gemini_model("gemini-4-argon") == "gemini-helium"
+    assert normalize_gemini_model("gemini-4-helium") == "gemini-helium"
+    assert normalize_gemini_model("Gemini-4-Helium") == "gemini-helium"
+    assert normalize_gemini_model("gemini-helium") == "gemini-helium"
+    assert normalize_gemini_model("gemini-4-hydrogen") == "gemini-4-hydrogen"
     assert normalize_gemini_model("gemini-4-neon") == "gemini-4-neon"
+
+
+def test_resolve_gemini_thinking_level_clamps_minimal_only_where_unsupported():
+    assert resolve_gemini_thinking_level("gemini-helium", "minimal") == "minimal"
+    assert resolve_gemini_thinking_level("gemini-3.5-flash-lite", "minimal") == "minimal"
+    assert resolve_gemini_thinking_level("gemini-4-hydrogen", "minimal") == "low"
+    assert resolve_gemini_thinking_level("gemini-4-neon", "minimal") == "low"
+    assert resolve_gemini_thinking_level("gemini-4-carbon", "minimal") == "low"
+    assert resolve_gemini_thinking_level("gemini-4-hydrogen", "medium") == "medium"
+    assert resolve_gemini_thinking_level("gemini-4-neon", "high") == "high"
+
+
+def test_antigravity_cli_effort_flag_honors_model_suffixes():
+    low_p = AntigravityCliProvider(ProviderConfig(model="gemini-helium-low", thinking_level="medium"))
+    assert low_p._resolve_effort_flag() == "low"
+    med_p = AntigravityCliProvider(ProviderConfig(model="gemini-helium-medium", thinking_level="minimal"))
+    assert med_p._resolve_effort_flag() == "medium"
+    high_p = AntigravityCliProvider(ProviderConfig(model="gemini-helium-high", thinking_level="minimal"))
+    assert high_p._resolve_effort_flag() == "high"
+    xhigh_p = AntigravityCliProvider(ProviderConfig(model="gemini-helium-xhigh", thinking_level="minimal"))
+    assert xhigh_p._resolve_effort_flag() == "xhigh"

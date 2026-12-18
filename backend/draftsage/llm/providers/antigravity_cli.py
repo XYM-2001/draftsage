@@ -276,6 +276,8 @@ class AntigravityCliProvider(LLMProvider):
             return "high"
         if model_l.endswith("-medium"):
             return "medium"
+        if model_l.endswith("-low"):
+            return "low"
         level = (self.config.thinking_level or "minimal").lower()
         if level in {"medium", "high"}:
             return level

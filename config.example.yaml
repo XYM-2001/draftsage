@@ -35,7 +35,7 @@ llm:
   providers:
     antigravity_cli:
       enabled: true
-      model: "gemini-4-hydrogen-medium"
+      model: "gemini-helium-low"
       soft_token_budget: 150000
       timeout_seconds: 35
       cli_binary: "agy"
@@ -48,9 +48,9 @@ llm:
 
     gemini_api:
       enabled: true
-      model: "gemini-4-hydrogen"
+      model: "gemini-helium"
       soft_token_budget: 500000
-      thinking_level: "low"
+      thinking_level: "minimal"
 
     openai_compatible:
       enabled: false

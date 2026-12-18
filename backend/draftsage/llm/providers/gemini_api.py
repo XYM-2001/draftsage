@@ -2,9 +2,9 @@
 
 Adheres strictly to current Gemini API guidelines:
 - Uses `google-genai >= 3.8.0` (`from google import genai`) and `client.interactions.create(...)`.
-- Defaults to `gemini-4-hydrogen` (configurable to `gemini-4-neon`, `gemini-4-carbon`,
-  `gemini-3.5-flash-lite`; never legacy `gemini-2.5-*` / `gemini-2.0-*` / `gemini-1.5-*`).
-- Omits deprecated sampling params (`temperature`, `top_p`, `top_k`) on Gemini 4 models.
+- Defaults to `gemini-helium` (configurable to `gemini-4-hydrogen`, `gemini-3.5-flash-lite`,
+  `gemini-4-neon`, `gemini-4-carbon`; never legacy `gemini-2.5-*` / `gemini-2.0-*` / `gemini-1.5-*`).
+- Omits deprecated sampling params (`temperature`, `top_p`, `top_k`) on Gemini 4 / Helium models.
 - Enforces strict JSON Schema output via `response_format`.
 """
 
@@ -27,15 +27,27 @@ from draftsage.llm.schemas import (
     parse_llm_recommendation_payload,
 )
 
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL = "gemini-helium"
+MODEL_ALIASES: dict[str, str] = {
+    "gemini-4-helium": "gemini-helium",
+}
 DEPRECATED_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0", "gemini-4-argon")
+NO_MINIMAL_THINKING_PREFIXES = ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
 
 
 def normalize_gemini_model(model: str | None) -> str:
     chosen = (model or DEFAULT_GEMINI_MODEL).strip()
     if any(chosen.startswith(prefix) for prefix in DEPRECATED_PREFIXES):
         return DEFAULT_GEMINI_MODEL
-    return chosen
+    return MODEL_ALIASES.get(chosen.lower(), chosen)
+
+
+def resolve_gemini_thinking_level(model: str, requested_level: str | None) -> str:
+    """Keep `minimal` on models that support it (Helium, Flash-Lite); clamp to `low` on Gemini 4-*."""
+    level = (requested_level or "minimal").strip().lower()
+    if level == "minimal" and model.lower().startswith(NO_MINIMAL_THINKING_PREFIXES):
+        return "low"
+    return level
 
 
 class GeminiApiProvider(LLMProvider):
@@ -43,7 +55,7 @@ class GeminiApiProvider(LLMProvider):
     display_name = "Gemini API (Google AI Studio)"
     quota_note = (
         "Automatic fallback using official `google-genai` Interactions API "
-        "(gemini-4-hydrogen / gemini-3.5-flash-lite / gemini-4-neon). "
+        "(gemini-helium / gemini-4-hydrogen / gemini-3.5-flash-lite / gemini-4-neon). "
         "Create a key at https://aistudio.google.com/app/api-keys."
     )
 
@@ -111,7 +123,7 @@ class GeminiApiProvider(LLMProvider):
         client = self._get_client(api_key)
 
         gen_cfg: dict[str, Any] = {
-            "thinking_level": self.config.thinking_level or "minimal",
+            "thinking_level": resolve_gemini_thinking_level(model, self.config.thinking_level),
             "thinking_summaries": "none",
             "max_output_tokens": 650,
         }

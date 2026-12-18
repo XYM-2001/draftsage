@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v0.5.0) — leave blank to upload build artifacts only"
+        description: "Release tag (e.g. v0.5.1) — leave blank to upload build artifacts only"
         required: false
         default: ""
 
@@ -138,7 +138,7 @@ jobs:
           TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path release_assets | Out-Null
-          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.0" }
+          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.1" }
 
           # Optional Authenticode signing of DraftSage.exe when cert secrets are configured
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName

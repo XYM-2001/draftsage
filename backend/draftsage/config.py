@@ -173,7 +173,7 @@ def default_providers() -> dict[str, ProviderConfig]:
     return {
         "antigravity_cli": ProviderConfig(
             enabled=True,
-            model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-4-hydrogen-low"),
+            model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-helium-low"),
             soft_token_budget=agy_budget,
             timeout_seconds=20.0,
             cli_binary="agy",
@@ -187,7 +187,7 @@ def default_providers() -> dict[str, ProviderConfig]:
         ),
         "gemini_api": ProviderConfig(
             enabled=True,
-            model=os.getenv("DRAFTSAGE_GEMINI_MODEL", "gemini-4-hydrogen"),
+            model=os.getenv("DRAFTSAGE_GEMINI_MODEL", "gemini-helium"),
             soft_token_budget=500000,
             timeout_seconds=16.0,
             thinking_level="minimal",

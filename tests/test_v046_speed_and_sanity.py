@@ -158,7 +158,7 @@ async def test_gemini_provider_reuses_client_and_uses_native_async_fast_config(m
     monkeypatch.setattr(genai_mod, "Client", _FakeClient)
     secrets = SecretStore()
     secrets.set_runtime("GEMINI_API_KEY", "key-1")
-    provider = GeminiApiProvider(ProviderConfig(model="gemini-4-hydrogen", timeout_seconds=16.0), secrets)
+    provider = GeminiApiProvider(ProviderConfig(model="gemini-helium", timeout_seconds=16.0), secrets)
 
     r1 = await provider.generate_recommendations("sys", "user1", {})
     r2 = await provider.generate_recommendations("sys", "user2", {})

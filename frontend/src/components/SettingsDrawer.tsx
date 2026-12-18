@@ -28,15 +28,19 @@ interface SettingsDrawerProps {
 const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1", "sg2", "tw2", "vn2", "tr1"];
 const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 const GEMINI_MODELS: { id: string; label: string }[] = [
-  { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen (Fast & Balanced · Default)" },
-  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Ultra-Fast · Lowest Latency)" },
+  { id: "gemini-helium", label: "gemini-helium (Fastest · 2x Faster · Recommended Default)" },
+  { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen (Fast & Balanced)" },
+  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Ultra-Fast · Lowest Cost)" },
   { id: "gemini-4-neon", label: "gemini-4-neon (Higher Reasoning)" },
   { id: "gemini-4-carbon", label: "gemini-4-carbon (Deepest Reasoning · Slower)" },
 ];
 const ANTIGRAVITY_MODELS: { id: string; label: string }[] = [
-  { id: "gemini-4-hydrogen-low", label: "gemini-4-hydrogen-low (Fastest · Default)" },
-  { id: "gemini-4-hydrogen-medium", label: "gemini-4-hydrogen-medium (Balanced)" },
-  { id: "gemini-4-hydrogen-high", label: "gemini-4-hydrogen-high (Deeper Reasoning)" },
+  { id: "gemini-helium-low", label: "gemini-helium-low (Fastest · Recommended Default)" },
+  { id: "gemini-helium-medium", label: "gemini-helium-medium (Fast & Balanced)" },
+  { id: "gemini-helium-high", label: "gemini-helium-high (Deeper Reasoning)" },
+  { id: "gemini-4-hydrogen-low", label: "gemini-4-hydrogen-low (Legacy Fast)" },
+  { id: "gemini-4-hydrogen-medium", label: "gemini-4-hydrogen-medium (Legacy Balanced)" },
+  { id: "gemini-4-hydrogen-high", label: "gemini-4-hydrogen-high (Legacy Deep)" },
   { id: "gemini-4-neon-medium", label: "gemini-4-neon-medium (Higher Reasoning)" },
   { id: "gemini-4-carbon-medium", label: "gemini-4-carbon-medium (Deepest Reasoning)" },
 ];
@@ -650,7 +654,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.5.0"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.5.1"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates
