@@ -233,46 +233,70 @@ class RiotApiClient:
             total_games = 0
             total_wins = 0
 
-            for match_id in match_ids[:15]:
+            target_match_ids = match_ids[:15]
+            cached_matches: dict[str, Any] = {}
+            missing_match_ids: list[str] = []
+            for match_id in target_match_ids:
                 match_cache_key = f"riot:match:{match_id}"
-                match_data = self.cache.get(match_cache_key) if self.cache else None
-                if not match_data:
-                    try:
-                        match_data = await self._get(
-                            account_host, f"/lol/match/v5/matches/{match_id}"
-                        )
-                        if self.cache and isinstance(match_data, dict):
-                            info_raw = match_data.get("info")
-                            if isinstance(info_raw, dict):
-                                raw_parts = info_raw.get("participants")
-                                slim_parts = [
-                                    {
-                                        "puuid": p.get("puuid"),
-                                        "championId": p.get("championId"),
-                                        "win": p.get("win"),
-                                        "teamPosition": p.get("teamPosition"),
-                                        "individualPosition": p.get("individualPosition"),
-                                        "totalMinionsKilled": p.get("totalMinionsKilled", 0),
-                                        "neutralMinionsKilled": p.get("neutralMinionsKilled", 0),
-                                        "kills": p.get("kills", 0),
-                                        "deaths": p.get("deaths", 0),
-                                        "assists": p.get("assists", 0),
-                                    }
-                                    for p in (raw_parts if isinstance(raw_parts, list) else [])
-                                    if isinstance(p, dict)
-                                ]
-                                slim_match = {
-                                    "info": {
-                                        "queueId": info_raw.get("queueId", 0),
-                                        "gameDuration": info_raw.get("gameDuration"),
-                                        "participants": slim_parts,
-                                    }
-                                }
-                                self.cache.set(match_cache_key, slim_match, ttl_seconds=86400 * 7)
-                    except Exception as exc:
-                        logger.debug("Skipping match %s due to fetch error: %s", match_id, exc)
-                        continue
+                hit = self.cache.get(match_cache_key) if self.cache else None
+                if hit:
+                    cached_matches[match_id] = hit
+                else:
+                    missing_match_ids.append(match_id)
 
+            if missing_match_ids:
+                sem = asyncio.Semaphore(4)
+
+                async def _fetch_match(mid: str) -> tuple[str, dict[str, Any] | None]:
+                    async with sem:
+                        try:
+                            raw_match = await self._get(
+                                account_host, f"/lol/match/v5/matches/{mid}"
+                            )
+                            return mid, raw_match if isinstance(raw_match, dict) else None
+                        except Exception as exc:
+                            logger.debug("Skipping match %s due to fetch error: %s", mid, exc)
+                            return mid, None
+
+                fetched_results = await asyncio.gather(*(_fetch_match(mid) for mid in missing_match_ids))
+                cache_batch: list[tuple[str, Any, int]] = []
+                for mid, match_data in fetched_results:
+                    if not isinstance(match_data, dict):
+                        continue
+                    cached_matches[mid] = match_data
+                    if self.cache:
+                        info_raw = match_data.get("info")
+                        if isinstance(info_raw, dict):
+                            raw_parts = info_raw.get("participants")
+                            slim_parts = [
+                                {
+                                    "puuid": p.get("puuid"),
+                                    "championId": p.get("championId"),
+                                    "win": p.get("win"),
+                                    "teamPosition": p.get("teamPosition"),
+                                    "individualPosition": p.get("individualPosition"),
+                                    "totalMinionsKilled": p.get("totalMinionsKilled", 0),
+                                    "neutralMinionsKilled": p.get("neutralMinionsKilled", 0),
+                                    "kills": p.get("kills", 0),
+                                    "deaths": p.get("deaths", 0),
+                                    "assists": p.get("assists", 0),
+                                }
+                                for p in (raw_parts if isinstance(raw_parts, list) else [])
+                                if isinstance(p, dict)
+                            ]
+                            slim_match = {
+                                "info": {
+                                    "queueId": info_raw.get("queueId", 0),
+                                    "gameDuration": info_raw.get("gameDuration"),
+                                    "participants": slim_parts,
+                                }
+                            }
+                            cache_batch.append((f"riot:match:{mid}", slim_match, 86400 * 7))
+                if self.cache and cache_batch:
+                    self.cache.set_many(cache_batch)
+
+            for match_id in target_match_ids:
+                match_data = cached_matches.get(match_id)
                 if not isinstance(match_data, dict):
                     continue
                 info_block = match_data.get("info")

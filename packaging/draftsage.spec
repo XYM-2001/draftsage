@@ -82,11 +82,43 @@ collect_mods = ["draftsage", "uvicorn", "fastapi", "starlette", "pydantic", "goo
 if sys.platform.startswith("win"):
     collect_mods += ["clr_loader", "pythonnet"]
 
+if sys.platform.startswith("win"):
+    _webview_excluded_prefixes = (
+        "webview.platforms.cocoa",
+        "webview.platforms.gtk",
+        "webview.platforms.qt",
+        "webview.platforms.android",
+        "webview.platforms.cef",
+    )
+elif sys.platform == "darwin":
+    _webview_excluded_prefixes = (
+        "webview.platforms.winforms",
+        "webview.platforms.edgechromium",
+        "webview.platforms.mshtml",
+        "webview.platforms.gtk",
+        "webview.platforms.qt",
+        "webview.platforms.android",
+        "webview.platforms.cef",
+    )
+else:
+    _webview_excluded_prefixes = (
+        "webview.platforms.winforms",
+        "webview.platforms.edgechromium",
+        "webview.platforms.mshtml",
+        "webview.platforms.cocoa",
+        "webview.platforms.android",
+        "webview.platforms.cef",
+    )
+
 for mod in collect_mods:
     try:
         hiddenimports += collect_submodules(
             mod,
-            filter=lambda name: ".tests" not in name and not name.endswith(".test"),
+            filter=lambda name: (
+                ".tests" not in name
+                and not name.endswith(".test")
+                and not (mod == "webview" and name.startswith(_webview_excluded_prefixes))
+            ),
         )
     except Exception:
         pass
@@ -126,6 +158,17 @@ a = Analysis(
         "doctest",
         "IPython",
         "jupyter",
+        "unittest",
+        "test",
+        "idlelib",
+        "turtle",
+        "turtledemo",
+        "lib2to3",
+        "setuptools",
+        "pip",
+        "wheel",
+        "ensurepip",
+        "distutils",
     ],
     noarchive=False,
     optimize=0,
@@ -171,8 +214,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "DraftSage",
             "CFBundleDisplayName": "DraftSage",
-            "CFBundleShortVersionString": "0.5.3",
-            "CFBundleVersion": "0.5.3",
+            "CFBundleShortVersionString": "0.5.4",
+            "CFBundleVersion": "0.5.4",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},

@@ -1,5 +1,5 @@
 import { Search, Trash2, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useDeferredValue, useMemo, useState } from "react";
 import type { ChampionCatalogItem } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
@@ -24,7 +24,7 @@ const ROLE_FILTERS = [
   { id: "UTILITY", label: "SUP" },
 ] as const;
 
-export function ChampionPickerModal({
+export const ChampionPickerModal = memo(function ChampionPickerModal({
   title,
   subtitle,
   champions,
@@ -36,18 +36,32 @@ export function ChampionPickerModal({
   onClose,
 }: ChampionPickerModalProps) {
   const [query, setQuery] = useState("");
+  const deferredQuery = useDeferredValue(query);
   const [roleFilter, setRoleFilter] = useState<string>("ALL");
 
+  const indexedChampions = useMemo(
+    () =>
+      champions.map((c) => ({
+        item: c,
+        nameLow: c.name.toLowerCase(),
+        keyLow: c.key.toLowerCase(),
+        rolesUpper: new Set((c.roles || []).map((r) => r.toUpperCase())),
+      })),
+    [champions]
+  );
+
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return champions.filter((c) => {
-      if (roleFilter !== "ALL" && !(c.roles || []).some((r) => r.toUpperCase() === roleFilter)) {
-        return false;
-      }
-      if (!q) return true;
-      return c.name.toLowerCase().includes(q) || c.key.toLowerCase().includes(q);
-    });
-  }, [champions, query, roleFilter]);
+    const q = deferredQuery.trim().toLowerCase();
+    return indexedChampions
+      .filter((entry) => {
+        if (roleFilter !== "ALL" && !entry.rolesUpper.has(roleFilter)) {
+          return false;
+        }
+        if (!q) return true;
+        return entry.nameLow.includes(q) || entry.keyLow.includes(q);
+      })
+      .map((entry) => entry.item);
+  }, [indexedChampions, deferredQuery, roleFilter]);
 
   return (
     <div
@@ -192,4 +206,4 @@ export function ChampionPickerModal({
       </div>
     </div>
   );
-}
+});

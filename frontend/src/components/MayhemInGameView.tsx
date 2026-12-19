@@ -21,7 +21,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import type {
   ChampionCatalogItem,
@@ -184,6 +184,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     (liveGame?.in_game && liveGame.champion_name ? liveGame.champion_name : suggestedChampion || "Jinx");
   const [champSearchOpen, setChampSearchOpen] = useState(false);
   const [champQuery, setChampQuery] = useState("");
+  const deferredChampQuery = useDeferredValue(champQuery);
   const [scanningOverlay, setScanningOverlay] = useState(false);
   const [togglingOverlay, setTogglingOverlay] = useState(false);
 
@@ -239,6 +240,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
 
   // Full OP.GG Tier List filters
   const [listSearch, setListSearch] = useState("");
+  const deferredListSearch = useDeferredValue(listSearch);
   const [listRarity, setListRarity] = useState<ListRarityFilter>("all");
   const [listGrade, setListGrade] = useState<ListGradeFilter>("all");
   const [showAllTierRows, setShowAllTierRows] = useState(false);
@@ -887,22 +889,32 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const clampedHighlightIdx =
     slotSuggestions.length > 0 ? Math.min(highlightIdx, slotSuggestions.length - 1) : 0;
 
+  const indexedAugments = useMemo(() => {
+    if (!activeCatalog) return [];
+    return activeCatalog.augments.map((a) => ({
+      item: a,
+      nameLow: a.name.toLowerCase(),
+      descLow: a.description.toLowerCase(),
+    }));
+  }, [activeCatalog]);
+
   // Filtered full OP.GG tier list
   const filteredTierList = useMemo(() => {
-    if (!activeCatalog) return [];
-    const q = listSearch.trim().toLowerCase();
-    return activeCatalog.augments.filter((a) => {
-      if (listRarity !== "all" && a.rarity !== listRarity) return false;
-      if (listGrade === "S+" && a.grade !== "S+") return false;
-      if (listGrade === "S" && a.grade !== "S") return false;
-      if (listGrade === "A" && a.grade !== "A") return false;
-      if (listGrade === "low" && !["B", "C", "D"].includes(a.grade)) return false;
-      if (q && !a.name.toLowerCase().includes(q) && !a.description.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [activeCatalog, listSearch, listRarity, listGrade]);
+    const q = deferredListSearch.trim().toLowerCase();
+    return indexedAugments
+      .filter(({ item: a, nameLow, descLow }) => {
+        if (listRarity !== "all" && a.rarity !== listRarity) return false;
+        if (listGrade === "S+" && a.grade !== "S+") return false;
+        if (listGrade === "S" && a.grade !== "S") return false;
+        if (listGrade === "A" && a.grade !== "A") return false;
+        if (listGrade === "low" && !["B", "C", "D"].includes(a.grade)) return false;
+        if (q && !nameLow.includes(q) && !descLow.includes(q)) {
+          return false;
+        }
+        return true;
+      })
+      .map((entry) => entry.item);
+  }, [indexedAugments, deferredListSearch, listRarity, listGrade]);
 
   const visibleTierList = showAllTierRows ? filteredTierList : filteredTierList.slice(0, 60);
   const slotQuerySet = useMemo(
@@ -914,13 +926,24 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     [combinedSeen]
   );
 
+  const indexedChampions = useMemo(
+    () =>
+      championCatalog.map((c) => ({
+        item: c,
+        nameLow: c.name.toLowerCase(),
+        keyLow: c.key.toLowerCase(),
+      })),
+    [championCatalog]
+  );
+
   const filteredChampions = useMemo(() => {
-    const q = champQuery.trim().toLowerCase();
+    const q = deferredChampQuery.trim().toLowerCase();
     if (!q) return championCatalog.slice(0, 24);
-    return championCatalog
-      .filter((c) => c.name.toLowerCase().includes(q) || c.key.toLowerCase().includes(q))
-      .slice(0, 24);
-  }, [championCatalog, champQuery]);
+    return indexedChampions
+      .filter((entry) => entry.nameLow.includes(q) || entry.keyLow.includes(q))
+      .slice(0, 24)
+      .map((entry) => entry.item);
+  }, [championCatalog, indexedChampions, deferredChampQuery]);
 
   const currentChampionObj = useMemo(
     () =>

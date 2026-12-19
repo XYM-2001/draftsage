@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import asdict, dataclass
@@ -115,18 +116,20 @@ class ComplianceAuditReport:
 
 
 def _iter_source_files(root: Path) -> Iterable[Path]:
-    for path in root.rglob("*"):
-        if not path.is_file():
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root).as_posix()
+        if rel_dir in {"tests", "backend/draftsage/compliance"} or rel_dir.startswith(
+            ("tests/", "backend/draftsage/compliance/")
+        ):
+            dirnames[:] = []
             continue
-        if any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if path.suffix.lower() not in _SOURCE_EXTENSIONS:
-            continue
-        # Skip compliance engine itself and tests which intentionally reference test patterns
-        rel = path.relative_to(root).as_posix()
-        if rel.startswith("tests/") or rel.startswith("backend/draftsage/compliance/"):
-            continue
-        yield path
+        for fname in sorted(filenames):
+            dot = fname.rfind(".")
+            if dot == -1 or fname[dot:].lower() not in _SOURCE_EXTENSIONS:
+                continue
+            yield cur_dir / fname
 
 
 def run_compliance_audit(repo_root: Path | None = None) -> ComplianceAuditReport:

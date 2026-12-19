@@ -107,18 +107,33 @@ def _compact_key(text: str) -> str:
     return _NON_ALNUM_RE.sub("", _norm_ocr_fuzzy(text))
 
 
-def _get_catalog_index(catalog: list[AramAugmentInfo]) -> list[CatalogIndexEntry]:
+_CATALOG_EXACT_CACHE: dict[
+    tuple[int, str, str, str],
+    tuple[dict[str, CatalogIndexEntry], dict[str, CatalogIndexEntry]],
+] = {}
+
+
+def _get_catalog_lookup(
+    catalog: list[AramAugmentInfo],
+) -> tuple[
+    list[CatalogIndexEntry],
+    dict[str, CatalogIndexEntry],
+    dict[str, CatalogIndexEntry],
+]:
     cache_key = (
         len(catalog),
         catalog[0].name,
         catalog[-1].name,
         catalog[len(catalog) // 2].name,
     )
-    cached = _CATALOG_INDEX_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    cached_entries = _CATALOG_INDEX_CACHE.get(cache_key)
+    cached_exact = _CATALOG_EXACT_CACHE.get(cache_key)
+    if cached_entries is not None and cached_exact is not None:
+        return cached_entries, cached_exact[0], cached_exact[1]
 
     entries: list[CatalogIndexEntry] = []
+    exact_by_norm: dict[str, CatalogIndexEntry] = {}
+    exact_by_compact: dict[str, CatalogIndexEntry] = {}
     seen_catalog_keys: set[str] = set()
     for aug in catalog:
         norm = _norm_text(aug.name)
@@ -127,13 +142,24 @@ def _get_catalog_index(catalog: list[AramAugmentInfo]) -> list[CatalogIndexEntry
         if not comp or comp in seen_catalog_keys:
             continue
         seen_catalog_keys.add(comp)
-        entries.append((aug, norm, fuzzy, comp, frozenset(fuzzy.split())))
+        entry: CatalogIndexEntry = (aug, norm, fuzzy, comp, frozenset(fuzzy.split()))
+        entries.append(entry)
+        if norm and norm not in exact_by_norm:
+            exact_by_norm[norm] = entry
+        if comp not in exact_by_compact:
+            exact_by_compact[comp] = entry
 
     if len(_CATALOG_INDEX_CACHE) >= _CATALOG_INDEX_CACHE_MAX:
         oldest = next(iter(_CATALOG_INDEX_CACHE))
         _CATALOG_INDEX_CACHE.pop(oldest, None)
+        _CATALOG_EXACT_CACHE.pop(oldest, None)
     _CATALOG_INDEX_CACHE[cache_key] = entries
-    return entries
+    _CATALOG_EXACT_CACHE[cache_key] = (exact_by_norm, exact_by_compact)
+    return entries, exact_by_norm, exact_by_compact
+
+
+def _get_catalog_index(catalog: list[AramAugmentInfo]) -> list[CatalogIndexEntry]:
+    return _get_catalog_lookup(catalog)[0]
 
 
 def _best_catalog_match(
@@ -141,6 +167,8 @@ def _best_catalog_match(
     catalog_entries: list[CatalogIndexEntry],
     *,
     cy: float,
+    exact_by_norm: dict[str, CatalogIndexEntry] | None = None,
+    exact_by_compact: dict[str, CatalogIndexEntry] | None = None,
 ) -> tuple[AramAugmentInfo | None, float]:
     """Match one OCR line (or 2-line title join) against the augment catalog."""
     raw_norm = _norm_text(candidate_text)
@@ -154,6 +182,17 @@ def _best_catalog_match(
 
     # Mild positional bonus when line sits in the card title/header vertical band
     pos_bonus = 0.03 if 0.14 <= cy <= 0.56 else 0.0
+
+    # O(1) exact-match fast-path skips SequenceMatcher scans over the whole catalog
+    if exact_by_norm is not None:
+        exact_hit = exact_by_norm.get(raw_norm)
+        if exact_hit is not None:
+            return exact_hit[0], round(min(1.0, 1.0 + pos_bonus), 4)
+    if exact_by_compact is not None:
+        comp_hit = exact_by_compact.get(compact)
+        if comp_hit is not None:
+            return comp_hit[0], round(min(1.0, 1.0 + pos_bonus), 4)
+
     cand_tokens = set(fuzzy_norm.split())
 
     best_item: AramAugmentInfo | None = None
@@ -255,8 +294,8 @@ def extract_offered_augments_from_ocr_lines(
 
     ui_marker_detected = bool(ui_header_detected or ui_refresh_hits >= 1)
 
-    # 2. Reuse cached normalized catalog index
-    catalog_entries = _get_catalog_index(catalog)
+    # 2. Reuse cached normalized catalog index & O(1) exact-match maps
+    catalog_entries, exact_by_norm, exact_by_compact = _get_catalog_lookup(catalog)
 
     # 3. Bucket card-region lines into the 3 columns [left, middle, right]
     column_lines: list[list[OcrLine]] = [[], [], []]
@@ -287,7 +326,13 @@ def extract_offered_augments_from_ocr_lines(
 
         best_per_aug: dict[str, tuple[AramAugmentInfo, float]] = {}
         for text_cand, cand_cy in candidate_strings:
-            aug, score = _best_catalog_match(text_cand, catalog_entries, cy=cand_cy)
+            aug, score = _best_catalog_match(
+                text_cand,
+                catalog_entries,
+                cy=cand_cy,
+                exact_by_norm=exact_by_norm,
+                exact_by_compact=exact_by_compact,
+            )
             if aug is None:
                 continue
             prev = best_per_aug.get(aug.name)

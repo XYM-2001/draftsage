@@ -116,6 +116,34 @@ class SqliteCache:
             if self._write_count % 100 == 0:
                 self.prune_expired()
 
+    def set_many(self, entries: list[tuple[str, Any, int]]) -> None:
+        """Write multiple (key, value, ttl_seconds) entries in one SQLite transaction."""
+        if not entries:
+            return
+        now = time.time()
+        rows = [
+            (key, json.dumps(value, separators=(",", ":")), now + ttl_seconds, now)
+            for key, value, ttl_seconds in entries
+        ]
+        with self._lock:
+            conn = self._get_conn()
+            conn.executemany(
+                """
+                INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    expires_at = excluded.expires_at,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+            conn.commit()
+            prev = self._write_count
+            self._write_count += len(rows)
+            if (prev // 100) != (self._write_count // 100):
+                self.prune_expired()
+
     def delete_prefix(self, prefix: str) -> int:
         with self._lock:
             conn = self._get_conn()

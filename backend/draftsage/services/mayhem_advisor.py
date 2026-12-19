@@ -16,6 +16,7 @@ Zero LLM calls, zero AI tokens, sub-5ms execution:
 from __future__ import annotations
 
 import difflib
+from functools import lru_cache
 import math
 import re
 from typing import Literal
@@ -387,13 +388,18 @@ _AUGMENT_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def _classify_augment_tags(name: str, description: str) -> set[str]:
-    blob = f"{name} {description}".lower()
+@lru_cache(maxsize=512)
+def _classify_augment_tags_cached(name_low: str, desc_low: str) -> frozenset[str]:
+    blob = f"{name_low} {desc_low}"
     tags: set[str] = set()
     for tag, keywords in _AUGMENT_TAG_PATTERNS:
         if any(kw in blob for kw in keywords):
             tags.add(tag)
-    return tags
+    return frozenset(tags)
+
+
+def _classify_augment_tags(name: str, description: str) -> set[str]:
+    return set(_classify_augment_tags_cached(name.lower(), description.lower()))
 
 
 _COMBO_PAIRS: tuple[tuple[frozenset[str], float, str], ...] = (
@@ -429,6 +435,10 @@ _COMBO_PAIRS: tuple[tuple[frozenset[str], float, str], ...] = (
     (frozenset({"dashing", "earthwake"}), 8.0, "+Combo: Dash Bomb Loop"),
 )
 
+_COMBO_PAIR_MAP: dict[frozenset[str], tuple[float, str]] = {
+    pair: (bonus, label) for pair, bonus, label in _COMBO_PAIRS
+}
+
 
 def _score_augment_context(
     aug_name: str,
@@ -439,7 +449,7 @@ def _score_augment_context(
     *,
     has_context: bool,
     picked_names_low: set[str],
-    picked_tags_list: list[set[str]],
+    picked_tags_list: list[set[str]] | list[frozenset[str]],
     player_level: int,
     game_time_seconds: float,
     items_joined: str,
@@ -448,32 +458,36 @@ def _score_augment_context(
     enemy_ranged_count: int,
     enemy_assassin_dive_count: int,
     enemy_healer_count: int,
+    picked_tags_union: frozenset[str] | None = None,
+    picked_defense_count: int | None = None,
 ) -> tuple[float, float, float, float, float, float, int, str, list[str]]:
     """Compute contextual deltas and effective strength score/grade (zero LLM)."""
     if not has_context:
         eff_score = round(base_score, 1)
         return (eff_score, 0.0, 0.0, 0.0, 0.0, 0.0, base_tier, "", [])
 
-    tags = _classify_augment_tags(aug_name, aug_desc)
     low_name = aug_name.strip().lower()
+    tags = _classify_augment_tags_cached(low_name, aug_desc.lower())
     factors_weighted: list[tuple[float, str]] = []
 
     # 1. Picked-Augment Synergy & Anti-Redundancy
     synergy_delta = 0.0
     best_combo_label = ""
-    for p_low in picked_names_low:
-        if p_low == low_name:
-            continue
-        pair = frozenset({low_name, p_low})
-        for c_pair, c_bonus, c_label in _COMBO_PAIRS:
-            if c_pair == pair:
-                if c_bonus > synergy_delta:
-                    synergy_delta = c_bonus
-                    best_combo_label = c_label
+    if picked_names_low:
+        for p_low in picked_names_low:
+            if p_low == low_name:
+                continue
+            combo = _COMBO_PAIR_MAP.get(frozenset((low_name, p_low)))
+            if combo is not None and combo[0] > synergy_delta:
+                synergy_delta, best_combo_label = combo
     if best_combo_label:
         factors_weighted.append((abs(synergy_delta), best_combo_label))
-    elif picked_tags_list:
-        all_picked_tags: set[str] = set().union(*picked_tags_list)
+    elif picked_tags_list or picked_tags_union:
+        all_picked_tags: frozenset[str] | set[str] = (
+            picked_tags_union
+            if picked_tags_union is not None
+            else set().union(*picked_tags_list)
+        )
         if "burn_dot" in tags and ("ability_haste" in all_picked_tags or "ap_scaling" in all_picked_tags):
             synergy_delta += 3.5
             factors_weighted.append((3.5, "+Synergy: Spell/Haste Fit"))
@@ -487,7 +501,11 @@ def _score_augment_context(
             synergy_delta += 3.0
             factors_weighted.append((3.0, "+Synergy: Caster Loop"))
 
-        defense_picks = sum(1 for pt in picked_tags_list if "defensive_survival" in pt and "burst_exec" not in pt)
+        defense_picks = (
+            picked_defense_count
+            if picked_defense_count is not None
+            else sum(1 for pt in picked_tags_list if "defensive_survival" in pt and "burst_exec" not in pt)
+        )
         if defense_picks >= 2 and "defensive_survival" in tags and not (tags & {"burst_exec", "anti_tank", "onhit_as", "ap_scaling"}):
             synergy_delta -= 3.5
             factors_weighted.append((3.5, "Redundant Defense"))
@@ -741,15 +759,21 @@ def evaluate_augment_offer(
 
     # Classify picked augments for combo/tag synergy checks
     picked_names_low: set[str] = set()
-    picked_tags_list: list[set[str]] = []
+    picked_tags_list: list[frozenset[str]] = []
     for pname in clean_picked:
         p_hit = match_augment_in_catalog(pname, catalog, preferred_rarity="auto", _index=cat_index)
         if p_hit is not None:
-            picked_names_low.add(p_hit.name.lower())
-            picked_tags_list.append(_classify_augment_tags(p_hit.name, p_hit.description))
+            p_low = p_hit.name.lower()
+            picked_names_low.add(p_low)
+            picked_tags_list.append(_classify_augment_tags_cached(p_low, p_hit.description.lower()))
         else:
-            picked_names_low.add(pname.lower())
-            picked_tags_list.append(_classify_augment_tags(pname, ""))
+            p_low = pname.lower()
+            picked_names_low.add(p_low)
+            picked_tags_list.append(_classify_augment_tags_cached(p_low, ""))
+    picked_tags_union: frozenset[str] = frozenset().union(*picked_tags_list) if picked_tags_list else frozenset()
+    picked_defense_count: int = sum(
+        1 for pt in picked_tags_list if "defensive_survival" in pt and "burst_exec" not in pt
+    )
 
     items_joined = " | ".join(clean_items).lower()
 
@@ -866,6 +890,8 @@ def evaluate_augment_offer(
                 enemy_ranged_count=enemy_ranged_count,
                 enemy_assassin_dive_count=enemy_assassin_dive_count,
                 enemy_healer_count=enemy_healer_count,
+                picked_tags_union=picked_tags_union,
+                picked_defense_count=picked_defense_count,
             )
             eff_grade = eff_grade_override or aug.grade
             sample_conf = _compute_sample_confidence(aug.popular, aug.tier)
@@ -1012,6 +1038,8 @@ def evaluate_augment_offer(
                 enemy_ranged_count=enemy_ranged_count,
                 enemy_assassin_dive_count=enemy_assassin_dive_count,
                 enemy_healer_count=enemy_healer_count,
+                picked_tags_union=picked_tags_union,
+                picked_defense_count=picked_defense_count,
             )
             remaining_scored.append((rem_aug, r_eff, r_tier))
         else:

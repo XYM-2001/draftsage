@@ -17,6 +17,7 @@ meta snapshot when the network is unavailable so draft analysis never blocks.
 from __future__ import annotations
 
 import asyncio
+from functools import lru_cache
 import json
 import logging
 import re
@@ -879,15 +880,15 @@ def _infer_champion_archetype(traits: list[str] | None = None, damage_type: str 
     return "bruiser"
 
 
-def _build_offline_mayhem_catalog(
-    champion_name: str,
-    traits: list[str] | None = None,
-    damage_type: str = "",
-) -> list[AramAugmentInfo]:
-    """Build a complete multi-rarity offline ARAM: Mayhem catalog with true OP.GG 0..5 tiers."""
-    archetype = _infer_champion_archetype(traits=traits, damage_type=damage_type)
-    low = champion_name.strip().lower()
-    overrides = {row["name"].lower(): row for row in _OFFLINE_MAYHEM_AUGMENTS.get(low, [])}
+@lru_cache(maxsize=64)
+def _build_offline_mayhem_catalog_cached(
+    champ_low: str,
+    traits_key: tuple[str, ...],
+    dmg_upper: str,
+) -> tuple[AramAugmentInfo, ...]:
+    """Build and cache a complete multi-rarity offline ARAM: Mayhem catalog."""
+    archetype = _infer_champion_archetype(traits=list(traits_key) if traits_key else None, damage_type=dmg_upper)
+    overrides = {row["name"].lower(): row for row in _OFFLINE_MAYHEM_AUGMENTS.get(champ_low, [])}
 
     built: dict[str, AramAugmentInfo] = {}
     for row in _OFFLINE_AUGMENT_CATALOG:
@@ -942,7 +943,19 @@ def _build_offline_mayhem_catalog(
                 strength_score=compute_augment_strength_score(t, perf, pop),
             )
 
-    return assign_augment_pool_percentiles(list(built.values()))
+    return tuple(assign_augment_pool_percentiles(list(built.values())))
+
+
+def _build_offline_mayhem_catalog(
+    champion_name: str,
+    traits: list[str] | None = None,
+    damage_type: str = "",
+) -> list[AramAugmentInfo]:
+    """Build a complete multi-rarity offline ARAM: Mayhem catalog with true OP.GG 0..5 tiers."""
+    champ_low = champion_name.strip().lower()
+    traits_key = tuple(sorted(str(t).lower() for t in (traits or ())))
+    dmg_upper = (damage_type or "").strip().upper()
+    return list(_build_offline_mayhem_catalog_cached(champ_low, traits_key, dmg_upper))
 
 
 def _fallback_augments_for_champion(
@@ -1365,6 +1378,11 @@ def parse_opgg_compact_response(text: str) -> Any:
         ch = expr[idx]
         if ch == '"':
             idx += 1
+            start_q = idx
+            next_q = expr.find('"', idx)
+            if next_q != -1 and "\\" not in expr[start_q:next_q]:
+                idx = next_q + 1
+                return expr[start_q:next_q]
             buf: list[str] = []
             while idx < length:
                 c = expr[idx]
@@ -1465,6 +1483,7 @@ class OpggMcpClient:
         self._session_id: str | None = None
         self._req_id = 0
         self._mem_lanes: dict[str, list[ChampionMetaStats]] = {}
+        self._mem_lanes_dicts: dict[str, list[dict[str, Any]]] = {}
         self._mem_lanes_expires_at: float = 0.0
         self._mem_lanes_sort_key: tuple[str, float] | None = None
         self._mem_champ_analysis: dict[str, tuple[float, ChampionMetaStats]] = {}
@@ -1563,6 +1582,31 @@ class OpggMcpClient:
             return list(cached_mem[1])
         return None
 
+    def _clear_derived_lane_caches(self) -> None:
+        self._mem_lanes_dicts.clear()
+
+    def get_lane_meta_dicts(self, role: str, stats: list[ChampionMetaStats]) -> list[dict[str, Any]]:
+        """Return pre-serialized ChampionMetaStats dicts for a role when backed by _mem_lanes."""
+        norm_role = role.upper()
+        mem_stats = self._mem_lanes.get(norm_role)
+        now = time.monotonic()
+        if mem_stats is not None and now < self._mem_lanes_expires_at and len(mem_stats) == len(stats):
+            cached = self._mem_lanes_dicts.get(norm_role)
+            if cached is None:
+                cached = [c.model_dump() for c in mem_stats]
+                self._mem_lanes_dicts[norm_role] = cached
+            return list(cached)
+        return [c.model_dump() for c in stats]
+
+    def get_all_roles_meta_dicts(
+        self, all_roles: dict[str, list[ChampionMetaStats]]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return pre-serialized dicts across all roles, caching whenever backed by _mem_lanes."""
+        return {
+            r: self.get_lane_meta_dicts(r, stats)
+            for r, stats in all_roles.items()
+        }
+
     def trim_expired_caches(self) -> int:
         """Evict expired entries from in-memory OP.GG caches without discarding fresh data."""
         now = time.monotonic()
@@ -1570,6 +1614,7 @@ class OpggMcpClient:
         if self._mem_lanes and now >= self._mem_lanes_expires_at:
             removed += len(self._mem_lanes)
             self._mem_lanes.clear()
+            self._clear_derived_lane_caches()
             self._mem_lanes_expires_at = 0.0
             self._mem_lanes_sort_key = None
         for store in (
@@ -1588,6 +1633,7 @@ class OpggMcpClient:
     def invalidate_memory_cache(self) -> None:
         """Clear in-memory OP.GG caches and outage backoff (called when Settings change)."""
         self._mem_lanes.clear()
+        self._clear_derived_lane_caches()
         self._mem_lanes_expires_at = 0.0
         self._mem_lanes_sort_key = None
         self._mem_champ_analysis.clear()
@@ -1663,7 +1709,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.3"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.4"},
                 },
             )
 
@@ -1719,7 +1765,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.5.3",
+                "client_app": "DraftSage/0.5.4",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1727,6 +1773,7 @@ class OpggMcpClient:
             return {}
 
         parsed_all: dict[str, list[ChampionMetaStats]] = {}
+        cache_batch: list[tuple[str, Any, int]] = []
         for opgg_pos, norm_role in _OPGG_POS_TO_ROLE.items():
             rows = positions.get(opgg_pos)
             if not isinstance(rows, list) or not rows:
@@ -1736,13 +1783,18 @@ class OpggMcpClient:
                 parsed_all[norm_role] = parsed
                 if self.cache:
                     cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
-                    self.cache.set(
-                        cache_key,
-                        [c.model_dump(mode="json") for c in parsed],
-                        ttl_seconds=self.cache_ttl_seconds,
+                    cache_batch.append(
+                        (
+                            cache_key,
+                            [c.model_dump(mode="json") for c in parsed],
+                            self.cache_ttl_seconds,
+                        )
                     )
+        if self.cache and cache_batch:
+            self.cache.set_many(cache_batch)
         if parsed_all:
             self._mem_lanes = parsed_all
+            self._clear_derived_lane_caches()
             self._mem_lanes_expires_at = time.monotonic() + min(self.cache_ttl_seconds, 1800)
             self._mem_lanes_sort_key = (self.ranking_priority, self.min_pick_rate)
             self._live_fail_until = 0.0
@@ -1768,6 +1820,7 @@ class OpggMcpClient:
                 min_pick_rate=self.min_pick_rate,
             )
             self._mem_lanes[norm_role] = re_sorted
+            self._mem_lanes_dicts.pop(norm_role, None)
             return list(re_sorted)
 
         cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
@@ -1783,6 +1836,7 @@ class OpggMcpClient:
                     min_pick_rate=self.min_pick_rate,
                 )
                 self._mem_lanes[norm_role] = sorted_stats
+                self._mem_lanes_dicts.pop(norm_role, None)
                 self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
                 return sorted_stats
 
@@ -1802,12 +1856,13 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.5.3",
+                        "client_app": "DraftSage/0.5.4",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
                 if parsed:
                     self._mem_lanes[norm_role] = parsed
+                    self._mem_lanes_dicts.pop(norm_role, None)
                     self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
                     self._live_fail_until = 0.0
                     if self.cache:
@@ -1953,6 +2008,7 @@ class OpggMcpClient:
                 for role in roles
             }
             self._mem_lanes = re_sorted_all
+            self._clear_derived_lane_caches()
             self._mem_lanes_sort_key = want_sort_key
             return {role: list(re_sorted_all[role]) for role in roles}
 
@@ -1972,6 +2028,7 @@ class OpggMcpClient:
                     )
             if len(cached_all) == len(roles):
                 self._mem_lanes = cached_all
+                self._clear_derived_lane_caches()
                 self._mem_lanes_expires_at = now + min(self.cache_ttl_seconds, 1800)
                 self._mem_lanes_sort_key = want_sort_key
                 return {role: list(cached_all[role]) for role in roles}
@@ -1998,6 +2055,7 @@ class OpggMcpClient:
         }
         if self._live_fail_until > time.monotonic():
             self._mem_lanes = offline_all
+            self._clear_derived_lane_caches()
             self._mem_lanes_expires_at = self._live_fail_until
             self._mem_lanes_sort_key = want_sort_key
         return {role: list(offline_all[role]) for role in roles}
@@ -2095,7 +2153,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.3",
+            "client_app": "DraftSage/0.5.4",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2235,7 +2293,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.3",
+                        "client_app": "DraftSage/0.5.4",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2395,7 +2453,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.3",
+                        "client_app": "DraftSage/0.5.4",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2533,7 +2591,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.3",
+                        "client_app": "DraftSage/0.5.4",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None

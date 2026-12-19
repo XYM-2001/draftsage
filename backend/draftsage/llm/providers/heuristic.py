@@ -261,15 +261,16 @@ class StatisticalFallbackProvider(LLMProvider):
         system_instruction: str,
         user_prompt: str,
         context: dict[str, Any],
+        precomputed_scored: list[dict[str, Any]] | None = None,
     ) -> LLMCallResult:
         game_mode = context.get("game_mode", "draft")
         turn_type = context.get("turn_type", "pick")
         if game_mode in {"aram", "aram_mayhem"}:
             payload = self._recommend_aram_picks(context)
         elif turn_type == "ban":
-            payload = self._recommend_bans(context)
+            payload = self._recommend_bans(context, precomputed_scored=precomputed_scored)
         else:
-            payload = self._recommend_picks(context)
+            payload = self._recommend_picks(context, precomputed_scored=precomputed_scored)
         return LLMCallResult(
             payload=payload,
             provider_id=self.provider_id,
@@ -293,25 +294,32 @@ class StatisticalFallbackProvider(LLMProvider):
         never_ban_lower = unavailable | ally_lower | ({self_intent_low} if self_intent_low else set())
         self_intent_weaknesses: list[dict[str, Any]] = list(context.get("self_intent_weaknesses", []) or [])
         enemy_champs: list[str] = context.get("enemy_champions", [])
+        enemy_champs_low: frozenset[str] = frozenset(str(e).lower() for e in enemy_champs)
         comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
         min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
         threat_scores: dict[str, dict[str, Any]] = {}
+        meta_by_low: dict[str, dict[str, Any]] = {}
+        for st in meta_stats:
+            cname = str(st.get("champion_name", "")).lower()
+            if cname and cname not in meta_by_low:
+                meta_by_low[cname] = st
+        for r_stats in all_roles_meta.values():
+            for st in r_stats:
+                cname = str(st.get("champion_name", "")).lower()
+                if cname and cname not in meta_by_low:
+                    meta_by_low[cname] = st
 
         def _add_tag(entry: dict[str, Any], tag_name: str) -> None:
             if tag_name not in entry["fit_tags"]:
                 entry["fit_tags"].append(tag_name)
 
         def _find_meta_stat(cname_low: str, fallback_wr: float = 51.0) -> dict[str, Any]:
-            for st in meta_stats:
-                if str(st.get("champion_name", "")).lower() == cname_low:
-                    return st
-            for r_stats in all_roles_meta.values():
-                for st in r_stats:
-                    if str(st.get("champion_name", "")).lower() == cname_low:
-                        return st
+            found = meta_by_low.get(cname_low)
+            if found is not None:
+                return found
             return {
                 "champion_name": cname_low.title(),
                 "win_rate": round(fallback_wr, 1),
@@ -323,7 +331,8 @@ class StatisticalFallbackProvider(LLMProvider):
 
         def _ensure_entry(stat: dict[str, Any], same_role: bool) -> dict[str, Any]:
             name = stat["champion_name"]
-            if name not in threat_scores:
+            entry = threat_scores.get(name)
+            if entry is None:
                 wr = float(stat.get("win_rate", 50.0))
                 br = float(stat.get("ban_rate", 5.0))
                 pr = float(stat.get("pick_rate", 5.0))
@@ -356,7 +365,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     fit_tags.append("TOP_WR_BAN")
                 if presence >= 22.0 and pr >= min_pick_rate:
                     fit_tags.append("HIGH_PRESENCE")
-                threat_scores[name] = {
+                entry = {
                     "stat": stat,
                     "score": base,
                     "ally_threats": [],
@@ -369,11 +378,13 @@ class StatisticalFallbackProvider(LLMProvider):
                     "hover_bonus": 0.0,
                     "ally_shield_bonus": 0.0,
                     "ally_shield_seen": set(),
+                    "counters_hover_seen": False,
                     "delta": 0.0,
                     "presence": round(presence, 1),
                     "same_role": same_role,
                 }
-            return threat_scores[name]
+                threat_scores[name] = entry
+            return entry
 
         for stat in meta_stats:
             low = stat["champion_name"].lower()
@@ -404,11 +415,13 @@ class StatisticalFallbackProvider(LLMProvider):
                 entry["counters_hover"].append(
                     f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
                 )
+                entry["counters_hover_seen"] = True
                 entry["delta"] = max(entry["delta"], delta)
                 _add_tag(entry, "HOVER_CTR")
 
         # Prioritize high-WR threats across ALL roles that counter allies/hover or complete enemy combos
         for r_name, r_stats in all_roles_meta.items():
+            same_role = r_name == role
             for stat in r_stats:
                 low = stat["champion_name"].lower()
                 if low in never_ban_lower:
@@ -417,21 +430,22 @@ class StatisticalFallbackProvider(LLMProvider):
                     opp = edge["opponent"]
                     opp_low = opp.lower()
                     if self_intent_low and opp_low == self_intent_low:
-                        entry = _ensure_entry(stat, same_role=(r_name == role))
+                        entry = _ensure_entry(stat, same_role=same_role)
                         delta = abs(float(edge.get("delta", 2.0)))
                         add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
                         if add_pts > 0:
                             entry["score"] += add_pts
                             entry["hover_bonus"] += add_pts
-                        if not any(opp.lower() in note.lower() for note in entry["counters_hover"]):
+                        if not entry["counters_hover_seen"]:
                             my_wr = round(100.0 - float(edge.get("win_rate", 52.5)), 1)
                             entry["counters_hover"].append(
                                 f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
                             )
+                            entry["counters_hover_seen"] = True
                         entry["delta"] = max(entry["delta"], delta)
                         _add_tag(entry, "HOVER_CTR")
                     elif opp_low in ally_lower:
-                        entry = _ensure_entry(stat, same_role=(r_name == role))
+                        entry = _ensure_entry(stat, same_role=same_role)
                         if opp_low not in entry["ally_shield_seen"]:
                             entry["ally_shield_seen"].add(opp_low)
                             delta = abs(float(edge.get("delta", 2.0)))
@@ -444,15 +458,16 @@ class StatisticalFallbackProvider(LLMProvider):
                             )
                             entry["delta"] = max(entry["delta"], delta)
                             _add_tag(entry, "ALLY_SHIELD")
-                for syn in stat.get("synergies", []):
-                    if any(e.lower() == syn["ally"].lower() for e in enemy_champs):
-                        entry = _ensure_entry(stat, same_role=(r_name == role))
-                        s_delta = abs(float(syn.get("synergy_delta", 2.0)))
-                        entry["score"] += s_delta * 4.8
-                        entry["synergy_denial"].append(
-                            f"Denies {syn['ally']}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
-                        )
-                        _add_tag(entry, "COMBO_DENY")
+                if enemy_champs_low:
+                    for syn in stat.get("synergies", []):
+                        if str(syn.get("ally", "")).lower() in enemy_champs_low:
+                            entry = _ensure_entry(stat, same_role=same_role)
+                            s_delta = abs(float(syn.get("synergy_delta", 2.0)))
+                            entry["score"] += s_delta * 4.8
+                            entry["synergy_denial"].append(
+                                f"Denies {syn['ally']}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
+                            )
+                            _add_tag(entry, "COMBO_DENY")
 
         # Protect hovered/picked teammates via live OP.GG weakness edges (deduped per (ban_target, ally))
         ally_hover_weaknesses: dict[str, list[dict[str, Any]]] = context.get("ally_hover_weaknesses") or {}
@@ -578,12 +593,16 @@ class StatisticalFallbackProvider(LLMProvider):
         ranked = sorted(threat_scores.values(), key=lambda x: x["score"], reverse=True)
         return ranked
 
-    def _recommend_bans(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+    def _recommend_bans(
+        self,
+        context: dict[str, Any],
+        precomputed_scored: list[dict[str, Any]] | None = None,
+    ) -> DraftRecommendationPayload:
         role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
         comfort_pool: list[str] = context.get("comfort_pool", [])
         ally_all: list[str] = context.get("ally_champions", [])
         self_intent = str(context.get("self_intent_champion", "") or "")
-        ranked = self.score_ban_candidates(context)
+        ranked = precomputed_scored if precomputed_scored is not None else self.score_ban_candidates(context)
 
         recs: list[ChampionRecommendation] = []
         for idx, item in enumerate(ranked[:4], start=1):
@@ -797,13 +816,15 @@ class StatisticalFallbackProvider(LLMProvider):
             else:
                 skew_severity = "moderate"
 
+        enemy_champs_low: frozenset[str] = frozenset(str(e).lower() for e in enemy_champs)
+        ally_by_low: dict[str, str] = {str(a).lower(): str(a) for a in ally_champs}
         needs_frontline = allies_picked >= 2 and allies_tanks == 0
         needs_waveclear = allies_picked >= 3 and allies_waveclear == 0
-        ally_names_low = {a.lower() for a in ally_champs}
+        ally_names_low = set(ally_by_low.keys())
         has_ally_yasuo = "yasuo" in ally_names_low
         has_ally_orianna = "orianna" in ally_names_low
         has_ally_sejuani = "sejuani" in ally_names_low
-        has_enemy_sylas = any(e.lower() == "sylas" for e in enemy_champs)
+        has_enemy_sylas = "sylas" in enemy_champs_low
         has_dive_or_assassin = bool(
             enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
         )
@@ -811,13 +832,22 @@ class StatisticalFallbackProvider(LLMProvider):
         has_multi_tank = "Multi-Tank" in enemy_threats or enemy_tanks >= 2
 
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
+        traits_by_low: dict[str, frozenset[str]] = {
+            k: frozenset(v.get("traits", ())) for k, v in champ_traits.items()
+        }
+        dmg_by_low: dict[str, str] = {
+            k: str(v.get("damage_type", "") or "") for k, v in champ_traits.items()
+        }
+        roles_len_by_low: dict[str, int] = {
+            k: len(v.get("roles", ())) for k, v in champ_traits.items()
+        }
         ally_roles = {str(k).upper(): str(v) for k, v in (context.get("ally_roles") or {}).items() if v}
         ally_jgl_name = ally_roles.get("JUNGLE", "")
         ally_jgl_low = ally_jgl_name.lower()
         ally_mid_name = ally_roles.get("MIDDLE", "")
         ally_mid_low = ally_mid_name.lower()
         ally_top_low = ally_roles.get("TOP", "").lower()
-        ally_top_dmg = champ_traits.get(ally_top_low, {}).get("damage_type", "") if ally_top_low else ""
+        ally_top_dmg = dmg_by_low.get(ally_top_low, "") if ally_top_low else ""
         has_real_riot_profile = bool(context.get("has_real_riot_profile", False))
 
         raw_allies_rem = context.get("allies_remaining_to_pick")
@@ -828,29 +858,22 @@ class StatisticalFallbackProvider(LLMProvider):
         enemy_melee = int(enemy_comp.get("melee_count", 0) or 0)
         channel_threat_names = [str(e) for e in enemy_champs if e.lower() in _CHANNEL_RESET_THREATS]
         channel_reset_cnt = len(channel_threat_names)
-        high_dash_cnt = sum(1 for e in enemy_champs if e.lower() in _HIGH_MOBILITY_DASH_THREATS)
-        projectile_cnt = sum(1 for e in enemy_champs if e.lower() in _KEY_PROJECTILE_THREATS)
-        stealth_cnt = sum(1 for e in enemy_champs if e.lower() in _STEALTH_AMBUSH_THREATS)
+        high_dash_cnt = sum(1 for e in enemy_champs_low if e in _HIGH_MOBILITY_DASH_THREATS)
+        projectile_cnt = sum(1 for e in enemy_champs_low if e in _KEY_PROJECTILE_THREATS)
+        stealth_cnt = sum(1 for e in enemy_champs_low if e in _STEALTH_AMBUSH_THREATS)
         enemy_gankers = [str(e) for e in enemy_champs if e.lower() in _HIGH_PRESSURE_GANK_JUNGLERS]
         ally_gank_setup_cnt = sum(
             1
-            for a in ally_champs
-            if a.lower() in _GANK_SETUP_LANERS
-            or "hard_cc" in champ_traits.get(a.lower(), {}).get("traits", [])
+            for a_low in ally_names_low
+            if a_low in _GANK_SETUP_LANERS or "hard_cc" in traits_by_low.get(a_low, ())
         )
         has_enemy_splitpusher = any(
-            "splitpush" in champ_traits.get(e.lower(), {}).get("traits", [])
-            or e.lower() in _SIDELANE_SPLIT_MATCHERS
-            for e in enemy_champs
+            "splitpush" in traits_by_low.get(e_low, ()) or e_low in _SIDELANE_SPLIT_MATCHERS
+            for e_low in enemy_champs_low
         )
 
-        has_enemy_anti_ad = any(
-            "anti_ad" in champ_traits.get(e.lower(), {}).get("traits", [])
-            for e in enemy_champs
-        )
-        ally_partner_traits = (
-            set(champ_traits.get(ally_partner_low, {}).get("traits", [])) if ally_partner_low else set()
-        )
+        has_enemy_anti_ad = any("anti_ad" in traits_by_low.get(e_low, ()) for e_low in enemy_champs_low)
+        ally_partner_traits = traits_by_low.get(ally_partner_low, frozenset()) if ally_partner_low else frozenset()
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
         min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
 
@@ -860,6 +883,61 @@ class StatisticalFallbackProvider(LLMProvider):
             if enemy_partner_low and enemy_low == enemy_partner_low:
                 return (1.25, "enemy bot-lane", 2)
             return (1.0, "", 1)
+
+        # Pre-index board matchup & synergy tables by candidate lowercase name (preserving first-match semantics)
+        enemy_weak_by_cand: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for enemy_name, weaknesses in enemy_weaknesses.items():
+            e_low = enemy_name.lower()
+            seen_cands: set[str] = set()
+            for w in weaknesses:
+                opp_low = str(w.get("opponent", "")).lower()
+                if opp_low and opp_low not in seen_cands:
+                    seen_cands.add(opp_low)
+                    enemy_weak_by_cand.setdefault(opp_low, []).append((enemy_name, e_low, w))
+
+        enemy_strong_by_cand: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for enemy_name, strengths in enemy_strengths.items():
+            e_low = enemy_name.lower()
+            seen_cands = set()
+            for s_edge in strengths:
+                opp_low = str(s_edge.get("opponent", "")).lower()
+                if opp_low and opp_low not in seen_cands:
+                    seen_cands.add(opp_low)
+                    enemy_strong_by_cand.setdefault(opp_low, []).append((enemy_name, e_low, s_edge))
+
+        pred_weak_by_cand: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        pred_strong_by_cand: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        if not direct_enemy_low and predicted_weights:
+            for pname, weaknesses in predicted_weaknesses.items():
+                p_low = pname.lower()
+                if p_low not in predicted_weights:
+                    continue
+                seen_cands = set()
+                for w in weaknesses:
+                    opp_low = str(w.get("opponent", "")).lower()
+                    if opp_low and opp_low not in seen_cands:
+                        seen_cands.add(opp_low)
+                        pred_weak_by_cand.setdefault(opp_low, []).append((pname, p_low, w))
+            for pname, strengths in predicted_strengths.items():
+                p_low = pname.lower()
+                if p_low not in predicted_weights:
+                    continue
+                seen_cands = set()
+                for s_edge in strengths:
+                    opp_low = str(s_edge.get("opponent", "")).lower()
+                    if opp_low and opp_low not in seen_cands:
+                        seen_cands.add(opp_low)
+                        pred_strong_by_cand.setdefault(opp_low, []).append((pname, p_low, s_edge))
+
+        ally_syn_by_cand: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+        for ally_name, ally_syns in ally_synergies_board.items():
+            a_low = ally_name.lower()
+            seen_cands = set()
+            for s in ally_syns:
+                cand_low = str(s.get("ally", "")).lower()
+                if cand_low and cand_low not in seen_cands:
+                    seen_cands.add(cand_low)
+                    ally_syn_by_cand.setdefault(cand_low, []).append((ally_name, a_low, s))
 
         scored: list[dict[str, Any]] = []
         for stat in meta_stats:
@@ -891,58 +969,50 @@ class StatisticalFallbackProvider(LLMProvider):
             vs_neg_entries: list[tuple[int, float, str]] = []
             seen_enemy_edges: set[str] = set()
 
-            for enemy_name, weaknesses in enemy_weaknesses.items():
-                e_low = enemy_name.lower()
+            for enemy_name, e_low, w in enemy_weak_by_cand.get(low, ()):
                 if e_low in seen_enemy_edges:
                     continue
-                for w in weaknesses:
-                    if str(w.get("opponent", "")).lower() == low:
-                        raw_d = float(w.get("delta", -2.2))
-                        enemy_wr = float(w.get("win_rate", 47.5))
-                        cand_wr = round(100.0 - enemy_wr, 1)
-                        if cand_wr <= 50.0 and raw_d >= 0.0:
-                            break
-                        d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
-                        w_mult, w_label, prio = _enemy_weight(e_low)
-                        counter_delta += d
-                        weighted_counter_pts += d * w_mult
-                        seen_enemy_edges.add(e_low)
-                        lbl = f" ({w_label})" if w_label else ""
-                        counter_notes.append(
-                            f"Counters enemy {enemy_name}{lbl} ({cand_wr:.1f}% WR, +{d:.1f}%)"
-                        )
-                        vs_pos_entries.append((prio, d, f"{enemy_name}({cand_wr:.0f}%)"))
-                        break
+                raw_d = float(w.get("delta", -2.2))
+                enemy_wr = float(w.get("win_rate", 47.5))
+                cand_wr = round(100.0 - enemy_wr, 1)
+                if cand_wr <= 50.0 and raw_d >= 0.0:
+                    continue
+                d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
+                w_mult, w_label, prio = _enemy_weight(e_low)
+                counter_delta += d
+                weighted_counter_pts += d * w_mult
+                seen_enemy_edges.add(e_low)
+                lbl = f" ({w_label})" if w_label else ""
+                counter_notes.append(
+                    f"Counters enemy {enemy_name}{lbl} ({cand_wr:.1f}% WR, +{d:.1f}%)"
+                )
+                vs_pos_entries.append((prio, d, f"{enemy_name}({cand_wr:.0f}%)"))
 
-            for enemy_name, strengths in enemy_strengths.items():
-                e_low = enemy_name.lower()
+            for enemy_name, e_low, s_edge in enemy_strong_by_cand.get(low, ()):
                 if e_low in seen_enemy_edges:
                     continue
-                for s_edge in strengths:
-                    if str(s_edge.get("opponent", "")).lower() == low:
-                        raw_d = float(s_edge.get("delta", 2.0))
-                        enemy_wr = float(s_edge.get("win_rate", 52.0))
-                        cand_wr = round(100.0 - enemy_wr, 1)
-                        if cand_wr >= 50.0 and raw_d <= 0.0:
-                            break
-                        d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
-                        w_mult, w_label, prio = _enemy_weight(e_low)
-                        counter_delta += d
-                        weighted_counter_pts += d * w_mult
-                        seen_enemy_edges.add(e_low)
-                        lbl = f" ({w_label})" if w_label else ""
-                        counter_notes.append(
-                            f"Countered by {enemy_name}{lbl} ({cand_wr:.1f}% WR, {d:.1f}%)"
-                        )
-                        vs_neg_entries.append((prio, abs(d), f"{enemy_name}({cand_wr:.0f}%)"))
-                        break
+                raw_d = float(s_edge.get("delta", 2.0))
+                enemy_wr = float(s_edge.get("win_rate", 52.0))
+                cand_wr = round(100.0 - enemy_wr, 1)
+                if cand_wr >= 50.0 and raw_d <= 0.0:
+                    continue
+                d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
+                w_mult, w_label, prio = _enemy_weight(e_low)
+                counter_delta += d
+                weighted_counter_pts += d * w_mult
+                seen_enemy_edges.add(e_low)
+                lbl = f" ({w_label})" if w_label else ""
+                counter_notes.append(
+                    f"Countered by {enemy_name}{lbl} ({cand_wr:.1f}% WR, {d:.1f}%)"
+                )
+                vs_neg_entries.append((prio, abs(d), f"{enemy_name}({cand_wr:.0f}%)"))
 
             # Fallback to candidate's own strong_against / weak_against snapshot edges for uncovered enemies
-            for edge in stat.get("strong_against", []):
-                opp_low = str(edge.get("opponent", "")).lower()
-                if opp_low in seen_enemy_edges:
-                    continue
-                if any(e.lower() == opp_low for e in enemy_champs):
+            if enemy_champs_low:
+                for edge in stat.get("strong_against", ()):
+                    opp_low = str(edge.get("opponent", "")).lower()
+                    if opp_low in seen_enemy_edges or opp_low not in enemy_champs_low:
+                        continue
                     seen_enemy_edges.add(opp_low)
                     cand_wr = float(edge.get("win_rate", 52.0))
                     raw_d = float(edge.get("delta", 0.0))
@@ -956,11 +1026,10 @@ class StatisticalFallbackProvider(LLMProvider):
                     )
                     vs_pos_entries.append((prio, d, f"{edge['opponent']}({cand_wr:.0f}%)"))
 
-            for edge in stat.get("weak_against", []):
-                opp_low = str(edge.get("opponent", "")).lower()
-                if opp_low in seen_enemy_edges:
-                    continue
-                if any(e.lower() == opp_low for e in enemy_champs):
+                for edge in stat.get("weak_against", ()):
+                    opp_low = str(edge.get("opponent", "")).lower()
+                    if opp_low in seen_enemy_edges or opp_low not in enemy_champs_low:
+                        continue
                     seen_enemy_edges.add(opp_low)
                     cand_wr = float(edge.get("win_rate", 47.5))
                     raw_d = float(edge.get("delta", 0.0))
@@ -977,51 +1046,43 @@ class StatisticalFallbackProvider(LLMProvider):
             # 1B. Counter evaluation vs PREDICTED (guessed) enemy lane opponent when unrevealed
             if not direct_enemy_low and predicted_weights:
                 seen_pred_edges: set[str] = set()
-                for pname, weaknesses in predicted_weaknesses.items():
-                    p_low = pname.lower()
-                    if p_low in seen_pred_edges or p_low in seen_enemy_edges or p_low not in predicted_weights:
+                for pname, p_low, w in pred_weak_by_cand.get(low, ()):
+                    if p_low in seen_pred_edges or p_low in seen_enemy_edges:
                         continue
-                    for w in weaknesses:
-                        if str(w.get("opponent", "")).lower() == low:
-                            raw_d = float(w.get("delta", -2.0))
-                            enemy_wr = float(w.get("win_rate", 47.5))
-                            cand_wr = round(100.0 - enemy_wr, 1)
-                            if cand_wr <= 50.0 and raw_d >= 0.0:
-                                break
-                            pw = predicted_weights[p_low]
-                            d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
-                            counter_delta += round(d * pw, 2)
-                            weighted_counter_pts += d * pw
-                            seen_pred_edges.add(p_low)
-                            counter_notes.append(
-                                f"Counters guessed enemy {role} {pname} ({cand_wr:.1f}% WR, +{d:.1f}%)"
-                            )
-                            vs_pos_entries.append((2, d * pw, f"~{pname}({cand_wr:.0f}%)"))
-                            break
-
-                for pname, strengths in predicted_strengths.items():
-                    p_low = pname.lower()
-                    if p_low in seen_pred_edges or p_low in seen_enemy_edges or p_low not in predicted_weights:
+                    raw_d = float(w.get("delta", -2.0))
+                    enemy_wr = float(w.get("win_rate", 47.5))
+                    cand_wr = round(100.0 - enemy_wr, 1)
+                    if cand_wr <= 50.0 and raw_d >= 0.0:
                         continue
-                    for s_edge in strengths:
-                        if str(s_edge.get("opponent", "")).lower() == low:
-                            raw_d = float(s_edge.get("delta", 2.0))
-                            enemy_wr = float(s_edge.get("win_rate", 52.0))
-                            cand_wr = round(100.0 - enemy_wr, 1)
-                            if cand_wr >= 50.0 and raw_d <= 0.0:
-                                break
-                            pw = predicted_weights[p_low]
-                            d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
-                            counter_delta += round(d * pw, 2)
-                            weighted_counter_pts += d * pw
-                            seen_pred_edges.add(p_low)
-                            counter_notes.append(
-                                f"Risk vs guessed enemy {role} {pname} ({cand_wr:.1f}% WR, {d:.1f}%)"
-                            )
-                            vs_neg_entries.append((2, abs(d * pw), f"~{pname}({cand_wr:.0f}%)"))
-                            break
+                    pw = predicted_weights[p_low]
+                    d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
+                    counter_delta += round(d * pw, 2)
+                    weighted_counter_pts += d * pw
+                    seen_pred_edges.add(p_low)
+                    counter_notes.append(
+                        f"Counters guessed enemy {role} {pname} ({cand_wr:.1f}% WR, +{d:.1f}%)"
+                    )
+                    vs_pos_entries.append((2, d * pw, f"~{pname}({cand_wr:.0f}%)"))
 
-                for edge in stat.get("strong_against", []):
+                for pname, p_low, s_edge in pred_strong_by_cand.get(low, ()):
+                    if p_low in seen_pred_edges or p_low in seen_enemy_edges:
+                        continue
+                    raw_d = float(s_edge.get("delta", 2.0))
+                    enemy_wr = float(s_edge.get("win_rate", 52.0))
+                    cand_wr = round(100.0 - enemy_wr, 1)
+                    if cand_wr >= 50.0 and raw_d <= 0.0:
+                        continue
+                    pw = predicted_weights[p_low]
+                    d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
+                    counter_delta += round(d * pw, 2)
+                    weighted_counter_pts += d * pw
+                    seen_pred_edges.add(p_low)
+                    counter_notes.append(
+                        f"Risk vs guessed enemy {role} {pname} ({cand_wr:.1f}% WR, {d:.1f}%)"
+                    )
+                    vs_neg_entries.append((2, abs(d * pw), f"~{pname}({cand_wr:.0f}%)"))
+
+                for edge in stat.get("strong_against", ()):
                     opp_low = str(edge.get("opponent", "")).lower()
                     if opp_low in predicted_weights and opp_low not in seen_pred_edges and opp_low not in seen_enemy_edges:
                         seen_pred_edges.add(opp_low)
@@ -1036,7 +1097,7 @@ class StatisticalFallbackProvider(LLMProvider):
                         )
                         vs_pos_entries.append((2, d * pw, f"~{edge['opponent']}({cand_wr:.0f}%)"))
 
-                for edge in stat.get("weak_against", []):
+                for edge in stat.get("weak_against", ()):
                     opp_low = str(edge.get("opponent", "")).lower()
                     if opp_low in predicted_weights and opp_low not in seen_pred_edges and opp_low not in seen_enemy_edges:
                         seen_pred_edges.add(opp_low)
@@ -1096,36 +1157,32 @@ class StatisticalFallbackProvider(LLMProvider):
                         _add_fit_tag("WEAK_DUO")
 
             # Check LIVE ally_board_synergies FIRST so fresh OP.GG Bot+Sup duo stats win over stale snapshots!
-            for ally_name, ally_syns in ally_synergies_board.items():
-                a_low = ally_name.lower()
+            for ally_name, a_low, s in ally_syn_by_cand.get(low, ()):
                 if a_low in seen_ally_edges:
                     continue
-                for s in ally_syns:
-                    if str(s.get("ally", "")).lower() == low:
-                        duo_wr = float(s.get("win_rate", 50.0))
-                        raw_sd = s.get("synergy_delta")
-                        sd = float(raw_sd) if raw_sd is not None and float(raw_sd) != 0.0 else round(duo_wr - 50.0, 2)
-                        seen_ally_edges.add(a_low)
-                        _record_ally_syn(ally_name, a_low, sd, duo_wr)
-                        break
+                duo_wr = float(s.get("win_rate", 50.0))
+                raw_sd = s.get("synergy_delta")
+                sd = float(raw_sd) if raw_sd is not None and float(raw_sd) != 0.0 else round(duo_wr - 50.0, 2)
+                seen_ally_edges.add(a_low)
+                _record_ally_syn(ally_name, a_low, sd, duo_wr)
 
             # Fallback to candidate's own snapshot synergies for allies not covered by live lookup
-            for syn in stat.get("synergies", []):
-                a_low = str(syn.get("ally", "")).lower()
-                if a_low in seen_ally_edges:
-                    continue
-                matched_ally = next((a for a in ally_champs if a.lower() == a_low), "")
-                if matched_ally:
-                    duo_wr = float(syn.get("win_rate", 50.0))
-                    raw_sd = syn.get("synergy_delta")
-                    sd = float(raw_sd) if raw_sd is not None and float(raw_sd) != 0.0 else round(duo_wr - 50.0, 2)
-                    seen_ally_edges.add(a_low)
-                    _record_ally_syn(matched_ally, a_low, sd, duo_wr)
+            if ally_by_low:
+                for syn in stat.get("synergies", ()):
+                    a_low = str(syn.get("ally", "")).lower()
+                    if a_low in seen_ally_edges:
+                        continue
+                    matched_ally = ally_by_low.get(a_low, "")
+                    if matched_ally:
+                        duo_wr = float(syn.get("win_rate", 50.0))
+                        raw_sd = syn.get("synergy_delta")
+                        sd = float(raw_sd) if raw_sd is not None and float(raw_sd) != 0.0 else round(duo_wr - 50.0, 2)
+                        seen_ally_edges.add(a_low)
+                        _record_ally_syn(matched_ally, a_low, sd, duo_wr)
 
             # 2B. Curated Iconic Bot+Sup Duo & Bidirectional Archetype Synergy
-            traits_info = champ_traits.get(low, {})
-            dmg = traits_info.get("damage_type", "")
-            traits = set(traits_info.get("traits", []))
+            dmg = dmg_by_low.get(low, "")
+            traits = traits_by_low.get(low, frozenset())
 
             if is_bot_duo and ally_partner_low and (duo_live_sd is None or duo_live_sd > -0.8):
                 pair_key = frozenset({low, ally_partner_low})
@@ -1712,7 +1769,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     counter_notes.append(
                         f"Blind-pick risk: sharp hard-counters remain open ({enemies_remaining or 'multiple'} enemy picks left)"
                     )
-                if len(traits_info.get("roles", [])) >= 2 and (
+                if roles_len_by_low.get(low, 0) >= 2 and (
                     enemies_remaining >= 2
                     or lane_read.get("pick_position_mode") == "blind_pick"
                     or allies_picked >= 1
@@ -1896,7 +1953,11 @@ class StatisticalFallbackProvider(LLMProvider):
 
         return scored
 
-    def _recommend_picks(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+    def _recommend_picks(
+        self,
+        context: dict[str, Any],
+        precomputed_scored: list[dict[str, Any]] | None = None,
+    ) -> DraftRecommendationPayload:
         role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
         enemy_champs: list[str] = context.get("enemy_champions", [])
         ally_champs: list[str] = context.get("ally_champions", [])
@@ -1941,7 +2002,7 @@ class StatisticalFallbackProvider(LLMProvider):
             enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
         )
 
-        scored = self.score_pick_candidates(context)
+        scored = precomputed_scored if precomputed_scored is not None else self.score_pick_candidates(context)
 
         # Hard comp-sanity filter for selection pool:
         # When team has a critical AP skew (3+ AP carry pressure), never let pure AP champions flood the top 4 if viable AD/MIXED exist.

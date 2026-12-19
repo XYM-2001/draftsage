@@ -4750,6 +4750,12 @@ button.draft-slot--editable:hover {
   contain: layout style;
 }
 
+.picker-champ-btn,
+.meta-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 48px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

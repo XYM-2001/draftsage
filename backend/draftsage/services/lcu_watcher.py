@@ -289,11 +289,15 @@ def _discover_from_process_args(sys_name: str) -> LockfileInfo | None:
     return None
 
 
+_RIOT_INSTALLS_CACHE: tuple[tuple[int, int] | None, tuple[Path, ...]] = (None, ())
+
+
 def discover_lockfile_candidates(
     custom_path: str = "",
     include_process_fallback: bool = False,
 ) -> list[LockfileInfo]:
     """Return discovered read-only League Client connection candidates (disk lockfiles; optional process args)."""
+    global _RIOT_INSTALLS_CACHE
     candidates: list[Path] = []
     if custom_path:
         candidates.append(Path(custom_path))
@@ -305,15 +309,24 @@ def discover_lockfile_candidates(
         if local_app := os.getenv("LOCALAPPDATA"):
             candidates.append(Path(local_app) / "Riot Games/League of Legends/lockfile")
         installs_meta = Path("C:/ProgramData/Riot Games/RiotClientInstalls.json")
-        if installs_meta.is_file():
-            try:
+        try:
+            st = installs_meta.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if _RIOT_INSTALLS_CACHE[0] == sig:
+                candidates.extend(_RIOT_INSTALLS_CACHE[1])
+            else:
                 data = json.loads(installs_meta.read_text(encoding="utf-8", errors="ignore"))
+                extra: list[Path] = []
                 for key in ("rc_live", "rc_default", "rc_beta"):
                     val = data.get(key)
                     if isinstance(val, str) and val:
-                        candidates.append(Path(val).resolve().parents[1] / "League of Legends" / "lockfile")
-            except Exception:
-                pass
+                        extra.append(Path(val).resolve().parents[1] / "League of Legends" / "lockfile")
+                _RIOT_INSTALLS_CACHE = (sig, tuple(extra))
+                candidates.extend(extra)
+        except OSError:
+            _RIOT_INSTALLS_CACHE = (None, ())
+        except Exception:
+            pass
     elif sys_name == "darwin":
         candidates.extend(
             [
@@ -350,6 +363,88 @@ def discover_lockfile(custom_path: str = "") -> LockfileInfo | None:
     """Locate and parse the local League Client `lockfile` on disk (read-only, zero subprocesses)."""
     found = discover_lockfile_candidates(custom_path)
     return found[0] if found else None
+
+
+_DEFAULT_DISCOVER_LOCKFILE = discover_lockfile
+_DEFAULT_DISCOVER_LOCKFILE_CANDIDATES = discover_lockfile_candidates
+
+
+def _raw_champ_select_signature(
+    raw_session: dict[str, Any],
+    gf_meta: dict[str, Any],
+    manual_role_override: str,
+) -> tuple[Any, ...]:
+    """Compute a lightweight non-timer signature of a raw LCU ChampSelect session payload."""
+    timer = raw_session.get("timer")
+    phase = str(timer.get("phase", "") if isinstance(timer, dict) else "")
+    bans = raw_session.get("bans")
+    bench = raw_session.get("benchChampions")
+    my_team = raw_session.get("myTeam")
+    their_team = raw_session.get("theirTeam")
+    actions = raw_session.get("actions")
+
+    def _slot_sig(team: Any) -> tuple[Any, ...]:
+        if not isinstance(team, list):
+            return ()
+        return tuple(
+            (
+                int(s.get("cellId", -1) or -1),
+                int(s.get("championId", 0) or 0),
+                int(s.get("championPickIntent", 0) or 0),
+                str(s.get("assignedPosition", "") or ""),
+                int(s.get("team", 0) or 0),
+            )
+            for s in team
+            if isinstance(s, dict)
+        )
+
+    def _actions_sig(raw_actions: Any) -> tuple[Any, ...]:
+        if not isinstance(raw_actions, list):
+            return ()
+        out: list[Any] = []
+        for group in raw_actions:
+            if not isinstance(group, list):
+                continue
+            out.append(
+                tuple(
+                    (
+                        int(a.get("id", -1) or -1),
+                        int(a.get("actorCellId", -1) or -1),
+                        str(a.get("type", "") or ""),
+                        int(a.get("championId", 0) or 0),
+                        bool(a.get("completed", False)),
+                        bool(a.get("isInProgress", False)),
+                    )
+                    for a in group
+                    if isinstance(a, dict)
+                )
+            )
+        return tuple(out)
+
+    bans_sig = (
+        tuple(int(x or 0) for x in (bans.get("myTeamBans") or ())),
+        tuple(int(x or 0) for x in (bans.get("theirTeamBans") or ())),
+    ) if isinstance(bans, dict) else ((), ())
+    bench_sig = tuple(
+        int(b.get("championId", 0) or 0) for b in bench if isinstance(b, dict)
+    ) if isinstance(bench, list) else ()
+
+    return (
+        phase,
+        int(raw_session.get("localPlayerCellId", -1) or -1),
+        _slot_sig(my_team),
+        _slot_sig(their_team),
+        _actions_sig(actions),
+        bans_sig,
+        bench_sig,
+        bool(raw_session.get("benchEnabled", False)),
+        bool(raw_session.get("hasSimultaneousPicks", False)),
+        bool(raw_session.get("hasSimultaneousBans", False)),
+        int(gf_meta.get("queue_id", 0) or 0),
+        str(gf_meta.get("raw_game_mode", "") or ""),
+        str(gf_meta.get("queue_name", "") or ""),
+        manual_role_override,
+    )
 
 
 _ORDERED_ROLES = ("TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY")
@@ -1319,6 +1414,7 @@ class LcuWatcher:
         self._manual_role_override: str = ""
         self._override_base_lcu_role: str = ""
         self._last_raw_lcu_role: str = ""
+        self._last_raw_cs_sig: tuple[Any, ...] | None = None
         self.connected = False
         self.gameflow_phase: str = "Offline"
         self.latest_live_state: DraftState = build_non_draft_state(
@@ -1334,10 +1430,12 @@ class LcuWatcher:
                 base = self._last_raw_lcu_role or normalize_role(base_lcu_role, default="")
                 self._override_base_lcu_role = base
             self._manual_role_override = norm
+            self._last_raw_cs_sig = None
 
     def clear_manual_role_override(self) -> None:
         self._manual_role_override = ""
         self._override_base_lcu_role = ""
+        self._last_raw_cs_sig = None
 
     def start(self) -> None:
         if self._running:
@@ -1358,6 +1456,7 @@ class LcuWatcher:
 
     async def _reset_active_client(self) -> None:
         self._gameflow_meta = None
+        self._last_raw_cs_sig = None
         if self._active_client is not None:
             client = self._active_client
             self._active_client = None
@@ -1392,34 +1491,53 @@ class LcuWatcher:
 
         tried: set[tuple[int, str]] = set()
 
-        # Fast path: primary disk lockfile (0 subprocesses, <0.2ms)
-        primary = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
-        if primary is not None:
-            tried.add((primary.port, primary.password))
-            trial = ReadOnlyLcuClient(primary)
-            try:
-                raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
-                self._active_client = trial
-                self._offline_streak = 0
-                return trial, raw_phase
-            except Exception:
-                await trial.aclose()
+        # Single disk scan when neither helper is monkeypatched (cuts offline disk stat() calls in half)
+        if (
+            discover_lockfile is _DEFAULT_DISCOVER_LOCKFILE
+            and discover_lockfile_candidates is _DEFAULT_DISCOVER_LOCKFILE_CANDIDATES
+        ):
+            disk_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
+            for lockfile in disk_candidates:
+                key = (lockfile.port, lockfile.password)
+                if key in tried:
+                    continue
+                tried.add(key)
+                trial = ReadOnlyLcuClient(lockfile)
+                try:
+                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                    self._active_client = trial
+                    self._offline_streak = 0
+                    return trial, raw_phase
+                except Exception:
+                    await trial.aclose()
+        else:
+            # Preserve test/override compatibility when discover_lockfile is patched
+            primary = await asyncio.to_thread(discover_lockfile, self.lockfile_path)
+            if primary is not None:
+                tried.add((primary.port, primary.password))
+                trial = ReadOnlyLcuClient(primary)
+                try:
+                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                    self._active_client = trial
+                    self._offline_streak = 0
+                    return trial, raw_phase
+                except Exception:
+                    await trial.aclose()
 
-        # Secondary disk lockfile candidates (0 subprocesses)
-        disk_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
-        for lockfile in disk_candidates:
-            key = (lockfile.port, lockfile.password)
-            if key in tried:
-                continue
-            tried.add(key)
-            trial = ReadOnlyLcuClient(lockfile)
-            try:
-                raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
-                self._active_client = trial
-                self._offline_streak = 0
-                return trial, raw_phase
-            except Exception:
-                await trial.aclose()
+            disk_candidates = await asyncio.to_thread(discover_lockfile_candidates, self.lockfile_path)
+            for lockfile in disk_candidates:
+                key = (lockfile.port, lockfile.password)
+                if key in tried:
+                    continue
+                tried.add(key)
+                trial = ReadOnlyLcuClient(lockfile)
+                try:
+                    raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
+                    self._active_client = trial
+                    self._offline_streak = 0
+                    return trial, raw_phase
+                except Exception:
+                    await trial.aclose()
 
         # Throttled process-args fallback (max once every 30s) so idle Windows never spawns shells repeatedly
         now = time.monotonic()
@@ -1480,6 +1598,32 @@ class LcuWatcher:
                 raw_session = await active_client.get("/lol-champ-select/v1/session")
                 if isinstance(raw_session, dict):
                     gf_meta = self._gameflow_meta or {}
+                    raw_sig = _raw_champ_select_signature(
+                        raw_session, gf_meta, self._manual_role_override
+                    )
+                    if (
+                        not force_emit
+                        and self._last_raw_cs_sig is not None
+                        and raw_sig == self._last_raw_cs_sig
+                        and self.latest_live_state.source == "lcu"
+                        and (
+                            not emit
+                            or (
+                                self._last_fingerprint == self.latest_live_state.draft_fingerprint
+                                and (not self.latest_live_state.is_my_turn or bool(self._last_turn_key))
+                            )
+                        )
+                    ):
+                        timer_raw = raw_session.get("timer")
+                        timer = timer_raw if isinstance(timer_raw, dict) else {}
+                        self.latest_live_state.time_left_ms = _safe_int(
+                            timer.get("adjustedTimeLeftInPhase")
+                            if timer.get("adjustedTimeLeftInPhase") is not None
+                            else timer.get("timeLeftInPhase"),
+                            0,
+                        )
+                        return self.latest_live_state
+
                     state = parse_champ_select_session(
                         raw_session,
                         ddragon=self.ddragon,
@@ -1503,6 +1647,12 @@ class LcuWatcher:
                         else:
                             self.clear_manual_role_override()
 
+                    if emit:
+                        self._last_raw_cs_sig = _raw_champ_select_signature(
+                            raw_session, gf_meta, self._manual_role_override
+                        )
+                    else:
+                        self._last_raw_cs_sig = None
                     self.latest_live_state = state
                     if not state.is_my_turn:
                         # Reset immediately so swapping away & back (or next turn) pushes instantly

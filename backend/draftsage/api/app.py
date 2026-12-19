@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
@@ -89,6 +89,36 @@ def _refresh_manual_fingerprint(draft: DraftState) -> None:
     draft.draft_fingerprint = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+class StaticCacheHeaderMiddleware:
+    """Pure-ASGI middleware that attaches Cache-Control headers without BaseHTTPMiddleware overhead."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path.startswith("/assets/"):
+            header_val = b"public, max-age=31536000, immutable"
+        elif path == "/" or path.endswith(".html"):
+            header_val = b"no-cache"
+        else:
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_cache(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                if not any(k.lower() == b"cache-control" for k, _ in headers):
+                    headers.append((b"cache-control", header_val))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_cache)
+
+
 class ConnectionManager:
     """Broadcasts live draft turns, AI recommendations, and LLM failover events over WebSocket."""
 
@@ -101,6 +131,19 @@ class ConnectionManager:
 
     def disconnect(self, ws: WebSocket) -> None:
         self._connections.pop(ws, None)
+
+    def has_subscribers(self, event_type: str) -> bool:
+        if not self._connections:
+            return False
+        if event_type in _OVERLAY_WS_EVENTS:
+            return True
+        return any(ch != "overlay" for ch in self._connections.values())
+
+    async def broadcast_model(self, event_type: str, model: BaseModel) -> None:
+        """Skip expensive Pydantic model_dump serialization when no matching client is connected."""
+        if not self.has_subscribers(event_type) and "broadcast" not in self.__dict__:
+            return
+        await self.broadcast(event_type, model.model_dump(mode="json"))
 
     async def broadcast(self, event_type: str, payload: Any) -> None:
         if not self._connections:
@@ -279,7 +322,7 @@ class AppStateContainer:
         }
 
     async def _handle_update_status(self, status: UpdateStatus) -> None:
-        await self.ws_manager.broadcast("update_status", status.model_dump(mode="json"))
+        await self.ws_manager.broadcast_model("update_status", status)
 
     async def startup(self) -> None:
         self._main_loop = asyncio.get_running_loop()
@@ -322,6 +365,7 @@ class AppStateContainer:
             self._prewarm_task = None
         if self.start_lcu and self.config.updates.enabled:
             self.updater.start_background_loop()
+        gc.collect()
 
     async def _prewarm_opgg(self) -> None:
         try:
@@ -546,7 +590,7 @@ class AppStateContainer:
                     sig = self._live_game_signature(live)
                     if sig != last_sig:
                         last_sig = sig
-                        await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
+                        await self.ws_manager.broadcast_model("live_game_state", live)
                     if (
                         live.source == "live_client_api"
                         and not live.is_mayhem
@@ -623,7 +667,7 @@ class AppStateContainer:
             await self.reset_overlay_for_new_match()
 
         if broadcast:
-            await self.ws_manager.broadcast("live_game_state", live.model_dump(mode="json"))
+            await self.ws_manager.broadcast_model("live_game_state", live)
         return live
 
     def attach_overlay_controller(self, controller: Any) -> None:
@@ -669,10 +713,7 @@ class AppStateContainer:
             pass
 
     async def _broadcast_overlay_state(self) -> None:
-        await self.ws_manager.broadcast(
-            "mayhem_overlay_state",
-            self.overlay_state.model_dump(mode="json"),
-        )
+        await self.ws_manager.broadcast_model("mayhem_overlay_state", self.overlay_state)
 
     def _resolve_overlay_champion(self, explicit_champion: str = "") -> str:
         if explicit_champion.strip():
@@ -913,18 +954,25 @@ class AppStateContainer:
                     )
                 ):
                     if self.current_live_game.is_mayhem or self.current_live_game.normalized_mode == "aram_mayhem" or self.current_draft.game_mode == "aram_mayhem":
-                        await self.scan_mayhem_screen_once(manual_trigger=False)
-                        delay = (
-                            1.1
+                        if (
+                            len(self.overlay_state.picked_augments) >= 4
+                            and not self.overlay_state.visible
+                        ):
+                            delay = 15.0
+                        else:
+                            await self.scan_mayhem_screen_once(manual_trigger=False)
                             if (
                                 self.current_live_game.can_select_augment_now
                                 or self.overlay_state.visible
                                 or self._ocr_candidate_streak > 0
-                            )
-                            else 3.5
-                        )
+                            ):
+                                delay = 1.1
+                            elif self.current_live_game.in_game:
+                                delay = 6.0
+                            else:
+                                delay = 3.5
                     else:
-                        delay = 3.5
+                        delay = 6.0
                     await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 return
@@ -1122,7 +1170,7 @@ class AppStateContainer:
             if gen != self._rec_generation:
                 return
             self.latest_recommendation = ai_rec
-            await self.ws_manager.broadcast("recommendation_pushed", ai_rec.model_dump(mode="json"))
+            await self.ws_manager.broadcast_model("recommendation_pushed", ai_rec)
             statuses = await self.router.get_provider_statuses()
             await self.ws_manager.broadcast(
                 "provider_status", [s.model_dump(mode="json") for s in statuses]
@@ -1170,7 +1218,7 @@ class AppStateContainer:
             return instant_rec
 
         self.latest_recommendation = instant_rec
-        await self.ws_manager.broadcast("recommendation_pushed", instant_rec.model_dump(mode="json"))
+        await self.ws_manager.broadcast_model("recommendation_pushed", instant_rec)
 
         if will_run_llm:
             self._bg_llm_task = asyncio.create_task(
@@ -1187,7 +1235,7 @@ class AppStateContainer:
         return instant_rec
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
-        await self.ws_manager.broadcast("provider_failover", event.model_dump(mode="json"))
+        await self.ws_manager.broadcast_model("provider_failover", event)
 
     async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
         """Handle live updates from the League Client watcher without ever blocking future polls."""
@@ -1216,7 +1264,7 @@ class AppStateContainer:
         self.current_draft = draft
         if entering_champ_select:
             self._record_champ_select_context(draft)
-        await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
+        await self.ws_manager.broadcast_model("draft_state", draft)
 
         if draft.gameflow_phase in {"InProgress", "Reconnect"}:
             self._start_live_game_monitor()
@@ -1236,7 +1284,7 @@ class AppStateContainer:
             self._stop_mayhem_ocr_loop()
             if self.current_live_game.in_game:
                 self.current_live_game = LiveGameState()
-                await self.ws_manager.broadcast("live_game_state", self.current_live_game.model_dump(mode="json"))
+                await self.ws_manager.broadcast_model("live_game_state", self.current_live_game)
             if self.overlay_state.visible or self.overlay_state.picked_augments or any(self.overlay_state.offered):
                 await self.reset_overlay_for_new_match()
 
@@ -1300,9 +1348,7 @@ class AppStateContainer:
                     self.latest_recommendation, draft, profile
                 )
                 self.latest_recommendation = sanitized
-                await self.ws_manager.broadcast(
-                    "recommendation_pushed", sanitized.model_dump(mode="json")
-                )
+                await self.ws_manager.broadcast_model("recommendation_pushed", sanitized)
         elif not draft.is_my_turn:
             # Strictly only give recommendations when it is actually the user's turn to Ban or Pick
             self._cancel_background_llm()
@@ -1323,7 +1369,7 @@ class AppStateContainer:
         self.current_draft = draft
         if draft.game_mode == "aram_mayhem":
             self._record_champ_select_context(draft)
-        await self.ws_manager.broadcast("draft_state", draft.model_dump(mode="json"))
+        await self.ws_manager.broadcast_model("draft_state", draft)
 
         if auto_push and draft.is_my_turn and self.config.notifications.auto_push_on_turn:
             try:
@@ -1359,9 +1405,7 @@ class AppStateContainer:
 
             async def _push_preliminary(prelim: DraftRecommendationResponse) -> None:
                 self.latest_recommendation = prelim
-                await self.ws_manager.broadcast(
-                    "recommendation_pushed", prelim.model_dump(mode="json")
-                )
+                await self.ws_manager.broadcast_model("recommendation_pushed", prelim)
 
             try:
                 rec = await self.agent.recommend(
@@ -1378,7 +1422,7 @@ class AppStateContainer:
                 raise
 
             self.latest_recommendation = rec
-            await self.ws_manager.broadcast("recommendation_pushed", rec.model_dump(mode="json"))
+            await self.ws_manager.broadcast_model("recommendation_pushed", rec)
             statuses = await self.router.get_provider_statuses()
             await self.ws_manager.broadcast(
                 "provider_status", [s.model_dump(mode="json") for s in statuses]
@@ -1521,7 +1565,8 @@ def create_app(
         lifespan=lifespan,
     )
 
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(StaticCacheHeaderMiddleware)
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -1529,16 +1574,6 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    @app.middleware("http")
-    async def static_cache_headers(request, call_next):
-        response = await call_next(request)
-        path = request.url.path
-        if path.startswith("/assets/"):
-            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
-        elif path == "/" or path.endswith(".html"):
-            response.headers.setdefault("Cache-Control", "no-cache")
-        return response
 
     app.state.container = state
 
@@ -1802,7 +1837,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         state.current_profile = profile
-        await state.ws_manager.broadcast("player_profile", profile.model_dump(mode="json"))
+        await state.ws_manager.broadcast_model("player_profile", profile)
         return profile.model_dump(mode="json")
 
     @app.get("/api/draft/state")
@@ -1831,7 +1866,7 @@ def create_app(
                     else (live_state.phase or "waiting_for_turn")
                 },
             )
-        await state.ws_manager.broadcast("draft_state", live_state.model_dump(mode="json"))
+        await state.ws_manager.broadcast_model("draft_state", live_state)
         if live_state.gameflow_phase == "ChampSelect":
             state._schedule_matchup_prewarm(live_state)
             if is_active_turn:
@@ -1883,9 +1918,7 @@ def create_app(
                 platform=state.current_profile.platform,
                 preferred_role=norm,
             )
-            await state.ws_manager.broadcast(
-                "player_profile", state.current_profile.model_dump(mode="json")
-            )
+            await state.ws_manager.broadcast_model("player_profile", state.current_profile)
         in_active_turn = (
             (draft.source == "simulator" and draft.is_my_turn)
             or (draft.gameflow_phase == "ChampSelect" and draft.is_my_turn)
@@ -2210,9 +2243,7 @@ def create_app(
                 platform=state.current_profile.platform,
                 preferred_role=profile_role,
             )
-            await state.ws_manager.broadcast(
-                "player_profile", state.current_profile.model_dump(mode="json")
-            )
+            await state.ws_manager.broadcast_model("player_profile", state.current_profile)
 
         await state._handle_draft_update(draft, auto_push=(req.auto_recommend and draft.is_my_turn))
         return {
@@ -2238,15 +2269,29 @@ def create_app(
         }
 
     @app.get("/api/champions")
-    async def list_champions(role: str | None = None) -> dict[str, Any]:
-        champs = (
-            state.ddragon.list_by_role(role)
-            if role
-            else state.ddragon.list_all()
-        )
+    async def list_champions(
+        request: Request,
+        response: Response,
+        role: str | None = None,
+    ) -> Any:
+        etag = f'W/"{state.ddragon.patch}:{(role or "all").upper()}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
+            )
+        response.headers["ETag"] = etag
+        response.headers["Cache-Control"] = "private, max-age=300"
+        if role:
+            champs = [
+                state.ddragon.serialize_champion(c)
+                for c in state.ddragon.list_by_role(role)
+            ]
+        else:
+            champs = state.ddragon.serialize_all()
         return {
             "patch": state.ddragon.patch,
-            "champions": [state.ddragon.serialize_champion(c) for c in champs],
+            "champions": champs,
         }
 
     @app.get("/api/mayhem/live-game")

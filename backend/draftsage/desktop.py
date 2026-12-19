@@ -28,6 +28,23 @@ from typing import Any, Callable
 
 from draftsage import APP_NAME, __version__
 
+DEFAULT_WEBVIEW2_BROWSER_ARGS = (
+    "--disable-background-networking "
+    "--disable-component-update "
+    "--disable-sync "
+    "--disable-default-apps "
+    "--disable-extensions "
+    "--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication,InterestFeedContentSuggestions "
+    "--disk-cache-size=20971520 "
+    "--js-flags=--max-old-space-size=256"
+)
+
+
+def _configure_webview_low_resource_env() -> None:
+    """Apply lean WebView2 browser flags on Windows unless already customized."""
+    if sys.platform.startswith("win") and not os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip():
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = DEFAULT_WEBVIEW2_BROWSER_ARGS
+
 
 def compute_overlay_geometry(
     position: str = "top",
@@ -417,6 +434,7 @@ def launch_desktop_app(
 
     if not prefer_browser:
         try:
+            _configure_webview_low_resource_env()
             import webview  # type: ignore[import-not-found]
 
             window = webview.create_window(

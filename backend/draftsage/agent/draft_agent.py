@@ -1174,12 +1174,17 @@ class DraftAdvisorAgent:
             "comfort_pool": profile.comfort_pool,
             "masteries": [m.model_dump() for m in profile.masteries],
             "recent_champions": [c.model_dump() for c in profile.recent_champions],
-            "lane_meta": [m.model_dump() for m in full_lane_meta],
+            "lane_meta": (
+                self.opgg.get_lane_meta_dicts(role, full_lane_meta)
+                if hasattr(self.opgg, "get_lane_meta_dicts")
+                else [m.model_dump() for m in full_lane_meta]
+            ),
             "all_roles_meta": (
-                {
-                    r: [m.model_dump() for m in stats]
-                    for r, stats in all_roles_meta.items()
-                }
+                (
+                    self.opgg.get_all_roles_meta_dicts(all_roles_meta)
+                    if hasattr(self.opgg, "get_all_roles_meta_dicts")
+                    else {r: [m.model_dump() for m in stats] for r, stats in all_roles_meta.items()}
+                )
                 if turn_type == "ban" or len(available_candidates) < 6
                 else {}
             ),
@@ -1230,6 +1235,7 @@ class DraftAdvisorAgent:
         auto_pushed: bool,
         is_preliminary: bool = False,
         provider_override: str | None = None,
+        scored_candidates: list[dict[str, Any]] | None = None,
     ) -> DraftRecommendationResponse:
         game_mode: str = prep.get("game_mode", "draft")
         role: str = prep["role"]
@@ -1520,7 +1526,11 @@ class DraftAdvisorAgent:
         scored_ban_delta_by_low: dict[str, float] = {}
         if game_mode == "draft" and turn_type == "pick":
             try:
-                scored_picks = StatisticalFallbackProvider.score_pick_candidates(context)
+                scored_picks = (
+                    scored_candidates
+                    if scored_candidates is not None
+                    else StatisticalFallbackProvider.score_pick_candidates(context)
+                )
                 for item in scored_picks:
                     raw_tags = item.get("fit_tags") or []
                     labels = [_FIT_TAG_LABELS[t] for t in raw_tags if t in _FIT_TAG_LABELS]
@@ -1530,7 +1540,11 @@ class DraftAdvisorAgent:
                 scored_picks = []
         elif game_mode == "draft" and turn_type == "ban":
             try:
-                scored_bans = StatisticalFallbackProvider.score_ban_candidates(context)
+                scored_bans = (
+                    scored_candidates
+                    if scored_candidates is not None
+                    else StatisticalFallbackProvider.score_ban_candidates(context)
+                )
                 for item in scored_bans:
                     raw_tags = item.get("fit_tags") or []
                     labels = [_FIT_TAG_LABELS[t] for t in raw_tags if t in _FIT_TAG_LABELS]
@@ -1933,6 +1947,17 @@ class DraftAdvisorAgent:
             updated.compliance_notes.append(live_note)
         return updated
 
+    @staticmethod
+    def _compute_scored_candidates(context: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if context.get("game_mode", "draft") != "draft":
+            return None
+        turn_type = context.get("turn_type", "pick")
+        if turn_type == "ban":
+            return StatisticalFallbackProvider.score_ban_candidates(context)
+        if turn_type == "pick":
+            return StatisticalFallbackProvider.score_pick_candidates(context)
+        return None
+
     async def recommend_non_llm(
         self,
         draft: DraftState,
@@ -1954,8 +1979,12 @@ class DraftAdvisorAgent:
             turn_override=turn_override,
             enrich_live_matchups=not refining_with_ai,
         )
+        scored_candidates = self._compute_scored_candidates(prep["context"])
         instant_result = await self._fallback_engine.generate_recommendations(
-            prep["system_instruction"], "", prep["context"]
+            prep["system_instruction"],
+            "",
+            prep["context"],
+            precomputed_scored=scored_candidates,
         )
         return await self._finalize_response(
             llm_result=instant_result,
@@ -1968,6 +1997,7 @@ class DraftAdvisorAgent:
             auto_pushed=auto_pushed,
             is_preliminary=refining_with_ai,
             provider_override="instant_opgg_engine",
+            scored_candidates=scored_candidates,
         )
 
     async def recommend_instant(
@@ -1999,7 +2029,8 @@ class DraftAdvisorAgent:
             draft, profile, turn_override=turn_override, enrich_live_matchups=True
         )
         context = prep["context"]
-        user_prompt = self._build_user_prompt(context, profile)
+        scored_candidates = self._compute_scored_candidates(context)
+        user_prompt = self._build_user_prompt(context, profile, scored_candidates=scored_candidates)
 
         llm_result, failovers = await self.router.route_recommendation(
             system_instruction=prep["system_instruction"],
@@ -2017,6 +2048,7 @@ class DraftAdvisorAgent:
             t0=t0,
             auto_pushed=auto_pushed,
             is_preliminary=False,
+            scored_candidates=scored_candidates,
         )
 
     async def recommend(
@@ -2033,10 +2065,14 @@ class DraftAdvisorAgent:
             draft, profile, turn_override=turn_override, enrich_live_matchups=True
         )
         context = prep["context"]
+        scored_candidates = self._compute_scored_candidates(context)
 
         if on_preliminary is not None and self.has_remote_llm_enabled():
             instant_result = await self._fallback_engine.generate_recommendations(
-                prep["system_instruction"], "", context
+                prep["system_instruction"],
+                "",
+                context,
+                precomputed_scored=scored_candidates,
             )
             prelim_resp = await self._finalize_response(
                 llm_result=instant_result,
@@ -2049,13 +2085,14 @@ class DraftAdvisorAgent:
                 auto_pushed=auto_pushed,
                 is_preliminary=True,
                 provider_override="instant_opgg_engine",
+                scored_candidates=scored_candidates,
             )
             try:
                 await on_preliminary(prelim_resp)
             except Exception as exc:
                 logger.debug("Preliminary recommendation callback failed: %s", exc)
 
-        user_prompt = self._build_user_prompt(context, profile)
+        user_prompt = self._build_user_prompt(context, profile, scored_candidates=scored_candidates)
         llm_result, failovers = await self.router.route_recommendation(
             system_instruction=prep["system_instruction"],
             user_prompt=user_prompt,
@@ -2072,6 +2109,7 @@ class DraftAdvisorAgent:
             t0=t0,
             auto_pushed=auto_pushed,
             is_preliminary=False,
+            scored_candidates=scored_candidates,
         )
 
     @staticmethod
@@ -2253,6 +2291,7 @@ class DraftAdvisorAgent:
     def _build_user_prompt(
         context: dict[str, Any],
         profile: PlayerProfile,
+        scored_candidates: list[dict[str, Any]] | None = None,
     ) -> str:
         """Build a token-efficient, high-signal JSON prompt for Draft, ARAM, or ARAM: Mayhem."""
         game_mode = context.get("game_mode", "draft")
@@ -2320,10 +2359,18 @@ class DraftAdvisorAgent:
         scored_list: list[dict[str, Any]] | None = None
         scored_by_low: dict[str, dict[str, Any]] = {}
         if turn_type == "ban":
-            scored_list = StatisticalFallbackProvider.score_ban_candidates(context)
+            scored_list = (
+                scored_candidates
+                if scored_candidates is not None
+                else StatisticalFallbackProvider.score_ban_candidates(context)
+            )
             scored_by_low = {item["stat"]["champion_name"].lower(): item for item in scored_list}
         elif turn_type == "pick":
-            scored_list = StatisticalFallbackProvider.score_pick_candidates(context)
+            scored_list = (
+                scored_candidates
+                if scored_candidates is not None
+                else StatisticalFallbackProvider.score_pick_candidates(context)
+            )
             scored_by_low = {item["name"].lower(): item for item in scored_list}
 
         shortlisted = DraftAdvisorAgent._shortlist_draft_candidates(

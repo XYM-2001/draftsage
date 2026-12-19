@@ -9,9 +9,11 @@ import {
   TrendingUp,
   X,
 } from "lucide-react";
-import { Fragment, memo, useMemo, useState } from "react";
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import type { OpggMetaResponse } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
+
+type MetaRowData = OpggMetaResponse["champions"][number];
 
 interface OpggMetaViewProps {
   meta: OpggMetaResponse | null;
@@ -29,6 +31,271 @@ type SortKey = "win_rate_rank" | "win_rate" | "pick_rate" | "ban_rate" | "tier";
 const AUGMENT_TIER_GRADES = ["S+", "S", "A", "B", "C", "D"];
 const AUGMENT_TIER_CLS = ["splus", "s", "a", "b", "c", "d"];
 
+interface OpggMetaRowProps {
+  row: MetaRowData;
+  taken: boolean;
+  isExpanded: boolean;
+  isCopied: boolean;
+  isAramMode: boolean;
+  isMayhemMode: boolean;
+  hidePersonalForm: boolean;
+  colSpan: number;
+  onToggleExpand: (championName: string) => void;
+  onCopy: (name: string) => void;
+  onFilterOpponent: (opponent: string) => void;
+  onInspectAugments?: (championName: string) => void;
+}
+
+const OpggMetaRow = memo(function OpggMetaRow({
+  row,
+  taken,
+  isExpanded,
+  isCopied,
+  isAramMode,
+  isMayhemMode,
+  hidePersonalForm,
+  colSpan,
+  onToggleExpand,
+  onCopy,
+  onFilterOpponent,
+  onInspectAugments,
+}: OpggMetaRowProps) {
+  const wrPct = Math.max(0, Math.min(100, ((row.win_rate - 46) / 10) * 100));
+  const dmgUpper = (row.damage_type || "").toUpperCase();
+
+  return (
+    <Fragment>
+      <tr
+        className={`meta-row-clickable ${taken ? "meta-row--taken" : ""} ${
+          isExpanded ? "meta-row--expanded" : ""
+        }`}
+        onClick={() => onToggleExpand(row.champion_name)}
+      >
+        <td className="mono">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span className={`wr-rank-pill ${row.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""}`}>
+              #{row.win_rate_rank}
+            </span>
+          </div>
+        </td>
+        <td>
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <ChampionPortrait name={row.champion_name} iconUrl={row.icon_url} size="sm" />
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                <span>{row.champion_name}</span>
+                {dmgUpper && (
+                  <span className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}>{dmgUpper}</span>
+                )}
+                {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
+              </div>
+              <div className="field-hint">
+                {row.role}
+                {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
+              </div>
+            </div>
+          </div>
+        </td>
+        <td>
+          <div className="wr-cell">
+            <span
+              className={`mono ${
+                row.win_rate >= 52.0
+                  ? "kpi-value--pos"
+                  : row.win_rate < 50.0
+                  ? "kpi-value--neg"
+                  : ""
+              }`}
+              style={{ fontWeight: 700 }}
+            >
+              {row.win_rate.toFixed(2)}%
+            </span>
+            <div className="wr-bar-track">
+              <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />
+            </div>
+          </div>
+        </td>
+        <td className="mono">{row.pick_rate.toFixed(1)}%</td>
+        {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
+        <td>
+          <span className="tier-muted-pill">T{row.tier}</span>
+        </td>
+        <td className="mono" style={{ fontSize: 11.5 }}>
+          {!hidePersonalForm && row.personal_games > 0 ? (
+            <span style={{ color: "var(--gold-bright)" }}>
+              {row.personal_win_rate}% ({row.personal_games}g)
+            </span>
+          ) : (
+            <span style={{ color: "var(--text-muted)" }}>—</span>
+          )}
+        </td>
+        <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
+          {isMayhemMode
+            ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
+            : isAramMode
+            ? "Howling Abyss 5v5"
+            : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
+        </td>
+        <td onClick={(e) => e.stopPropagation()}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {isMayhemMode && onInspectAugments && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                onClick={() => onInspectAugments(row.champion_name)}
+                title={`Open In-Game Augments for ${row.champion_name}`}
+                aria-label={`Inspect augments for ${row.champion_name}`}
+              >
+                <Sparkles size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn--ghost btn--icon"
+              onClick={() => onCopy(row.champion_name)}
+              title={`Copy ${row.champion_name} to clipboard`}
+              aria-label={`Copy ${row.champion_name}`}
+            >
+              {isCopied ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
+            </button>
+          </div>
+        </td>
+      </tr>
+      {isExpanded && (
+        <tr className="meta-detail-row">
+          <td colSpan={colSpan}>
+            {isMayhemMode ? (
+              <div className="meta-detail-inner">
+                <div className="meta-detail-header">
+                  <strong>Top ARAM: Mayhem Augments — {row.champion_name}</strong>
+                  {onInspectAugments && (
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      style={{ padding: "4px 10px", fontSize: 11.5 }}
+                      onClick={() => onInspectAugments(row.champion_name)}
+                    >
+                      <Sparkles size={12} /> Open In-Game Augments
+                    </button>
+                  )}
+                </div>
+                <div className="meta-aug-grid">
+                  {(row.top_augments || []).length > 0 ? (
+                    (row.top_augments || []).map((aug) => {
+                      const tIdx = Math.max(0, Math.min(5, aug.tier ?? 2));
+                      return (
+                        <div key={`${row.champion_name}-${aug.name}`} className="meta-aug-card">
+                          <div className="meta-aug-card-head">
+                            <span className={`aug-grade aug-grade--${AUGMENT_TIER_CLS[tIdx]}`}>
+                              {AUGMENT_TIER_GRADES[tIdx]}
+                            </span>
+                            <strong>{aug.name}</strong>
+                          </div>
+                          {aug.description && <p>{aug.description}</p>}
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <span className="field-hint">
+                      Open In-Game Augments to inspect the full live OP.GG augment tier list.
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="meta-detail-cols">
+                <div className="meta-detail-col">
+                  <h4 style={{ color: "var(--emerald)" }}>Strong Against</h4>
+                  <div className="meta-chip-list">
+                    {row.strong_against.length > 0 ? (
+                      row.strong_against.slice(0, 6).map((m) => (
+                        <button
+                          key={`s-${m.opponent}`}
+                          type="button"
+                          className="meta-matchup-chip meta-matchup-chip--good"
+                          onClick={() => onFilterOpponent(m.opponent)}
+                          title={`Filter table to ${m.opponent}`}
+                        >
+                          <span>{m.opponent}</span>
+                          <span className="mono">{m.win_rate.toFixed(1)}%</span>
+                          {m.delta !== 0 && (
+                            <span className="mono">
+                              {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
+                            </span>
+                          )}
+                        </button>
+                      ))
+                    ) : (
+                      <span className="field-hint">No counter data available in this snapshot.</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="meta-detail-col">
+                  <h4 style={{ color: "#fca5a5" }}>Weak Against</h4>
+                  <div className="meta-chip-list">
+                    {row.weak_against.length > 0 ? (
+                      row.weak_against.slice(0, 6).map((m) => (
+                        <button
+                          key={`w-${m.opponent}`}
+                          type="button"
+                          className="meta-matchup-chip meta-matchup-chip--bad"
+                          onClick={() => onFilterOpponent(m.opponent)}
+                          title={`Filter table to ${m.opponent}`}
+                        >
+                          <span>{m.opponent}</span>
+                          <span className="mono">{m.win_rate.toFixed(1)}%</span>
+                          {m.delta !== 0 && (
+                            <span className="mono">
+                              {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
+                            </span>
+                          )}
+                        </button>
+                      ))
+                    ) : (
+                      <span className="field-hint">No weak matchup data available.</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="meta-detail-col">
+                  <h4 style={{ color: "var(--gold-bright)" }}>Best Synergies</h4>
+                  <div className="meta-chip-list">
+                    {row.synergies.length > 0 ? (
+                      row.synergies.slice(0, 6).map((syn) => (
+                        <button
+                          key={`y-${syn.ally}`}
+                          type="button"
+                          className="meta-matchup-chip meta-matchup-chip--syn"
+                          onClick={() => onCopy(syn.ally)}
+                          title={`Copy ${syn.ally} to clipboard`}
+                        >
+                          <span>{syn.ally}</span>
+                          <span className="mono">{syn.win_rate.toFixed(1)}%</span>
+                          {syn.synergy_delta !== 0 && (
+                            <span className="mono">
+                              {syn.synergy_delta > 0
+                                ? `+${syn.synergy_delta.toFixed(1)}`
+                                : syn.synergy_delta.toFixed(1)}
+                            </span>
+                          )}
+                        </button>
+                      ))
+                    ) : (
+                      <span className="field-hint">No synergy data available.</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  );
+});
+
 export const OpggMetaView = memo(function OpggMetaView({
   meta,
   loading,
@@ -40,17 +307,44 @@ export const OpggMetaView = memo(function OpggMetaView({
 }: OpggMetaViewProps) {
   const [copied, setCopied] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [dmgFilter, setDmgFilter] = useState<DamageFilter>("ALL");
   const [hideTaken, setHideTaken] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("win_rate_rank");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [expandedChamp, setExpandedChamp] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
-  const handleCopy = (name: string) => {
-    onCopyChampion(name);
-    setCopied(name);
-    window.setTimeout(() => setCopied((prev) => (prev === name ? "" : prev)), 1500);
-  };
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = useCallback(
+    (name: string) => {
+      onCopyChampion(name);
+      setCopied(name);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied((prev) => (prev === name ? "" : prev));
+        copyTimerRef.current = null;
+      }, 1500);
+    },
+    [onCopyChampion]
+  );
+
+  const handleToggleExpand = useCallback((championName: string) => {
+    setExpandedChamp((prev) => (prev === championName ? null : championName));
+  }, []);
+
+  const handleFilterOpponent = useCallback((opponent: string) => {
+    setSearchQuery(opponent);
+  }, []);
 
   const handleToggleSort = (key: SortKey) => {
     if (sortKey === key) {
@@ -61,30 +355,35 @@ export const OpggMetaView = memo(function OpggMetaView({
     }
   };
 
-  const filteredChampions = useMemo(() => {
+  const indexedRows = useMemo(() => {
     if (!meta) return [];
-    const q = searchQuery.trim().toLowerCase();
-    const list = meta.champions.filter((row) => {
-      if (hideTaken && unavailableNames.has(row.champion_name.toLowerCase())) return false;
-      if (dmgFilter !== "ALL" && (row.damage_type || "").toUpperCase() !== dmgFilter) return false;
-      if (
-        q &&
-        !row.champion_name.toLowerCase().includes(q) &&
-        !(row.champion_key || "").toLowerCase().includes(q)
-      ) {
+    return meta.champions.map((row) => ({
+      row,
+      nameLow: row.champion_name.toLowerCase(),
+      keyLow: (row.champion_key || "").toLowerCase(),
+      dmgUpper: (row.damage_type || "").toUpperCase(),
+    }));
+  }, [meta]);
+
+  const filteredChampions = useMemo(() => {
+    const q = deferredSearchQuery.trim().toLowerCase();
+    const list = indexedRows.filter((entry) => {
+      if (hideTaken && unavailableNames.has(entry.nameLow)) return false;
+      if (dmgFilter !== "ALL" && entry.dmgUpper !== dmgFilter) return false;
+      if (q && !entry.nameLow.includes(q) && !entry.keyLow.includes(q)) {
         return false;
       }
       return true;
     });
     const dir = sortDir === "asc" ? 1 : -1;
     list.sort((a, b) => {
-      const av = a[sortKey] ?? 0;
-      const bv = b[sortKey] ?? 0;
+      const av = a.row[sortKey] ?? 0;
+      const bv = b.row[sortKey] ?? 0;
       if (av !== bv) return (av - bv) * dir;
-      return a.win_rate_rank - b.win_rate_rank;
+      return a.row.win_rate_rank - b.row.win_rate_rank;
     });
     return list;
-  }, [meta, searchQuery, dmgFilter, hideTaken, unavailableNames, sortKey, sortDir]);
+  }, [indexedRows, deferredSearchQuery, dmgFilter, hideTaken, unavailableNames, sortKey, sortDir]);
 
   if (loading || !meta) {
     return (
@@ -275,247 +574,23 @@ export const OpggMetaView = memo(function OpggMetaView({
               </tr>
             </thead>
             <tbody>
-              {filteredChampions.map((row) => {
-                const taken = unavailableNames.has(row.champion_name.toLowerCase());
-                const wrPct = Math.max(0, Math.min(100, ((row.win_rate - 46) / 10) * 100));
-                const dmgUpper = (row.damage_type || "").toUpperCase();
-                const isExpanded = expandedChamp === row.champion_name;
-                return (
-                  <Fragment key={row.champion_name}>
-                    <tr
-                      className={`meta-row-clickable ${taken ? "meta-row--taken" : ""} ${
-                        isExpanded ? "meta-row--expanded" : ""
-                      }`}
-                      onClick={() =>
-                        setExpandedChamp((prev) =>
-                          prev === row.champion_name ? null : row.champion_name
-                        )
-                      }
-                    >
-                      <td className="mono">
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          <span className={`wr-rank-pill ${row.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""}`}>
-                            #{row.win_rate_rank}
-                          </span>
-                        </div>
-                      </td>
-                      <td>
-                        <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
-                          <ChampionPortrait name={row.champion_name} iconUrl={row.icon_url} size="sm" />
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
-                              <span>{row.champion_name}</span>
-                              {dmgUpper && (
-                                <span className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}>{dmgUpper}</span>
-                              )}
-                              {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
-                            </div>
-                            <div className="field-hint">
-                              {row.role}
-                              {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td>
-                        <div className="wr-cell">
-                          <span
-                            className={`mono ${
-                              row.win_rate >= 52.0
-                                ? "kpi-value--pos"
-                                : row.win_rate < 50.0
-                                ? "kpi-value--neg"
-                                : ""
-                            }`}
-                            style={{ fontWeight: 700 }}
-                          >
-                            {row.win_rate.toFixed(2)}%
-                          </span>
-                          <div className="wr-bar-track">
-                            <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />
-                          </div>
-                        </div>
-                      </td>
-                      <td className="mono">{row.pick_rate.toFixed(1)}%</td>
-                      {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
-                      <td>
-                        <span className="tier-muted-pill">T{row.tier}</span>
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {!hidePersonalForm && row.personal_games > 0 ? (
-                          <span style={{ color: "var(--gold-bright)" }}>
-                            {row.personal_win_rate}% ({row.personal_games}g)
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--text-muted)" }}>—</span>
-                        )}
-                      </td>
-                      <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
-                        {isMayhemMode
-                          ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
-                          : isAramMode
-                          ? "Howling Abyss 5v5"
-                          : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
-                      </td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          {isMayhemMode && onInspectAugments && (
-                            <button
-                              type="button"
-                              className="btn btn--ghost btn--icon"
-                              onClick={() => onInspectAugments(row.champion_name)}
-                              title={`Open In-Game Augments for ${row.champion_name}`}
-                              aria-label={`Inspect augments for ${row.champion_name}`}
-                            >
-                              <Sparkles size={13} />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn--ghost btn--icon"
-                            onClick={() => handleCopy(row.champion_name)}
-                            title={`Copy ${row.champion_name} to clipboard`}
-                            aria-label={`Copy ${row.champion_name}`}
-                          >
-                            {copied === row.champion_name ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                    {isExpanded && (
-                      <tr className="meta-detail-row">
-                        <td colSpan={colSpan}>
-                          {isMayhemMode ? (
-                            <div className="meta-detail-inner">
-                              <div className="meta-detail-header">
-                                <strong>Top ARAM: Mayhem Augments — {row.champion_name}</strong>
-                                {onInspectAugments && (
-                                  <button
-                                    type="button"
-                                    className="btn btn--primary"
-                                    style={{ padding: "4px 10px", fontSize: 11.5 }}
-                                    onClick={() => onInspectAugments(row.champion_name)}
-                                  >
-                                    <Sparkles size={12} /> Open In-Game Augments
-                                  </button>
-                                )}
-                              </div>
-                              <div className="meta-aug-grid">
-                                {(row.top_augments || []).length > 0 ? (
-                                  (row.top_augments || []).map((aug) => {
-                                    const tIdx = Math.max(0, Math.min(5, aug.tier ?? 2));
-                                    return (
-                                      <div key={`${row.champion_name}-${aug.name}`} className="meta-aug-card">
-                                        <div className="meta-aug-card-head">
-                                          <span className={`aug-grade aug-grade--${AUGMENT_TIER_CLS[tIdx]}`}>
-                                            {AUGMENT_TIER_GRADES[tIdx]}
-                                          </span>
-                                          <strong>{aug.name}</strong>
-                                        </div>
-                                        {aug.description && <p>{aug.description}</p>}
-                                      </div>
-                                    );
-                                  })
-                                ) : (
-                                  <span className="field-hint">
-                                    Open In-Game Augments to inspect the full live OP.GG augment tier list.
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="meta-detail-cols">
-                              <div className="meta-detail-col">
-                                <h4 style={{ color: "var(--emerald)" }}>Strong Against</h4>
-                                <div className="meta-chip-list">
-                                  {row.strong_against.length > 0 ? (
-                                    row.strong_against.slice(0, 6).map((m) => (
-                                      <button
-                                        key={`s-${m.opponent}`}
-                                        type="button"
-                                        className="meta-matchup-chip meta-matchup-chip--good"
-                                        onClick={() => setSearchQuery(m.opponent)}
-                                        title={`Filter table to ${m.opponent}`}
-                                      >
-                                        <span>{m.opponent}</span>
-                                        <span className="mono">{m.win_rate.toFixed(1)}%</span>
-                                        {m.delta !== 0 && (
-                                          <span className="mono">
-                                            {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
-                                          </span>
-                                        )}
-                                      </button>
-                                    ))
-                                  ) : (
-                                    <span className="field-hint">No counter data available in this snapshot.</span>
-                                  )}
-                                </div>
-                              </div>
-
-                              <div className="meta-detail-col">
-                                <h4 style={{ color: "#fca5a5" }}>Weak Against</h4>
-                                <div className="meta-chip-list">
-                                  {row.weak_against.length > 0 ? (
-                                    row.weak_against.slice(0, 6).map((m) => (
-                                      <button
-                                        key={`w-${m.opponent}`}
-                                        type="button"
-                                        className="meta-matchup-chip meta-matchup-chip--bad"
-                                        onClick={() => setSearchQuery(m.opponent)}
-                                        title={`Filter table to ${m.opponent}`}
-                                      >
-                                        <span>{m.opponent}</span>
-                                        <span className="mono">{m.win_rate.toFixed(1)}%</span>
-                                        {m.delta !== 0 && (
-                                          <span className="mono">
-                                            {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
-                                          </span>
-                                        )}
-                                      </button>
-                                    ))
-                                  ) : (
-                                    <span className="field-hint">No weak matchup data available.</span>
-                                  )}
-                                </div>
-                              </div>
-
-                              <div className="meta-detail-col">
-                                <h4 style={{ color: "var(--gold-bright)" }}>Best Synergies</h4>
-                                <div className="meta-chip-list">
-                                  {row.synergies.length > 0 ? (
-                                    row.synergies.slice(0, 6).map((syn) => (
-                                      <button
-                                        key={`y-${syn.ally}`}
-                                        type="button"
-                                        className="meta-matchup-chip meta-matchup-chip--syn"
-                                        onClick={() => handleCopy(syn.ally)}
-                                        title={`Copy ${syn.ally} to clipboard`}
-                                      >
-                                        <span>{syn.ally}</span>
-                                        <span className="mono">{syn.win_rate.toFixed(1)}%</span>
-                                        {syn.synergy_delta !== 0 && (
-                                          <span className="mono">
-                                            {syn.synergy_delta > 0
-                                              ? `+${syn.synergy_delta.toFixed(1)}`
-                                              : syn.synergy_delta.toFixed(1)}
-                                          </span>
-                                        )}
-                                      </button>
-                                    ))
-                                  ) : (
-                                    <span className="field-hint">No synergy data available.</span>
-                                  )}
-                                </div>
-                              </div>
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    )}
-                  </Fragment>
-                );
-              })}
+              {filteredChampions.map(({ row, nameLow }) => (
+                <OpggMetaRow
+                  key={row.champion_name}
+                  row={row}
+                  taken={unavailableNames.has(nameLow)}
+                  isExpanded={expandedChamp === row.champion_name}
+                  isCopied={copied === row.champion_name}
+                  isAramMode={isAramMode}
+                  isMayhemMode={isMayhemMode}
+                  hidePersonalForm={hidePersonalForm}
+                  colSpan={colSpan}
+                  onToggleExpand={handleToggleExpand}
+                  onCopy={handleCopy}
+                  onFilterOpponent={handleFilterOpponent}
+                  onInspectAugments={onInspectAugments}
+                />
+              ))}
             </tbody>
           </table>
         )}

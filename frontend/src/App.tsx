@@ -8,7 +8,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Clock,
   Copy,
   Cpu,
   Crosshair,
@@ -31,6 +30,11 @@ import {
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChampionPortrait } from "./components/ChampionPortrait";
 import { TeamRail } from "./components/TeamRail";
+import {
+  AiRefiningPill,
+  TurnCountdownPill,
+  TurnTimerProgressBar,
+} from "./components/TurnTimers";
 
 const ChampionPickerModal = lazy(() =>
   import("./components/ChampionPickerModal").then((m) => ({ default: m.ChampionPickerModal }))
@@ -193,6 +197,61 @@ function formatGameflowStatus(phase: string | undefined, lcuConnected: boolean):
   }
 }
 
+function sameDraftSnapshot(prev: DraftState | null, next: DraftState): boolean {
+  if (!prev) return false;
+  return (
+    prev.draft_fingerprint === next.draft_fingerprint &&
+    prev.time_left_ms === next.time_left_ms &&
+    prev.lcu_connected === next.lcu_connected &&
+    prev.gameflow_phase === next.gameflow_phase &&
+    prev.is_my_turn === next.is_my_turn &&
+    prev.turn_action_type === next.turn_action_type &&
+    prev.local_role === next.local_role &&
+    prev.phase === next.phase &&
+    prev.source === next.source &&
+    prev.game_mode === next.game_mode
+  );
+}
+
+function sameLiveGameSnapshot(prev: LiveGameState | null, next: LiveGameState): boolean {
+  if (!prev) return false;
+  return (
+    prev.in_game === next.in_game &&
+    prev.source === next.source &&
+    prev.champion_name === next.champion_name &&
+    prev.normalized_mode === next.normalized_mode &&
+    prev.is_mayhem === next.is_mayhem &&
+    prev.level === next.level &&
+    prev.unlocked_augment_slots === next.unlocked_augment_slots &&
+    prev.current_augment_milestone === next.current_augment_milestone &&
+    prev.can_select_augment_now === next.can_select_augment_now &&
+    Math.floor(prev.game_time_seconds || 0) === Math.floor(next.game_time_seconds || 0) &&
+    (prev.items || []).join("|") === (next.items || []).join("|") &&
+    (prev.enemy_champions || []).join("|") === (next.enemy_champions || []).join("|")
+  );
+}
+
+function sameOverlaySnapshot(prev: MayhemOverlayState | null, next: MayhemOverlayState): boolean {
+  if (!prev) return false;
+  return (
+    prev.visible === next.visible &&
+    prev.ocr_scanning === next.ocr_scanning &&
+    prev.source === next.source &&
+    prev.champion_name === next.champion_name &&
+    prev.rarity === next.rarity &&
+    prev.offered.join("|") === next.offered.join("|") &&
+    prev.picked_augments.join("|") === next.picked_augments.join("|") &&
+    prev.refreshes_available.join(",") === next.refreshes_available.join(",") &&
+    prev.already_seen.join("|") === next.already_seen.join("|") &&
+    prev.command_line_headliner === next.command_line_headliner &&
+    prev.detection_confidence === next.detection_confidence &&
+    prev.last_scan_error === next.last_scan_error &&
+    prev.evaluation?.headline === next.evaluation?.headline &&
+    prev.evaluation?.verdict === next.evaluation?.verdict &&
+    prev.evaluation?.recommended_pick === next.evaluation?.recommended_pick
+  );
+}
+
 export default function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [secretsStatus, setSecretsStatus] = useState<BootstrapPayload["secrets_status"]>({
@@ -217,7 +276,6 @@ export default function App() {
   const [recFilter, setRecFilter] = useState<RecFilter>("all");
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [copiedChamp, setCopiedChamp] = useState<string>("");
-  const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // OP.GG Win-Rate Meta Leaderboard & Champion Catalog (for Mayhem Champion Selector)
@@ -229,7 +287,6 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
   const [refiningAi, setRefiningAi] = useState(false);
-  const [refiningSeconds, setRefiningSeconds] = useState(0);
   const [aiPushNotice, setAiPushNotice] = useState<AiPushNotice | null>(null);
   const [aiFlashActive, setAiFlashActive] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
@@ -268,6 +325,7 @@ export default function App() {
   const lastUnlockedSlotsRef = useRef<number>(0);
   const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const navReqIdRef = useRef<number>(0);
   const prevChampSelectRef = useRef<boolean>(false);
   const prevMyTurnRef = useRef<boolean>(false);
@@ -284,31 +342,9 @@ export default function App() {
     return () => {
       if (aiNoticeTimerRef.current) window.clearTimeout(aiNoticeTimerRef.current);
       if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    const resetTimer = window.setTimeout(() => setRefiningSeconds(0), 0);
-    if (!refiningAi) {
-      return () => window.clearTimeout(resetTimer);
-    }
-    const startedAt = Date.now();
-    const syncElapsed = () => {
-      setRefiningSeconds(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
-    };
-    const interval = window.setInterval(() => {
-      if (!document.hidden) syncElapsed();
-    }, 1000);
-    const onVisibility = () => {
-      if (!document.hidden) syncElapsed();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearTimeout(resetTimer);
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [refiningAi, recommendation?.generated_at]);
 
   const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -388,39 +424,17 @@ export default function App() {
       if (copiedOk) {
         setCopiedChamp(name);
         pushToast(`Copied "${name}" — paste in League Client search`, "success");
-        window.setTimeout(() => setCopiedChamp((prev) => (prev === name ? "" : prev)), 1500);
+        if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedChamp((prev) => (prev === name ? "" : prev));
+          copyTimerRef.current = null;
+        }, 1500);
       } else {
         pushToast(`Could not copy "${name}" — type it directly in League Client`, "warn");
       }
     },
     [pushToast]
   );
-
-  // Visibility-aware 1s countdown timer (0 React renders while idle or tabbed into fullscreen LoL)
-  useEffect(() => {
-    const targetMs = draft?.is_my_turn && draft.time_left_ms ? draft.time_left_ms : 0;
-    const deadline = Date.now() + targetMs;
-    const syncRemaining = () => {
-      const next = targetMs > 0 ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : 0;
-      setSecondsLeft((prev) => (prev === next ? prev : next));
-    };
-    const initTimer = window.setTimeout(syncRemaining, 0);
-    if (targetMs <= 0) {
-      return () => window.clearTimeout(initTimer);
-    }
-    const interval = window.setInterval(() => {
-      if (!document.hidden) syncRemaining();
-    }, 1000);
-    const onVisibility = () => {
-      if (!document.hidden) syncRemaining();
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearTimeout(initTimer);
-      window.clearInterval(interval);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [draft?.draft_fingerprint, draft?.time_left_ms, draft?.is_my_turn]);
 
   const opggMetaCacheRef = useRef<Map<string, { expiresAt: number; data: OpggMetaResponse }>>(
     new Map()
@@ -666,7 +680,7 @@ export default function App() {
           switch (msg.type) {
             case "draft_state": {
               const nextDraft = msg.payload as DraftState;
-              setDraft(nextDraft);
+              setDraft((prev) => (sameDraftSnapshot(prev, nextDraft) ? prev : nextDraft));
               const selfChamp = nextDraft.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
               if (selfChamp) setSuggestedMayhemChamp(selfChamp);
               const isLiveChampSelect =
@@ -698,7 +712,7 @@ export default function App() {
             }
             case "live_game_state": {
               const nextLive = msg.payload as LiveGameState;
-              setLiveGame(nextLive);
+              setLiveGame((prev) => (sameLiveGameSnapshot(prev, nextLive) ? prev : nextLive));
               if (nextLive.in_game && nextLive.champion_name) {
                 setSuggestedMayhemChamp(nextLive.champion_name);
                 if (nextLive.is_mayhem) {
@@ -730,7 +744,8 @@ export default function App() {
               break;
             }
             case "mayhem_overlay_state": {
-              setOverlayState(msg.payload as MayhemOverlayState);
+              const nextOverlay = msg.payload as MayhemOverlayState;
+              setOverlayState((prev) => (sameOverlaySnapshot(prev, nextOverlay) ? prev : nextOverlay));
               break;
             }
             case "recommendation_loading":
@@ -1534,11 +1549,6 @@ export default function App() {
       ? "panel turn-banner turn-banner--ban"
       : "panel turn-banner turn-banner--pick"
     : "panel turn-banner";
-
-  const timerPct = draft?.is_my_turn
-    ? Math.min(100, Math.max(4, (secondsLeft / (isAramMode ? 60 : 30)) * 100))
-    : 0;
-  const isUrgent = draft?.is_my_turn && secondsLeft > 0 && secondsLeft <= 10;
 
   const alliesConsidered =
     (recommendation?.board_picks_considered.allies_locked?.length ?? 0) +
@@ -2511,14 +2521,11 @@ export default function App() {
                         ? "ALL PICKS LOCKED"
                         : "WAITING FOR TURN · PRE-WARMING OP.GG"}
                     </span>
-                    {draft?.is_my_turn && secondsLeft > 0 && (
-                      <>
-                        <span>·</span>
-                        <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
-                          <Clock size={11} /> {secondsLeft}s
-                        </span>
-                      </>
-                    )}
+                    <TurnCountdownPill
+                      isMyTurn={Boolean(draft?.is_my_turn)}
+                      timeLeftMs={draft?.time_left_ms ?? 0}
+                      draftFingerprint={draft?.draft_fingerprint ?? ""}
+                    />
                   </div>
                   <h2 className="turn-headline">
                     {isMayhemMode
@@ -2565,16 +2572,13 @@ export default function App() {
                 </div>
               </div>
 
-              {draft?.is_my_turn && (
-                <div className="timer-track" title={`Phase timer: ${secondsLeft}s remaining`}>
-                  <div
-                    className={`timer-fill ${
-                      draft.turn_action_type === "ban" || isUrgent ? "timer-fill--ban" : ""
-                    }`}
-                    style={{ width: `${timerPct}%` }}
-                  />
-                </div>
-              )}
+              <TurnTimerProgressBar
+                isMyTurn={Boolean(draft?.is_my_turn)}
+                timeLeftMs={draft?.time_left_ms ?? 0}
+                draftFingerprint={draft?.draft_fingerprint ?? ""}
+                isAramMode={isAramMode}
+                isBanTurn={draft?.turn_action_type === "ban"}
+              />
             </section>
 
             {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem — Read-Only Live Sync, Interactive in Practice) */}
@@ -2684,21 +2688,10 @@ export default function App() {
                 {recommendation && centerTab === "advice" && (
                   <div className="rec-meta-pills">
                     {refiningAi ? (
-                      <span
-                        className="meta-pill"
-                        style={{
-                          borderColor: "rgba(31, 209, 141, 0.5)",
-                          color: "var(--emerald)",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                        }}
-                      >
-                        <Zap size={11} />{" "}
-                        {refiningSeconds > 0
-                          ? `Instant (Non-LLM) · AI running in background (${refiningSeconds}s)...`
-                          : "Instant (Non-LLM) · AI running in background..."}
-                      </span>
+                      <AiRefiningPill
+                        active={refiningAi}
+                        resetKey={String(recommendation?.generated_at ?? "")}
+                      />
                     ) : (
                       <>
                         <span className="meta-pill meta-pill--emerald">

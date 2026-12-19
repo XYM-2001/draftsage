@@ -75,14 +75,14 @@ export function MayhemOverlayHUD() {
   const [busyAction, setBusyAction] = useState<string>("");
   const lastScanRef = useRef(0);
 
+  const hasWsOverlayRef = useRef(false);
+
   const syncInitial = useCallback(async () => {
     try {
-      const [ov, lg] = await Promise.all([
-        api.getOverlayState(),
-        api.getMayhemLiveGame().catch(() => null),
-      ]);
-      setOverlay(ov);
-      if (lg?.live_game) setLiveGame(lg.live_game);
+      const ov = await api.getOverlayState();
+      if (!hasWsOverlayRef.current) {
+        setOverlay(ov);
+      }
     } catch {
       // Initial fetch will retry via WebSocket push
     }
@@ -129,6 +129,7 @@ export function MayhemOverlayHUD() {
         try {
           const msg = JSON.parse(evt.data) as { type: string; payload: unknown };
           if (msg.type === "mayhem_overlay_state" && msg.payload) {
+            hasWsOverlayRef.current = true;
             setOverlay(msg.payload as MayhemOverlayState);
           } else if (msg.type === "live_game_state" && msg.payload) {
             setLiveGame(msg.payload as LiveGameState);

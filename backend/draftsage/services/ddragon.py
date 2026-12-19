@@ -224,6 +224,7 @@ class DataDragonService:
         self._by_name: dict[str, ChampionInfo] = {}
         self._by_key: dict[str, ChampionInfo] = {}
         self._sorted_all: list[ChampionInfo] | None = None
+        self._serialized_all: list[dict[str, Any]] | None = None
         self._load_core_fallback(FALLBACK_PATCH)
 
     def _icon_url(self, patch: str, key: str) -> str:
@@ -232,6 +233,7 @@ class DataDragonService:
     def _load_core_fallback(self, patch: str) -> None:
         self.patch = patch
         self._sorted_all = None
+        self._serialized_all = None
         for cid, key, name, roles, dmg, traits in _CORE_CHAMPIONS:
             info = ChampionInfo(
                 champion_id=cid,
@@ -299,6 +301,7 @@ class DataDragonService:
         # Refresh fallback icon URLs to latest patch first
         self._load_core_fallback(patch)
         self._sorted_all = None
+        self._serialized_all = None
         for key, item in data.items():
             try:
                 cid = int(item["key"])
@@ -380,3 +383,8 @@ class DataDragonService:
             "traits": list(info.traits),
             "icon_url": info.icon_url,
         }
+
+    def serialize_all(self) -> list[dict[str, Any]]:
+        if self._serialized_all is None:
+            self._serialized_all = [self.serialize_champion(c) for c in self.list_all()]
+        return list(self._serialized_all)
