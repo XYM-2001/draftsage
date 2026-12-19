@@ -289,48 +289,84 @@ class DraftSimulator:
             },
         )
 
+        # Scenario 7: Custom Blank 5v5 Sandbox (Build any draft from scratch)
+        blank_steps = (
+            {
+                "label": "Empty 5v5 Board — Click any slot or ban to build your matchup",
+                "localPlayerCellId": 2,
+                "timer": {"phase": "BAN_PICK", "adjustedTimeLeftInPhase": 30000},
+                "bans": {"myTeamBans": [], "theirTeamBans": []},
+                "myTeam": [
+                    {"cellId": 0, "assignedPosition": "top", "championId": 0, "summonerName": "AllyTop"},
+                    {"cellId": 1, "assignedPosition": "jungle", "championId": 0, "summonerName": "AllyJg"},
+                    {"cellId": 2, "assignedPosition": "middle", "championId": 0, "summonerName": "You"},
+                    {"cellId": 3, "assignedPosition": "bottom", "championId": 0, "summonerName": "AllyBot"},
+                    {"cellId": 4, "assignedPosition": "utility", "championId": 0, "summonerName": "AllySup"},
+                ],
+                "theirTeam": [
+                    {"cellId": 5, "assignedPosition": "top", "championId": 0, "summonerName": "EnemyTop"},
+                    {"cellId": 6, "assignedPosition": "jungle", "championId": 0, "summonerName": "EnemyJg"},
+                    {"cellId": 7, "assignedPosition": "middle", "championId": 0, "summonerName": "EnemyMid"},
+                    {"cellId": 8, "assignedPosition": "bottom", "championId": 0, "summonerName": "EnemyBot"},
+                    {"cellId": 9, "assignedPosition": "utility", "championId": 0, "summonerName": "EnemySup"},
+                ],
+                "actions": [
+                    [
+                        {"id": 701, "actorCellId": 2, "type": "pick", "championId": 0, "completed": False, "isInProgress": True},
+                    ]
+                ],
+            },
+        )
+
         return {
             "mid_ranked_draft": SimulatorScenario(
                 scenario_id="mid_ranked_draft",
-                title="Mid Lane Ranked Draft (Ban -> Enemy Lock -> Counter-Pick)",
+                title="Mid Ranked Draft (vs Sylas / Lee Sin)",
                 role="MIDDLE",
                 description="Full Ranked Solo/Duo draft flow starting on Your Ban Turn, transitioning to Enemy Picks, and auto-pushing Counter-Pick advice vs Sylas & Lee Sin.",
                 steps=mid_steps,
             ),
             "top_heavy_ad": SimulatorScenario(
                 scenario_id="top_heavy_ad",
-                title="Top Lane Draft (vs Jax + Heavy AD Comp)",
+                title="Top Draft (vs Jax + Heavy AD)",
                 role="TOP",
                 description="Ban and Pick scenarios against a skirmish-heavy Jax/Viego/Yone composition where anti-AD frontline and Ornn/Orianna synergy shine.",
                 steps=top_steps,
             ),
             "bot_synergy_adc": SimulatorScenario(
                 scenario_id="bot_synergy_adc",
-                title="Bot Lane Synergy Pick (Ornn + Lulu vs Kai'Sa/Nautilus)",
+                title="Bot Synergy (Lulu vs Kai'Sa / Naut)",
                 role="BOTTOM",
                 description="Pick an ADC that counters enemy Kai'Sa/Nautilus and maximizes duo synergy with Lulu Support + Ornn/Jarvan IV.",
                 steps=bot_steps,
             ),
             "bot_guess_enemy_adc": SimulatorScenario(
                 scenario_id="bot_guess_enemy_adc",
-                title="Bot Lane Blind Pick (Guess Enemy BOT vs Nautilus + Lulu Duo)",
+                title="Bot Blind Pick (Guess vs Nautilus)",
                 role="BOTTOM",
                 description="Enemy locked Nautilus & Lee Sin without revealing their BOT yet — DraftSage guesses their likely BOT carry, counters it, and pairs with your Lulu Support.",
                 steps=bot_guess_steps,
             ),
             "aram_bench_swap": SimulatorScenario(
                 scenario_id="aram_bench_swap",
-                title="ARAM Champ Select (Bench Swap & 5v5 Comp Balance)",
+                title="ARAM Bench Swap (5v5 Comp Fix)",
                 role="ARAM",
                 description="Howling Abyss ARAM lobby: evaluate your current roll (Zed) vs shared Team Bench (Amumu, Ornn, Seraphine, Ashe, Brand, Malphite) to fix your 5v5 comp.",
                 steps=aram_steps,
             ),
             "aram_mayhem_augments": SimulatorScenario(
                 scenario_id="aram_mayhem_augments",
-                title="ARAM: Mayhem (Bench Pool + Top Augment Targets)",
+                title="ARAM: Mayhem (Bench + Augments)",
                 role="ARAM",
                 description="ARAM: Mayhem (Queue 2400 / KIWI): rank your current roll vs shared Team Bench by OP.GG ARAM WR, 5v5 comp balance, and top Mayhem Augment synergies.",
                 steps=aram_mayhem_steps,
+            ),
+            "custom_blank_draft": SimulatorScenario(
+                scenario_id="custom_blank_draft",
+                title="Custom Blank 5v5 Sandbox (Build Any Draft)",
+                role="MIDDLE",
+                description="Empty 10-slot board with zero bans: click any ally, enemy, or ban slot to build and test any custom Solo Queue matchup.",
+                steps=blank_steps,
             ),
         }
 

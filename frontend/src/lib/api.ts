@@ -111,6 +111,39 @@ export const api = {
       { method: "POST", timeoutMs: 30_000 }
     ),
 
+  editBoardSlot: (payload: {
+    team: "my" | "their";
+    cell_id: number;
+    champion_name: string;
+    as_hover?: boolean;
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/slot",
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+    ),
+
+  editBoardBan: (payload: {
+    team: "my" | "their";
+    champion_name: string;
+    action: "add" | "remove";
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/ban",
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+    ),
+
+  editBoardBench: (payload: {
+    champion_name: string;
+    action: "add" | "remove" | "swap_self";
+    auto_recommend?: boolean;
+  }) =>
+    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+      "/api/draft/board/bench",
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+    ),
+
   resetProviders: () =>
     request<{ providers: ProviderHealth[] }>("/api/providers/reset", { method: "POST" }),
 
@@ -176,6 +209,10 @@ export const api = {
     items?: string[];
     build_archetype?: string;
     enemy_champions?: string[];
+    enemy_tank_count?: number | null;
+    enemy_ranged_count?: number | null;
+    enemy_assassin_dive_count?: number | null;
+    enemy_healer_count?: number | null;
   }) =>
     request<MayhemAugmentEvaluation>("/api/mayhem/evaluate", {
       method: "POST",

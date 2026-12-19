@@ -386,15 +386,20 @@ export function MayhemOverlayHUD() {
                 <Zap size={10} /> Instant · 0 AI
               </span>
             </div>
-            {!compact && evaluation.refresh_factors && evaluation.refresh_factors.length > 0 && (
-              <div className="hud-refresh-factors">
-                {evaluation.refresh_factors.slice(0, 3).map((rf) => (
-                  <span key={rf} className="hud-factor-pill">
-                    {rf}
-                  </span>
-                ))}
-              </div>
-            )}
+            {!compact && evaluation.refresh_factors && evaluation.refresh_factors.length > 0 && (() => {
+              const hudFactors = evaluation.refresh_factors
+                .filter((rf) => !rf.toLowerCase().startsWith("live factors:"))
+                .slice(0, 2);
+              return hudFactors.length > 0 ? (
+                <div className="hud-refresh-factors">
+                  {hudFactors.map((rf) => (
+                    <span key={rf} className="hud-factor-pill" title={rf}>
+                      {rf}
+                    </span>
+                  ))}
+                </div>
+              ) : null;
+            })()}
           </div>
 
           {!compact && (

@@ -17,6 +17,7 @@ import {
   Eye,
   Keyboard,
   Play,
+  Plus,
   RefreshCw,
   Settings,
   ShieldCheck,
@@ -31,6 +32,9 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { ChampionPortrait } from "./components/ChampionPortrait";
 import { TeamRail } from "./components/TeamRail";
 
+const ChampionPickerModal = lazy(() =>
+  import("./components/ChampionPickerModal").then((m) => ({ default: m.ChampionPickerModal }))
+);
 const ComplianceModal = lazy(() =>
   import("./components/ComplianceModal").then((m) => ({ default: m.ComplianceModal }))
 );
@@ -58,10 +62,12 @@ import {
 } from "./lib/api";
 import type {
   AppConfig,
+  BanEntry,
   BootstrapPayload,
   ChampionCatalogItem,
   ComplianceAuditReport,
   DraftRecommendationResponse,
+  DraftSlot,
   DraftState,
   FailoverEvent,
   LiveGameState,
@@ -244,6 +250,14 @@ export default function App() {
   const [activeScenarioId, setActiveScenarioId] = useState<string>("mid_ranked_draft");
   const [scenarioStepIndex, setScenarioStepIndex] = useState<number>(0);
   const [switchingScenario, setSwitchingScenario] = useState(false);
+
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [pickerTarget, setPickerTarget] = useState<
+    | { kind: "slot"; team: "my" | "their"; cellId: number; label: string; currentName: string }
+    | { kind: "ban"; team: "my" | "their"; existingName: string }
+    | { kind: "bench" }
+    | null
+  >(null);
 
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
@@ -482,9 +496,14 @@ export default function App() {
     };
   }, []);
 
-  // Lazily fetch the full champion catalog only when the Mayhem In-Game view is opened
+  // Lazily fetch the full champion catalog when Mayhem In-Game view or Practice Sandbox is opened
+  const isPracticeActive = draft?.source === "simulator";
   useEffect(() => {
-    if (appView !== "mayhem_ingame" || champCatalogFetchedRef.current || championCatalog.length > 0) {
+    if (
+      (appView !== "mayhem_ingame" && !isPracticeActive) ||
+      champCatalogFetchedRef.current ||
+      championCatalog.length > 0
+    ) {
       return;
     }
     champCatalogFetchedRef.current = true;
@@ -502,7 +521,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [appView, championCatalog.length]);
+  }, [appView, isPracticeActive, championCatalog.length]);
 
   const inActiveDraft = Boolean(
     draft && (draft.gameflow_phase === "ChampSelect" || draft.source === "simulator")
@@ -1037,6 +1056,176 @@ export default function App() {
     [scenarios, activeScenarioId, applyRestRecommendation, pushToast]
   );
 
+  const handleEditSlot = useCallback((team: "my" | "their", slot: DraftSlot) => {
+    setPickerTarget({
+      kind: "slot",
+      team,
+      cellId: slot.cell_id,
+      label: slot.display_label,
+      currentName: slot.champion_name || slot.intent_champion_name || "",
+    });
+  }, []);
+
+  const handleEditBan = useCallback((team: "my" | "their", existingBan: BanEntry | null) => {
+    setPickerTarget({
+      kind: "ban",
+      team,
+      existingName: existingBan?.champion_name || "",
+    });
+  }, []);
+
+  const handlePickerSelect = useCallback(
+    async (championName: string) => {
+      const target = pickerTarget;
+      if (!target) return;
+      setPickerTarget(null);
+      const reqId = ++navReqIdRef.current;
+      setLoadingRec(true);
+      setErrorMsg("");
+      try {
+        if (target.kind === "slot") {
+          const res = await api.editBoardSlot({
+            team: target.team,
+            cell_id: target.cellId,
+            champion_name: championName,
+            auto_recommend: Boolean(draft?.is_my_turn),
+          });
+          if (reqId !== navReqIdRef.current) return;
+          setDraft(res.draft_state);
+          applyRestRecommendation(res.latest_recommendation);
+          pushToast(`Set ${target.label} → ${championName}`, "info");
+        } else if (target.kind === "ban") {
+          if (target.existingName) {
+            await api.editBoardBan({
+              team: target.team,
+              champion_name: target.existingName,
+              action: "remove",
+              auto_recommend: false,
+            });
+          }
+          const res = await api.editBoardBan({
+            team: target.team,
+            champion_name: championName,
+            action: "add",
+            auto_recommend: Boolean(draft?.is_my_turn),
+          });
+          if (reqId !== navReqIdRef.current) return;
+          setDraft(res.draft_state);
+          applyRestRecommendation(res.latest_recommendation);
+          pushToast(`Updated ban → ${championName}`, "info");
+        } else {
+          const res = await api.editBoardBench({
+            champion_name: championName,
+            action: "add",
+            auto_recommend: true,
+          });
+          if (reqId !== navReqIdRef.current) return;
+          setDraft(res.draft_state);
+          applyRestRecommendation(res.latest_recommendation);
+          pushToast(`Added ${championName} to ARAM bench`, "info");
+        }
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        const msg = err instanceof Error ? err.message : "Could not update sandbox board.";
+        pushToast(msg, "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) setLoadingRec(false);
+      }
+    },
+    [pickerTarget, draft, applyRestRecommendation, pushToast]
+  );
+
+  const handlePickerClear = useCallback(async () => {
+    const target = pickerTarget;
+    if (!target || target.kind === "bench") return;
+    setPickerTarget(null);
+    const reqId = ++navReqIdRef.current;
+    setLoadingRec(true);
+    try {
+      const res =
+        target.kind === "slot"
+          ? await api.editBoardSlot({
+              team: target.team,
+              cell_id: target.cellId,
+              champion_name: "",
+              auto_recommend: Boolean(draft?.is_my_turn),
+            })
+          : await api.editBoardBan({
+              team: target.team,
+              champion_name: target.existingName,
+              action: "remove",
+              auto_recommend: Boolean(draft?.is_my_turn),
+            });
+      if (reqId !== navReqIdRef.current) return;
+      setDraft(res.draft_state);
+      applyRestRecommendation(res.latest_recommendation);
+      pushToast(
+        target.kind === "slot" ? `Cleared ${target.label}` : `Removed ban ${target.existingName}`,
+        "info"
+      );
+    } catch (err) {
+      if (reqId !== navReqIdRef.current) return;
+      pushToast(err instanceof Error ? err.message : "Could not clear entry.", "warn");
+    } finally {
+      if (reqId === navReqIdRef.current) setLoadingRec(false);
+    }
+  }, [pickerTarget, draft, applyRestRecommendation, pushToast]);
+
+  const handleBenchSwap = useCallback(
+    async (championName: string) => {
+      const reqId = ++navReqIdRef.current;
+      setLoadingRec(true);
+      try {
+        const res = await api.editBoardBench({
+          champion_name: championName,
+          action: "swap_self",
+          auto_recommend: true,
+        });
+        if (reqId !== navReqIdRef.current) return;
+        setDraft(res.draft_state);
+        applyRestRecommendation(res.latest_recommendation);
+        pushToast(`Swapped roll → ${championName}`, "success");
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        pushToast(err instanceof Error ? err.message : "Could not swap bench champion.", "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) setLoadingRec(false);
+      }
+    },
+    [applyRestRecommendation, pushToast]
+  );
+
+  const handleBenchRemove = useCallback(
+    async (championName: string) => {
+      const reqId = ++navReqIdRef.current;
+      setLoadingRec(true);
+      try {
+        const res = await api.editBoardBench({
+          champion_name: championName,
+          action: "remove",
+          auto_recommend: true,
+        });
+        if (reqId !== navReqIdRef.current) return;
+        setDraft(res.draft_state);
+        applyRestRecommendation(res.latest_recommendation);
+      } catch (err) {
+        if (reqId !== navReqIdRef.current) return;
+        pushToast(err instanceof Error ? err.message : "Could not remove bench champion.", "warn");
+      } finally {
+        if (reqId === navReqIdRef.current) setLoadingRec(false);
+      }
+    },
+    [applyRestRecommendation, pushToast]
+  );
+
+  const handlePracticeTurnToggle = useCallback(
+    async (turnType: "ban" | "pick") => {
+      setDraft((prev) => (prev ? { ...prev, turn_action_type: turnType, is_my_turn: true } : prev));
+      await handleRefreshAdvice(turnType);
+    },
+    [handleRefreshAdvice]
+  );
+
   const handleToggleDesktopAlerts = async () => {
     const nextVal = !desktopNotifsEnabled;
     if (nextVal && typeof Notification !== "undefined" && Notification.permission === "default") {
@@ -1260,6 +1449,8 @@ export default function App() {
           setSettingsOpen(false);
           setWizardOpen(false);
           setComplianceOpen(false);
+          setShortcutsOpen(false);
+          setPickerTarget(null);
         }
         return;
       }
@@ -1269,7 +1460,12 @@ export default function App() {
         setSettingsOpen(false);
         setWizardOpen(false);
         setComplianceOpen(false);
-      } else if (settingsOpen || wizardOpen || complianceOpen) {
+        setShortcutsOpen(false);
+        setPickerTarget(null);
+      } else if (e.key === "?" && !settingsOpen && !wizardOpen && !complianceOpen && !pickerTarget) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (settingsOpen || wizardOpen || complianceOpen || shortcutsOpen || pickerTarget) {
         return;
       } else if (e.key === ",") {
         e.preventDefault();
@@ -1300,6 +1496,8 @@ export default function App() {
     settingsOpen,
     wizardOpen,
     complianceOpen,
+    shortcutsOpen,
+    pickerTarget,
   ]);
 
   const activeProvider = useMemo(
@@ -1646,6 +1844,7 @@ export default function App() {
 
             <button
               id="toggle-sound-btn"
+              type="button"
               className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
               onClick={handleToggleSoundAlerts}
               title={
@@ -1656,6 +1855,17 @@ export default function App() {
               aria-label="Toggle audio alerts"
             >
               {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            </button>
+
+            <button
+              id="open-shortcuts-btn"
+              type="button"
+              className="btn btn--ghost btn--icon"
+              onClick={() => setShortcutsOpen(true)}
+              title="Keyboard Shortcuts Guide (Shortcut: ?)"
+              aria-label="Keyboard shortcuts"
+            >
+              <Keyboard size={14} />
             </button>
           </div>
 
@@ -2086,6 +2296,10 @@ export default function App() {
                 comp={draft.team_comp}
                 isAram={isAramMode}
                 anonymized={draft.anonymized}
+                editable={isPracticeActive}
+                teamKey="my"
+                onEditSlot={handleEditSlot}
+                onEditBan={handleEditBan}
               />
             )}
           </div>
@@ -2183,6 +2397,31 @@ export default function App() {
                         Step {Math.min(scenarioStepIndex + 1, totalSteps)} / {totalSteps}
                       </span>
                     )}
+                    {!isAramMode && (
+                      <div className="filter-pills" role="group" aria-label="Practice turn type">
+                        <button
+                          id="practice-turn-pick-btn"
+                          type="button"
+                          className={`pill-btn ${draft.turn_action_type === "pick" ? "pill-btn--gold" : ""}`}
+                          onClick={() => void handlePracticeTurnToggle("pick")}
+                          disabled={switchingScenario || loadingRec}
+                        >
+                          Pick
+                        </button>
+                        <button
+                          id="practice-turn-ban-btn"
+                          type="button"
+                          className={`pill-btn ${draft.turn_action_type === "ban" ? "pill-btn--gold" : ""}`}
+                          onClick={() => void handlePracticeTurnToggle("ban")}
+                          disabled={switchingScenario || loadingRec}
+                        >
+                          Ban
+                        </button>
+                      </div>
+                    )}
+                    <span className="field-hint" style={{ whiteSpace: "nowrap" }}>
+                      Click any slot or ban to edit
+                    </span>
                   </div>
                   <div className="practice-bar-actions">
                     {totalSteps > 1 && (
@@ -2338,11 +2577,11 @@ export default function App() {
               )}
             </section>
 
-            {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem — Read-Only Live Sync) */}
+            {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem — Read-Only Live Sync, Interactive in Practice) */}
             {isAramMode && (
               <section id="aram-bench-bar" className="panel bench-panel" aria-label="Shared Team Bench">
                 <div className="bench-header">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <ArrowLeftRight size={14} color="var(--gold-bright)" />
                     <span className="panel-title">
                       Shared Team Bench ({benchChampions.length})
@@ -2350,7 +2589,22 @@ export default function App() {
                     {isMayhemMode && (
                       <span className="meta-pill meta-pill--mayhem">Augments Active · Runes &amp; Exhaust Off</span>
                     )}
+                    {isPracticeActive && (
+                      <span className="field-hint">Click any bench champion to swap into your roll</span>
+                    )}
                   </div>
+                  {isPracticeActive && (
+                    <button
+                      id="bench-add-champ-btn"
+                      type="button"
+                      className="btn btn--ghost"
+                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      onClick={() => setPickerTarget({ kind: "bench" })}
+                      disabled={loadingRec}
+                    >
+                      <Plus size={12} /> Add Bench
+                    </button>
+                  )}
                 </div>
                 <div className="bench-chips">
                   {benchChampions.length === 0 ? (
@@ -2363,12 +2617,31 @@ export default function App() {
                         <button
                           type="button"
                           className="bench-chip-main"
-                          onClick={() => copyChampionName(bc.champion_name)}
-                          title={`Click to copy ${bc.champion_name}`}
+                          onClick={() =>
+                            isPracticeActive
+                              ? void handleBenchSwap(bc.champion_name)
+                              : copyChampionName(bc.champion_name)
+                          }
+                          title={
+                            isPracticeActive
+                              ? `Swap your roll to ${bc.champion_name}`
+                              : `Click to copy ${bc.champion_name}`
+                          }
                         >
                           <ChampionPortrait name={bc.champion_name} iconUrl={bc.icon_url} size="sm" />
                           <span>{bc.champion_name}</span>
                         </button>
+                        {isPracticeActive && (
+                          <button
+                            type="button"
+                            className="bench-chip-remove"
+                            onClick={() => void handleBenchRemove(bc.champion_name)}
+                            aria-label={`Remove ${bc.champion_name} from bench`}
+                            title={`Remove ${bc.champion_name} from bench`}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
                       </div>
                     ))
                   )}
@@ -3054,6 +3327,10 @@ export default function App() {
                 isAram={isAramMode}
                 anonymized={draft.anonymized}
                 slotInferences={laneRead?.enemy_slot_inferences}
+                editable={isPracticeActive && !isAramMode}
+                teamKey="their"
+                onEditSlot={handleEditSlot}
+                onEditBan={handleEditBan}
               />
             )}
 
@@ -3079,6 +3356,52 @@ export default function App() {
       </footer>
 
       <Suspense fallback={null}>
+        {/* Interactive Practice Sandbox Champion Picker */}
+        {pickerTarget && (
+          <ChampionPickerModal
+            title={
+              pickerTarget.kind === "slot"
+                ? `Edit ${pickerTarget.label}`
+                : pickerTarget.kind === "ban"
+                ? pickerTarget.existingName
+                  ? `Edit Ban (${pickerTarget.existingName})`
+                  : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
+                : "Add Champion to ARAM Bench"
+            }
+            subtitle={
+              pickerTarget.kind === "slot"
+                ? "Pick any champion to recalculate counters, synergy & team comp immediately."
+                : pickerTarget.kind === "ban"
+                ? "Add or swap a ban to see how DraftSage adapts your recommendations."
+                : "Adds a champion to the shared team bench for Keep vs Swap testing."
+            }
+            champions={championCatalog}
+            unavailableNames={unavailableNames}
+            currentChampionName={
+              pickerTarget.kind === "slot"
+                ? pickerTarget.currentName
+                : pickerTarget.kind === "ban"
+                ? pickerTarget.existingName
+                : ""
+            }
+            clearLabel={
+              pickerTarget.kind === "slot" && pickerTarget.currentName
+                ? "Clear Slot"
+                : pickerTarget.kind === "ban" && pickerTarget.existingName
+                ? "Remove Ban"
+                : undefined
+            }
+            onSelect={(name) => void handlePickerSelect(name)}
+            onClear={
+              (pickerTarget.kind === "slot" && pickerTarget.currentName) ||
+              (pickerTarget.kind === "ban" && pickerTarget.existingName)
+                ? () => void handlePickerClear()
+                : undefined
+            }
+            onClose={() => setPickerTarget(null)}
+          />
+        )}
+
         {/* Settings Slide-Over Drawer */}
         {settingsOpen && config && (
           <SettingsDrawer
@@ -3116,6 +3439,65 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {/* Lightweight Keyboard Shortcuts Guide Modal */}
+      {shortcutsOpen && (
+        <div
+          id="shortcuts-modal"
+          className="backdrop backdrop--center"
+          onClick={() => setShortcutsOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keyboard Shortcuts"
+        >
+          <div className="modal shortcuts-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <Keyboard size={17} style={{ color: "var(--gold-bright)" }} /> Keyboard Shortcuts
+              </h2>
+              <button
+                id="shortcuts-close-btn"
+                type="button"
+                className="btn btn--ghost btn--icon"
+                onClick={() => setShortcutsOpen(false)}
+                aria-label="Close shortcuts guide"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="shortcuts-grid">
+              <div className="shortcuts-group">
+                <h3>Global</h3>
+                <div className="shortcut-row"><kbd>?</kbd><span>Toggle this shortcuts guide</span></div>
+                <div className="shortcut-row"><kbd>,</kbd><span>Open Settings drawer</span></div>
+                <div className="shortcut-row"><kbd>Esc</kbd><span>Close any modal, drawer, or popover</span></div>
+              </div>
+              <div className="shortcuts-group">
+                <h3>Live Draft &amp; Practice</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>4</kbd><span>Copy recommended champion to clipboard</span></div>
+                <div className="shortcut-row"><kbd>R</kbd><span>Re-analyze your active Ban or Pick turn</span></div>
+              </div>
+              <div className="shortcuts-group">
+                <h3>In-Game Mayhem Augments</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Focus augment offer slot 1, 2, or 3</span></div>
+                <div className="shortcut-row"><kbd>Tab</kbd> / <kbd>Enter</kbd><span>Accept highlighted autocomplete augment</span></div>
+                <div className="shortcut-row"><kbd>C</kbd><span>Clear all 3 augment offer slots</span></div>
+              </div>
+              <div className="shortcuts-group">
+                <h3>Embedded Overlay HUD</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Mark offered card picked</span></div>
+                <div className="shortcut-row"><kbd>R</kbd><span>Trigger screen OCR scan</span></div>
+                <div className="shortcut-row"><kbd>Esc</kbd><span>Hide floating overlay HUD</span></div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn--primary" onClick={() => setShortcutsOpen(false)}>
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

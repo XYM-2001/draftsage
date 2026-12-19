@@ -200,6 +200,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   // Offer configuration & persisted per-champion match history (no-duplicate rule)
   const [rarity, setRarity] = useState<RarityFilter>("auto");
   const [commandLineHeadliner, setCommandLineHeadliner] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [ctxLevel, setCtxLevel] = useState<number | null>(null);
+  const [ctxBuild, setCtxBuild] = useState<string>("");
+  const [ctxThreats, setCtxThreats] = useState<{
+    tanks: boolean;
+    poke: boolean;
+    dive: boolean;
+    healers: boolean;
+  }>({ tanks: false, poke: false, dive: false, healers: false });
   const [historyByChamp, setHistoryByChamp] = useState<Record<string, MatchHistoryStore>>(() => ({
     [championName.toLowerCase()]: loadMatchHistory(championName),
   }));
@@ -409,6 +418,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     if (!championName || activeOffered.length === 0) {
       return;
     }
+    const effLevel = ctxLevel ?? (sameLiveChampion ? liveLevelForEval || null : null);
+    const effBuild = ctxBuild || liveBuildArch;
+    const effTanks = ctxThreats.tanks ? 2 : null;
+    const effPoke = ctxThreats.poke ? 3 : null;
+    const effDive = ctxThreats.dive ? 2 : null;
+    const effHealers = ctxThreats.healers ? 2 : null;
+
     const cacheKey = JSON.stringify([
       championName.toLowerCase(),
       slotQueries,
@@ -417,11 +433,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       combinedSeen,
       pickedAugments,
       commandLineHeadliner,
-      liveLevelForEval,
+      effLevel,
       liveTimeForEval,
       liveItemsKey,
-      liveBuildArch,
+      effBuild,
       liveEnemiesKey,
+      effTanks,
+      effPoke,
+      effDive,
+      effHealers,
     ]);
     const cachedHit = evalCacheRef.current.get(cacheKey);
     if (cachedHit) {
@@ -443,11 +463,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           already_seen: combinedSeen,
           command_line_headliner: commandLineHeadliner,
           picked_augments: pickedAugments,
-          player_level: sameLiveChampion ? curLive?.level ?? null : null,
+          player_level: effLevel,
           game_time_seconds: sameLiveChampion ? curLive?.game_time_seconds ?? null : null,
           items: sameLiveChampion ? curLive?.items ?? [] : [],
-          build_archetype: liveBuildArch,
+          build_archetype: effBuild,
           enemy_champions: sameLiveChampion ? curLive?.enemy_champions ?? [] : [],
+          enemy_tank_count: effTanks,
+          enemy_ranged_count: effPoke,
+          enemy_assassin_dive_count: effDive,
+          enemy_healer_count: effHealers,
         });
         if (reqId !== evalReqRef.current) return;
         const map = evalCacheRef.current;
@@ -482,6 +506,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     liveItemsKey,
     liveBuildArch,
     liveEnemiesKey,
+    ctxLevel,
+    ctxBuild,
+    ctxThreats,
   ]);
 
   const handleClearSlots = useCallback(() => {
@@ -1191,6 +1218,23 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             >
               <Dices size={12} /> Deal Random 3
             </button>
+            {(() => {
+              const activeCount =
+                (ctxLevel !== null ? 1 : 0) +
+                (ctxBuild ? 1 : 0) +
+                Object.values(ctxThreats).filter(Boolean).length;
+              return (
+                <button
+                  id="mayhem-context-toggle-btn"
+                  type="button"
+                  className={`pill-btn ${contextOpen || activeCount > 0 ? "pill-btn--gold" : ""}`}
+                  onClick={() => setContextOpen((v) => !v)}
+                  title="Manually tune level, build archetype, and enemy threats for instant augment re-scoring"
+                >
+                  <Settings size={11} /> Match Context{activeCount > 0 ? ` (${activeCount})` : ""}
+                </button>
+              );
+            })()}
             <button
               id="mayhem-command-line-toggle"
               type="button"
@@ -1213,6 +1257,94 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             </button>
           </div>
         </div>
+
+        {contextOpen && (
+          <div id="mayhem-context-bar" className="mayhem-context-panel" aria-label="Match Context Tuning">
+            <div className="mayhem-context-row">
+              <span className="kpi-label">Round / Level</span>
+              <div className="filter-pills">
+                {([null, 3, 7, 11, 15] as const).map((lvl) => (
+                  <button
+                    key={lvl === null ? "auto" : `lvl-${lvl}`}
+                    id={`mayhem-ctx-lvl-${lvl === null ? "auto" : lvl}`}
+                    type="button"
+                    className={`pill-btn ${ctxLevel === lvl ? "pill-btn--gold" : ""}`}
+                    onClick={() => setCtxLevel(lvl)}
+                  >
+                    {lvl === null ? "Auto" : `Lvl ${lvl}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mayhem-context-row">
+              <span className="kpi-label">Your Build</span>
+              <div className="filter-pills">
+                {(
+                  [
+                    ["", "Auto"],
+                    ["ap_caster", "AP"],
+                    ["ad_crit", "Crit"],
+                    ["ad_onhit", "On-Hit"],
+                    ["ad_lethality", "Lethality"],
+                    ["tank_hp", "Tank"],
+                    ["bruiser", "Bruiser"],
+                    ["enchanter", "Enchanter"],
+                  ] as const
+                ).map(([val, lbl]) => (
+                  <button
+                    key={val || "auto"}
+                    id={`mayhem-ctx-build-${val || "auto"}`}
+                    type="button"
+                    className={`pill-btn ${ctxBuild === val ? "pill-btn--gold" : ""}`}
+                    onClick={() => setCtxBuild(val)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="mayhem-context-row">
+              <span className="kpi-label">Enemy Threats</span>
+              <div className="filter-pills">
+                {(
+                  [
+                    ["tanks", "2+ Tanks"],
+                    ["poke", "3+ Poke"],
+                    ["dive", "2+ Dive"],
+                    ["healers", "2+ Healers"],
+                  ] as const
+                ).map(([key, lbl]) => (
+                  <button
+                    key={key}
+                    id={`mayhem-ctx-threat-${key}`}
+                    type="button"
+                    className={`pill-btn ${ctxThreats[key] ? "pill-btn--active" : ""}`}
+                    onClick={() =>
+                      setCtxThreats((prev) => ({ ...prev, [key]: !prev[key] }))
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+                <button
+                  id="mayhem-ctx-reset-btn"
+                  type="button"
+                  className="btn btn--ghost"
+                  style={{ padding: "3px 9px", fontSize: 11 }}
+                  onClick={() => {
+                    setCtxLevel(null);
+                    setCtxBuild("");
+                    setCtxThreats({ tanks: false, poke: false, dive: false, healers: false });
+                  }}
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Instant Decision & Refresh Recommendation Hero Banner */}
         {evaluation ? (

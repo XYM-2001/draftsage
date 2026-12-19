@@ -1473,6 +1473,10 @@ class MayhemEvaluateRequest(BaseModel):
     items: list[str] = Field(default_factory=list)
     build_archetype: str = ""
     enemy_champions: list[str] = Field(default_factory=list)
+    enemy_tank_count: int | None = Field(default=None, ge=0, le=5)
+    enemy_ranged_count: int | None = Field(default=None, ge=0, le=5)
+    enemy_assassin_dive_count: int | None = Field(default=None, ge=0, le=5)
+    enemy_healer_count: int | None = Field(default=None, ge=0, le=5)
 
 
 def create_app(
@@ -2122,10 +2126,15 @@ def create_app(
                             ci.damage_type if ci else "",
                         )
                     )
+            def _trait_lookup(cname: str) -> tuple[list[str], str]:
+                ci = state.ddragon.get_by_name(cname)
+                return (list(ci.traits), ci.damage_type) if ci else ([], "")
+
             stats = await state.opgg.get_aram_meta(
                 mayhem=is_mayhem,
                 extra_champions=extra_pool,
                 force_refresh=force_refresh,
+                trait_lookup=_trait_lookup,
             )
             eff_mode = "aram_mayhem" if is_mayhem else "aram"
         else:
@@ -2353,6 +2362,15 @@ def create_app(
                     e_dive += 1
                 if "enchanter" in et:
                     e_healers += 1
+
+        if req.enemy_tank_count is not None:
+            e_tanks = req.enemy_tank_count
+        if req.enemy_ranged_count is not None:
+            e_ranged = req.enemy_ranged_count
+        if req.enemy_assassin_dive_count is not None:
+            e_dive = req.enemy_assassin_dive_count
+        if req.enemy_healer_count is not None:
+            e_healers = req.enemy_healer_count
 
         evaluation = evaluate_augment_offer(
             champion_name=info.name,

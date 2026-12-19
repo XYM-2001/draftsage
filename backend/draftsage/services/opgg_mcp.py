@@ -21,7 +21,7 @@ import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from pydantic import BaseModel, Field
@@ -754,6 +754,57 @@ _OFFLINE_MAYHEM_AUGMENTS: dict[str, list[dict[str, Any]]] = {
         {"id": 1046, "name": "Courage of the Colossus", "key": "ARAM_CourageOfTheColossus", "rarity": "prismatic", "tier": 0, "performance": 90.0, "popular": 4.5, "description": "Huge shield right on Unstoppable Force engage."},
         {"id": 1044, "name": "Goliath", "key": "ARAM_Goliath", "rarity": "prismatic", "tier": 0, "performance": 87.2, "popular": 4.0, "description": "Massive HP and Adaptive Force scaling for tank or AP-bruiser builds."},
         {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 1, "performance": 82.5, "popular": 3.1, "description": "Enables critical strikes on Unstoppable Force bursts."},
+    ],
+    "sona": [
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 92.2, "popular": 4.9, "description": "Converts AP into massive Ability Haste for nonstop Aria and Celerity aura uptime."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 0, "performance": 89.4, "popular": 4.4, "description": "Gain 60 Ability Haste to stack Accelerando rapidly and spam team shields."},
+        {"id": 1093, "name": "First-Aid Kit", "key": "ARAM_FirstAidKit", "rarity": "silver", "tier": 0, "performance": 87.8, "popular": 4.1, "description": "Gain +25% Heal and Shield Power to supercharge Aria of Perseverance."},
+        {"id": 1091, "name": "Witchful Thinking", "key": "ARAM_WitchfulThinking", "rarity": "silver", "tier": 1, "performance": 81.5, "popular": 3.0, "description": "Gain 70 Ability Power early to amp healing, shields, and poke."},
+    ],
+    "milio": [
+        {"id": 1093, "name": "First-Aid Kit", "key": "ARAM_FirstAidKit", "rarity": "silver", "tier": 0, "performance": 91.6, "popular": 4.8, "description": "Massive +25% Heal and Shield Power boost on Warm Hugs and Cozy Campfire."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 0, "performance": 88.8, "popular": 4.2, "description": "Gain 60 Ability Haste for near-permanent campfires and cleanse uptime."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 87.2, "popular": 3.8, "description": "Turns AP into high Ability Haste for constant teamwide shields."},
+    ],
+    "lulu": [
+        {"id": 1093, "name": "First-Aid Kit", "key": "ARAM_FirstAidKit", "rarity": "silver", "tier": 0, "performance": 90.8, "popular": 4.6, "description": "Gain +25% Heal and Shield Power to supercharge Help, Pix! and Wild Growth."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 0, "performance": 88.2, "popular": 4.2, "description": "Gain 60 Ability Haste for nonstop Polymorph and Whimsy peel."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 86.9, "popular": 3.7, "description": "Converts AP into Ability Haste for relentless hypercarry buffing."},
+    ],
+    "ahri": [
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 90.4, "popular": 4.6, "description": "Lets Orb of Deception and Fox-Fire critically strike for huge catch bursts."},
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 88.6, "popular": 4.2, "description": "High Ability Haste keeps Charm and Spirit Rush active every skirmish."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 0, "performance": 86.1, "popular": 3.8, "description": "Gain 60 Ability Haste for continuous picks and kite resets."},
+    ],
+    "caitlyn": [
+        {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "tier": 0, "performance": 91.2, "popular": 4.7, "description": "Pushes Caitlyn's base attack range past siege distance for free Headshots."},
+        {"id": 1336, "name": "Upgrade Infinity Edge", "key": "ARAM_Upgrade_IE", "rarity": "gold", "tier": 0, "performance": 90.0, "popular": 4.5, "description": "Supercharges Headshot and trap crit damage spikes."},
+        {"id": 1084, "name": "Dual Wield", "key": "ARAM_DualWield", "rarity": "prismatic", "tier": 0, "performance": 87.5, "popular": 3.9, "description": "Fires bonus bolts to rapidly cycle passive Headshots."},
+    ],
+    "ashe": [
+        {"id": 1084, "name": "Dual Wield", "key": "ARAM_DualWield", "rarity": "prismatic", "tier": 0, "performance": 91.0, "popular": 4.6, "description": "Applies Frost slows and Ranger's Focus stacks twice as fast."},
+        {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "tier": 0, "performance": 88.9, "popular": 4.3, "description": "Extra range makes Ashe's perpetual kite slows nearly untouchable."},
+        {"id": 1068, "name": "Recursion", "key": "ARAM_Recursion", "rarity": "gold", "tier": 1, "performance": 82.8, "popular": 3.3, "description": "High Ability Haste keeps Volley poke and Enchanted Crystal Arrow flying."},
+    ],
+    "ziggs": [
+        {"id": 1113, "name": "Skilled Sniper", "key": "ARAM_SkilledSniper", "rarity": "gold", "tier": 0, "performance": 92.6, "popular": 5.1, "description": "Long-range Bouncing Bombs refund 80% cooldown for relentless bridge siege."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 88.2, "popular": 4.0, "description": "Allows Mega Inferno Bomb and Q poke to critically strike."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 86.0, "popular": 3.8, "description": "Rapidly stacks permanent AP from nonstop Minefield and Q hits."},
+    ],
+    "zyra": [
+        {"id": 1051, "name": "Infernal Conduit", "key": "ARAM_InfernalConduit", "rarity": "prismatic", "tier": 0, "performance": 92.8, "popular": 5.0, "description": "Plant hits continuously stack burns and reset Rampant Growth cooldowns."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 88.0, "popular": 4.2, "description": "Constant plant poke rapidly piles up permanent Ability Power."},
+        {"id": 1116, "name": "Vulnerability", "key": "ARAM_Vulnerability", "rarity": "gold", "tier": 0, "performance": 86.4, "popular": 3.7, "description": "Enables Liandry's and Blackfire burns to critically strike."},
+    ],
+    "viktor": [
+        {"id": 1066, "name": "Eureka", "key": "ARAM_Eureka", "rarity": "prismatic", "tier": 0, "performance": 90.8, "popular": 4.5, "description": "Converts massive Death Ray AP into continuous laser and Gravity Field uptime."},
+        {"id": 1072, "name": "Jeweled Gauntlet", "key": "ARAM_JeweledGauntlet", "rarity": "prismatic", "tier": 0, "performance": 89.2, "popular": 4.2, "description": "Allows upgraded Death Ray and Chaos Storm to critically strike."},
+        {"id": 1055, "name": "Phenomenal Evil", "key": "ARAM_PhenomenalEvil", "rarity": "gold", "tier": 0, "performance": 85.9, "popular": 3.6, "description": "Long-range laser pokes steadily stack permanent Ability Power."},
+    ],
+    "jhin": [
+        {"id": 1336, "name": "Upgrade Infinity Edge", "key": "ARAM_Upgrade_IE", "rarity": "gold", "tier": 0, "performance": 92.1, "popular": 4.9, "description": "Amplifies 4th-shot crit executions to devastating levels."},
+        {"id": 1008, "name": "Scopier Weapons", "key": "ARAM_ScopierWeapons", "rarity": "gold", "tier": 0, "performance": 88.8, "popular": 4.3, "description": "Extra range lets Jhin weave 4th-shot bursts safely in mid-lane standoffs."},
+        {"id": 1081, "name": "Tap Dancer", "key": "ARAM_TapDancer", "rarity": "prismatic", "tier": 0, "performance": 86.5, "popular": 3.6, "description": "Stacks extra Move Speed with Whisper crit sprints for absurd kiting."},
     ],
 }
 
@@ -1612,7 +1663,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.2"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.3"},
                 },
             )
 
@@ -1668,7 +1719,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "position": "all",
                 "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.5.2",
+                "client_app": "DraftSage/0.5.3",
             },
         )
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
@@ -1751,7 +1802,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                         ],
-                        "client_app": "DraftSage/0.5.2",
+                        "client_app": "DraftSage/0.5.3",
                     },
                 )
                 parsed = self._merge_live_lane_meta(norm_role, raw)
@@ -2044,7 +2095,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.2",
+            "client_app": "DraftSage/0.5.3",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2184,7 +2235,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.2",
+                        "client_app": "DraftSage/0.5.3",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2344,7 +2395,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.2",
+                        "client_app": "DraftSage/0.5.3",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2482,7 +2533,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.2",
+                        "client_app": "DraftSage/0.5.3",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2531,6 +2582,7 @@ class OpggMcpClient:
         extra_champions: list[tuple[str, int, list[str], str]] | None = None,
         force_refresh: bool = False,
         fetch_live: bool = True,
+        trait_lookup: Callable[[str], tuple[list[str], str]] | None = None,
     ) -> list[ChampionMetaStats]:
         """Return win-rate-sorted ARAM / ARAM: Mayhem champion meta stats.
 
@@ -2538,6 +2590,12 @@ class OpggMcpClient:
         OP.GG ARAM stats & augments + curated fallback. When `fetch_live=True` (Stage 2 AI),
         concurrently enriches active lobby pool champions from live OP.GG MCP.
         """
+        def _resolve_fallback_augs(cname: str) -> list[AramAugmentInfo]:
+            if trait_lookup:
+                traits, dmg = trait_lookup(cname)
+                return _fallback_augments_for_champion(cname, traits=traits, damage_type=dmg)
+            return _fallback_augments_for_champion(cname)
+
         stats_map: dict[str, ChampionMetaStats] = {
             row["champion_name"].lower(): ChampionMetaStats(
                 champion_name=row["champion_name"],
@@ -2548,7 +2606,7 @@ class OpggMcpClient:
                 ban_rate=0.0,
                 games=int(row.get("games", 0)),
                 top_augments=(
-                    _fallback_augments_for_champion(row["champion_name"]) if mayhem else []
+                    _resolve_fallback_augs(row["champion_name"]) if mayhem else []
                 ),
                 data_source="offline_meta_snapshot",
             )
@@ -2561,7 +2619,7 @@ class OpggMcpClient:
             if now < exp:
                 copy_stat = cached_stat.model_copy()
                 if mayhem and not copy_stat.top_augments:
-                    copy_stat.top_augments = _fallback_augments_for_champion(copy_stat.champion_name)
+                    copy_stat.top_augments = _resolve_fallback_augs(copy_stat.champion_name)
                 stats_map[low] = copy_stat
 
         if extra_champions and not fetch_live:

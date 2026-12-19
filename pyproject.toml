@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "draftsage"
-version = "0.5.2"
+version = "0.5.3"
 description = "Riot-compliant AI Ban/Pick, ARAM & ARAM: Mayhem Desktop Assistant powered by Riot API, OP.GG MCP, and Antigravity -> Gemini API failover"
 readme = "README.md"
 license = { text = "MIT" }
