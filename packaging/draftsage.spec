@@ -209,8 +209,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "DraftSage",
             "CFBundleDisplayName": "DraftSage",
-            "CFBundleShortVersionString": "0.5.4",
-            "CFBundleVersion": "0.5.4",
+            "CFBundleShortVersionString": "0.5.5",
+            "CFBundleVersion": "0.5.5",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},

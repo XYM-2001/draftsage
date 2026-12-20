@@ -3649,6 +3649,12 @@
   color: #bae6fd;
 }
 
+.signal-badge--mastery {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fde68a;
+}
+
 .comp-arch-pill {
   display: inline-flex;
   align-items: center;

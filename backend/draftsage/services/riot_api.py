@@ -196,11 +196,11 @@ class RiotApiClient:
                 raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
             puuid = str(account["puuid"])
 
-            # 2. CHAMPION-MASTERY-V4: Top 20 masteries by PUUID
+            # 2. CHAMPION-MASTERY-V4: Top 40 masteries by PUUID (single call, captures off-role/secondary mains)
             raw_masteries = await self._get(
                 platform_host,
                 f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
-                params={"count": 20},
+                params={"count": 40},
             )
             masteries: list[ChampionMasterySummary] = []
             for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
@@ -390,10 +390,10 @@ class RiotApiClient:
 
             # Build comfort pool from intersection/union of top mastery + recent played
             comfort_pool: list[str] = []
-            for rc in recent_champions[:6]:
+            for rc in recent_champions[:8]:
                 if rc.champion_name not in comfort_pool:
                     comfort_pool.append(rc.champion_name)
-            for m in masteries[:6]:
+            for m in masteries[:8]:
                 if m.champion_name not in comfort_pool:
                     comfort_pool.append(m.champion_name)
 
@@ -409,7 +409,7 @@ class RiotApiClient:
                 recent_win_rate=round((total_wins / total_games) * 100.0, 1) if total_games else 0.0,
                 masteries=masteries,
                 recent_champions=recent_champions,
-                comfort_pool=comfort_pool[:8],
+                comfort_pool=comfort_pool[:12],
                 data_source="riot_api",
                 synced_at=time.time(),
             )

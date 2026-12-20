@@ -956,8 +956,9 @@ class StatisticalFallbackProvider(LLMProvider):
             personal_wr = float(rec["win_rate"]) if rec else None
             personal_games = int(rec["games"]) if rec else 0
             mastery_pts = int(mast["mastery_points"]) if mast else 0
+            mastery_level = int(mast.get("mastery_level", 0) or 0) if mast else 0
 
-            is_low_sample = meta_pr < min_pick_rate and personal_games < 3
+            is_low_sample = meta_pr < min_pick_rate and personal_games < 3 and mastery_pts < 25_000
             counter_conf_mult = 0.45 if is_low_sample else 1.0
 
             # 1. Counter score against ALL revealed & predicted enemies
@@ -1787,12 +1788,34 @@ class StatisticalFallbackProvider(LLMProvider):
             comfort_score = 0.0
             high_skill_novice = False
             if personal_games >= 3 and personal_wr is not None:
-                form_bonus = (personal_wr - 50.0) * 0.25 + min(personal_games, 15) * 0.12
-                comfort_score += max(-2.5, min(5.0, form_bonus))
+                form_bonus = (personal_wr - 50.0) * 0.25 + min(personal_games, 15) * 0.14
+                comfort_score += max(-2.5, min(5.2, form_bonus))
                 if personal_games >= 4 and personal_wr >= 56.0:
                     _add_fit_tag("COMFORT_HOT")
-            if mastery_pts >= 50_000:
-                comfort_score += min(mastery_pts / 100_000.0, 3.5)
+            elif personal_games in {1, 2} and personal_wr is not None:
+                if personal_wr >= 50.0:
+                    comfort_score += min(
+                        2.4, (1.2 if personal_games == 2 else 0.7) + (personal_wr - 50.0) * 0.03
+                    )
+                elif personal_games == 2:
+                    comfort_score += 0.3
+
+            if mastery_pts >= 150_000:
+                comfort_score += 3.5 + min((mastery_pts - 150_000) / 300_000.0, 1.0)
+            elif mastery_pts >= 50_000:
+                comfort_score += 2.2 + ((mastery_pts - 50_000) / 100_000.0) * 1.3
+            elif mastery_pts >= 20_000:
+                comfort_score += 1.2 + ((mastery_pts - 20_000) / 30_000.0) * 1.0
+            elif mastery_pts >= 10_000 or mastery_level >= 4:
+                comfort_score += 0.6 + (max(0, min(mastery_pts, 20_000) - 10_000) / 10_000.0) * 0.6
+
+            if "COMFORT_HOT" not in fit_tags and (
+                mastery_pts >= 20_000
+                or mastery_level >= 5
+                or (personal_games >= 3 and (personal_wr or 0.0) >= 50.0)
+            ):
+                _add_fit_tag("MASTERY_COMFORT")
+
             if has_real_riot_profile and "high_skill" in traits and mastery_pts < 20_000 and personal_games < 5:
                 comfort_score -= 2.5
                 high_skill_novice = True
@@ -1859,7 +1882,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 tag = "Team Synergy"
             elif counter_delta >= 1.2 and comp_bonus >= -5.0:
                 tag = "Hard Counter"
-            elif comfort_score >= 4.5 and meta_wr >= 50.8 and counter_delta >= -0.5 and comp_bonus >= -5.0:
+            elif comfort_score >= 3.5 and meta_wr >= 50.5 and counter_delta >= -0.5 and comp_bonus >= -5.0:
                 tag = "Comfort + Meta"
             else:
                 tag = "Blind-Safe Flex"
@@ -1888,6 +1911,8 @@ class StatisticalFallbackProvider(LLMProvider):
                     "personal_wr": personal_wr,
                     "personal_games": personal_games,
                     "mastery_pts": mastery_pts,
+                    "mastery_level": mastery_level,
+                    "comfort_score": round(comfort_score, 2),
                     "counter_notes": counter_notes,
                     "synergy_notes": synergy_notes,
                     "vs_pos": [x[2] for x in vs_pos_entries[:3]],
@@ -1938,6 +1963,8 @@ class StatisticalFallbackProvider(LLMProvider):
                             "personal_wr": None,
                             "personal_games": 0,
                             "mastery_pts": 0,
+                            "mastery_level": 0,
+                            "comfort_score": 0.0,
                             "counter_notes": [f"Cross-role flex option ({wr:.1f}% OP.GG WR)"],
                             "synergy_notes": [],
                             "vs_pos": [],
@@ -1953,23 +1980,31 @@ class StatisticalFallbackProvider(LLMProvider):
 
         return scored
 
-    def _recommend_picks(
-        self,
-        context: dict[str, Any],
-        precomputed_scored: list[dict[str, Any]] | None = None,
-    ) -> DraftRecommendationPayload:
+    @staticmethod
+    def is_mastery_history_candidate(item: dict[str, Any], *, relaxed: bool = False) -> bool:
+        """Return True if a scored candidate belongs to the player's mastery or recent match history."""
+        mastery_pts = int(item.get("mastery_pts", item.get("mastery_points", 0)) or 0)
+        mastery_level = int(item.get("mastery_level", 0) or 0)
+        personal_games = int(item.get("personal_games", 0) or 0)
+        raw_pwr = item.get("personal_wr", item.get("personal_win_rate"))
+        personal_wr = float(raw_pwr) if raw_pwr is not None else None
+        if relaxed:
+            return mastery_pts >= 2_500 or personal_games >= 1
+        return (
+            mastery_pts >= 10_000
+            or mastery_level >= 4
+            or personal_games >= 2
+            or (personal_games >= 1 and personal_wr is not None and personal_wr >= 50.0)
+        )
+
+    @staticmethod
+    def _critical_comp_selection_pool(
+        scored: list[dict[str, Any]], context: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Filter out 4th-AP / 4th-AD candidates under critical damage skew when >= 4 balanced options exist."""
         role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
-        enemy_champs: list[str] = context.get("enemy_champions", [])
         ally_champs: list[str] = context.get("ally_champions", [])
         comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
-        enemy_comp: dict[str, Any] = context.get("enemy_comp_threats", {})
-        enemy_threats: set[str] = set(enemy_comp.get("threat_tags", []))
-        lane_read: dict[str, Any] = context.get("lane_matchup_read", {})
-        direct_enemy_opp = str(lane_read.get("enemy_lane_opponent", "") or "")
-        direct_enemy_status = str(lane_read.get("enemy_lane_status", "") or "")
-        ally_lane_partner = str(lane_read.get("ally_lane_partner", "") or "")
-        is_bot_duo = bool(lane_read.get("is_bot_duo", role in {"BOTTOM", "UTILITY"}))
-        predicted_opps: list[dict[str, Any]] = list(lane_read.get("predicted_lane_opponents") or [])
 
         needed_dmg = comp_needs.get("needed_damage_type", "")
         skew_severity = str(comp_needs.get("damage_skew_severity", "") or "")
@@ -1998,15 +2033,6 @@ class StatisticalFallbackProvider(LLMProvider):
             else:
                 skew_severity = "moderate"
 
-        has_dive_or_assassin = bool(
-            enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
-        )
-
-        scored = precomputed_scored if precomputed_scored is not None else self.score_pick_candidates(context)
-
-        # Hard comp-sanity filter for selection pool:
-        # When team has a critical AP skew (3+ AP carry pressure), never let pure AP champions flood the top 4 if viable AD/MIXED exist.
-        # Symmetrically, when team has a critical AD skew (3+ AD) in solo/jungle lanes, prefer AP/MIXED options.
         selection_pool = list(scored)
         is_crit_ap = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ap >= 3)
         is_crit_ad = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ad >= 3)
@@ -2018,12 +2044,199 @@ class StatisticalFallbackProvider(LLMProvider):
             non_ad = [c for c in scored if c["damage_type"] != "AD"]
             if len(non_ad) >= 4:
                 selection_pool = non_ad
+        return selection_pool
+
+    @staticmethod
+    def _mastery_pick_tag(item: dict[str, Any]) -> str:
+        meta_wr = float(item.get("meta_wr", 50.0) or 50.0)
+        comp_bonus = float(item.get("comp_bonus", 0.0) or 0.0)
+        personal_games = int(item.get("personal_games", 0) or 0)
+        personal_wr = float(item.get("personal_wr") or 0.0)
+        if (meta_wr >= 50.8 and comp_bonus >= 0.0) or (
+            personal_games >= 3 and personal_wr >= 54.0 and meta_wr >= 50.0
+        ):
+            return "Comfort + Meta"
+        return "Mastery Pick"
+
+    @staticmethod
+    def select_best_mastery_candidate(
+        scored: list[dict[str, Any]],
+        context: dict[str, Any],
+        *,
+        exclude_lows: set[str] | None = None,
+        primary_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """Select the highest-scoring viable mastery/match-history pick respecting critical comp guards."""
+        excluded = {name.lower() for name in (exclude_lows or set())}
+        pool = [
+            c
+            for c in StatisticalFallbackProvider._critical_comp_selection_pool(scored, context)
+            if c["name"].lower() not in excluded
+        ]
+        if not pool:
+            return None
+
+        def _is_viable(cand: dict[str, Any], strict: bool) -> bool:
+            c_tags = set(cand.get("fit_tags") or ())
+            if c_tags & {"WARN_4AP", "WARN_4AD"}:
+                return False
+            proven = int(cand.get("personal_games", 0) or 0) >= 3 and float(cand.get("personal_wr") or 0.0) >= 50.0
+            meta_wr = float(cand.get("meta_wr", 50.0) or 50.0)
+            w_ctr = float(cand.get("weighted_counter_pts", 0.0) or 0.0)
+            if strict:
+                if c_tags & {"NO_PEEL_DIVE", "BLIND_RISK", "WEAK_DUO"}:
+                    return False
+                if w_ctr <= -5.5:
+                    return False
+                return meta_wr >= 47.0 or proven
+            if w_ctr <= -7.0:
+                return False
+            return meta_wr >= 45.5 or proven
+
+        passes: list[tuple[bool, bool]] = [(False, True), (False, False)]
+        if not primary_only:
+            passes.extend([(True, True), (True, False)])
+        for relaxed, strict in passes:
+            for cand in pool:
+                if StatisticalFallbackProvider.is_mastery_history_candidate(cand, relaxed=relaxed) and _is_viable(
+                    cand, strict=strict
+                ):
+                    return cand
+        return None
+
+    @staticmethod
+    def build_pick_recommendation(
+        item: dict[str, Any],
+        rank: int,
+        context: dict[str, Any],
+        *,
+        force_mastery_tag: bool = False,
+    ) -> ChampionRecommendation:
+        """Build a standardized ChampionRecommendation card from a scored pick dict."""
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
+        enemy_champs: list[str] = context.get("enemy_champions", [])
+        ally_champs: list[str] = context.get("ally_champions", [])
+        enemy_comp: dict[str, Any] = context.get("enemy_comp_threats", {})
+        enemy_threats: set[str] = set(enemy_comp.get("threat_tags", []))
+        lane_read: dict[str, Any] = context.get("lane_matchup_read", {})
+        direct_enemy_opp = str(lane_read.get("enemy_lane_opponent", "") or "")
+        direct_enemy_status = str(lane_read.get("enemy_lane_status", "") or "")
+        ally_lane_partner = str(lane_read.get("ally_lane_partner", "") or "")
+        is_bot_duo = bool(lane_read.get("is_bot_duo", role in {"BOTTOM", "UTILITY"}))
+        has_dive_or_assassin = bool(
+            enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
+        )
+
+        tag = StatisticalFallbackProvider._mastery_pick_tag(item) if force_mastery_tag else item["tag"]
+
+        parts: list[str] = []
+        wr_label = f"{item['meta_wr']:.1f}% OP.GG {role} WR" + (
+            f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
+        )
+        parts.append(wr_label)
+        if item["comp_reasons"]:
+            parts.append(item["comp_reasons"][0])
+        if item["counter_delta"] > 0:
+            if direct_enemy_opp and direct_enemy_status == "predicted":
+                parts.append(f"+{item['counter_delta']}% counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
+            elif direct_enemy_opp:
+                parts.append(f"+{item['counter_delta']}% counter edge vs {direct_enemy_opp} & enemy team")
+            else:
+                parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
+        if item["synergy_delta"] > 0:
+            if ally_lane_partner and is_bot_duo:
+                parts.append(f"+{item['synergy_delta']}% duo/team synergy with {ally_lane_partner} & squad")
+            else:
+                parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
+        if item["personal_games"] > 0 and item["personal_wr"] is not None:
+            if item["mastery_pts"] > 0:
+                parts.append(
+                    f"your match history ({item['personal_wr']}% WR over {item['personal_games']} games, "
+                    f"{item['mastery_pts']:,} mastery pts)"
+                )
+            else:
+                parts.append(
+                    f"your match history ({item['personal_wr']}% WR over {item['personal_games']} games)"
+                )
+        elif item["mastery_pts"] >= 5_000:
+            parts.append(f"your mastery pool ({item['mastery_pts']:,} mastery pts)")
+
+        item_fit_tags = item.get("fit_tags") or []
+        if item["comp_penalty_warn"]:
+            tradeoff = f"{item['comp_penalty_warn']}; only pick if teammates adjust damage profile."
+        elif item["syn_neg"]:
+            tradeoff = f"Suboptimal duo pairing ({item['syn_neg'][0]}); play around scaling spikes."
+        elif "BLIND_RISK" in item_fit_tags:
+            tradeoff = "Exposed to sharp lane counter-picks; manage wave states defensively and track jungle."
+        elif item.get("sylas_warn"):
+            tradeoff = "Enemy Sylas gets high value stealing your ultimate; track his hijack cooldown in fights."
+        elif "immobile" in item["traits"] and has_dive_or_assassin:
+            tradeoff = "Immobile into enemy dive/assassins — position tightly around peel and track enemy engage cooldowns."
+        elif "immobile" in item["traits"] and item.get("gank_warn"):
+            tradeoff = "Immobile into heavy enemy gank pressure; respect early jungle timers and ward flanks."
+        elif item.get("high_skill_novice"):
+            tradeoff = "High mechanical skill floor with limited recent reps; focus on clean fundamentals."
+        elif "scaling" in item["traits"]:
+            tradeoff = "Slower early lane tempo; track jungle pathing until first item spike."
+        elif "early" in item["traits"] or "assassin" in item["traits"]:
+            tradeoff = "Demands proactive mid-game skirmish execution to convert early pressure."
+        else:
+            tradeoff = "Balanced lane/teamfight profile; tune defensive rune shard to primary lane threat."
+
+        return ChampionRecommendation(
+            rank=rank,
+            champion_name=item["name"],
+            tag=tag,
+            confidence_score=int(max(62, min(98, round(item["score"])))),
+            meta_win_rate=item["meta_wr"],
+            win_rate_rank=item["wr_rank"],
+            opgg_tier=item["tier"],
+            matchup_delta=item["counter_delta"],
+            personal_win_rate=item["personal_wr"],
+            personal_games=item["personal_games"],
+            mastery_points=item["mastery_pts"],
+            rationale="Combines " + ", ".join(parts) + ".",
+            synergy_notes=item["synergy_notes"][:3]
+            or [f"Flexible fit alongside {', '.join(ally_champs[:3]) or 'current comp'}"],
+            counter_notes=item["counter_notes"][:3]
+            or [
+                f"Solid spread vs guessed {direct_enemy_opp}"
+                if direct_enemy_opp and direct_enemy_status == "predicted"
+                else f"Solid matchup spread into {', '.join(enemy_champs[:3]) or 'blind draft'}"
+            ],
+            tradeoff=tradeoff,
+        )
+
+    def _recommend_picks(
+        self,
+        context: dict[str, Any],
+        precomputed_scored: list[dict[str, Any]] | None = None,
+    ) -> DraftRecommendationPayload:
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
+        enemy_champs: list[str] = context.get("enemy_champions", [])
+        ally_champs: list[str] = context.get("ally_champions", [])
+        comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
+        lane_read: dict[str, Any] = context.get("lane_matchup_read", {})
+        direct_enemy_opp = str(lane_read.get("enemy_lane_opponent", "") or "")
+        direct_enemy_status = str(lane_read.get("enemy_lane_status", "") or "")
+        predicted_opps: list[dict[str, Any]] = list(lane_read.get("predicted_lane_opponents") or [])
+
+        needed_dmg = comp_needs.get("needed_damage_type", "")
+        skew_severity = str(comp_needs.get("damage_skew_severity", "") or "")
+        allies_pure_ad = int(comp_needs.get("pure_ad_count", int(comp_needs.get("ad_count", 0))))
+        allies_pure_ap = int(comp_needs.get("pure_ap_count", int(comp_needs.get("ap_count", 0))))
+
+        scored = precomputed_scored if precomputed_scored is not None else self.score_pick_candidates(context)
+
+        # Hard comp-sanity filter for selection pool (avoids 4+ AP / 4+ AD floods when balanced options exist)
+        selection_pool = self._critical_comp_selection_pool(scored, context)
 
         chosen: list[dict[str, Any]] = []
         used_tags: set[str] = set()
         if selection_pool:
-            chosen.append(selection_pool[0])
-            used_tags.add(selection_pool[0]["tag"])
+            first_item = dict(selection_pool[0])
+            chosen.append(first_item)
+            used_tags.add(first_item["tag"])
 
         remaining = selection_pool[1:]
         while len(chosen) < 4 and remaining:
@@ -2038,7 +2251,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 ),
                 None,
             )
-            pick_item = diverse_cand or best_next
+            orig_item = diverse_cand or best_next
+            pick_item = dict(orig_item)
             if pick_item["tag"] in used_tags:
                 if pick_item["wr_rank"] in {1, 2, 3} and "Top Win Rate" not in used_tags and pick_item["comp_bonus"] >= 0:
                     pick_item["tag"] = "Top Win Rate"
@@ -2046,88 +2260,73 @@ class StatisticalFallbackProvider(LLMProvider):
                     pick_item["tag"] = "Team Synergy"
                 elif pick_item["counter_delta"] >= 1.2 and "Hard Counter" not in used_tags:
                     pick_item["tag"] = "Hard Counter"
-                elif pick_item["personal_games"] >= 4 and "Comfort + Meta" not in used_tags:
+                elif (
+                    (pick_item["personal_games"] >= 4 or self.is_mastery_history_candidate(pick_item))
+                    and "Comfort + Meta" not in used_tags
+                    and self._mastery_pick_tag(pick_item) == "Comfort + Meta"
+                ):
                     pick_item["tag"] = "Comfort + Meta"
+                elif self.is_mastery_history_candidate(pick_item) and "Mastery Pick" not in used_tags:
+                    pick_item["tag"] = "Mastery Pick"
                 elif "Blind-Safe Flex" not in used_tags:
                     pick_item["tag"] = "Blind-Safe Flex"
             chosen.append(pick_item)
             used_tags.add(pick_item["tag"])
-            remaining = [c for c in remaining if c is not pick_item]
+            remaining = [c for c in remaining if c is not orig_item]
 
-        recs: list[ChampionRecommendation] = []
-        for idx, item in enumerate(chosen[:4], start=1):
-            parts: list[str] = []
-            wr_label = f"{item['meta_wr']:.1f}% OP.GG {role} WR" + (
-                f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
+        # Upgrade a mastery/history pick that fell back to "Blind-Safe Flex" when tag isn't used
+        for item in chosen[:4]:
+            if item["tag"] == "Blind-Safe Flex" and self.is_mastery_history_candidate(item):
+                m_tag = self._mastery_pick_tag(item)
+                if m_tag not in used_tags:
+                    used_tags.discard("Blind-Safe Flex")
+                    item["tag"] = m_tag
+                    used_tags.add(m_tag)
+
+        # Guarantee at least 1 viable mastery/match-history pick in top 4 (slot #4; never displaces #1-#3)
+        has_primary = any(self.is_mastery_history_candidate(c, relaxed=False) for c in chosen[:4])
+        if not has_primary:
+            chosen_lows = {c["name"].lower() for c in chosen[:4]}
+            best_mastery = self.select_best_mastery_candidate(
+                scored, context, exclude_lows=chosen_lows, primary_only=True
             )
-            parts.append(wr_label)
-            if item["comp_reasons"]:
-                parts.append(item["comp_reasons"][0])
-            if item["counter_delta"] > 0:
-                if direct_enemy_opp and direct_enemy_status == "predicted":
-                    parts.append(f"+{item['counter_delta']}% counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
-                elif direct_enemy_opp:
-                    parts.append(f"+{item['counter_delta']}% counter edge vs {direct_enemy_opp} & enemy team")
-                else:
-                    parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
-            if item["synergy_delta"] > 0:
-                if ally_lane_partner and is_bot_duo:
-                    parts.append(f"+{item['synergy_delta']}% duo/team synergy with {ally_lane_partner} & squad")
-                else:
-                    parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
-            if item["personal_games"] > 0 and item["personal_wr"] is not None:
-                parts.append(
-                    f"bonus comfort ({item['personal_wr']}% WR over {item['personal_games']} games, "
-                    f"{item['mastery_pts']:,} mastery pts)"
+            if best_mastery is None and not any(
+                self.is_mastery_history_candidate(c, relaxed=True) for c in chosen[:4]
+            ):
+                best_mastery = self.select_best_mastery_candidate(
+                    scored, context, exclude_lows=chosen_lows, primary_only=False
                 )
+            if best_mastery is not None:
+                m_item = dict(best_mastery)
+                m_item["tag"] = self._mastery_pick_tag(m_item)
+                m_tags = list(m_item.get("fit_tags") or [])
+                if "COMFORT_HOT" not in m_tags and "MASTERY_COMFORT" not in m_tags:
+                    if len(m_tags) < 3:
+                        m_tags.append("MASTERY_COMFORT")
+                    else:
+                        protected = {
+                            "FIX_AD",
+                            "FIX_AP",
+                            "WARN_4AP",
+                            "WARN_4AD",
+                            "WEAK_DUO",
+                            "NO_PEEL_DIVE",
+                            "BLIND_RISK",
+                        }
+                        for idx_t in range(len(m_tags) - 1, -1, -1):
+                            if m_tags[idx_t] not in protected:
+                                m_tags[idx_t] = "MASTERY_COMFORT"
+                                break
+                m_item["fit_tags"] = m_tags
+                if len(chosen) >= 4:
+                    chosen[3] = m_item
+                else:
+                    chosen.append(m_item)
 
-            item_fit_tags = item.get("fit_tags") or []
-            if item["comp_penalty_warn"]:
-                tradeoff = f"{item['comp_penalty_warn']}; only pick if teammates adjust damage profile."
-            elif item["syn_neg"]:
-                tradeoff = f"Suboptimal duo pairing ({item['syn_neg'][0]}); play around scaling spikes."
-            elif "BLIND_RISK" in item_fit_tags:
-                tradeoff = "Exposed to sharp lane counter-picks; manage wave states defensively and track jungle."
-            elif item.get("sylas_warn"):
-                tradeoff = "Enemy Sylas gets high value stealing your ultimate; track his hijack cooldown in fights."
-            elif "immobile" in item["traits"] and has_dive_or_assassin:
-                tradeoff = "Immobile into enemy dive/assassins — position tightly around peel and track enemy engage cooldowns."
-            elif "immobile" in item["traits"] and item.get("gank_warn"):
-                tradeoff = "Immobile into heavy enemy gank pressure; respect early jungle timers and ward flanks."
-            elif item.get("high_skill_novice"):
-                tradeoff = "High mechanical skill floor with limited recent reps; focus on clean fundamentals."
-            elif "scaling" in item["traits"]:
-                tradeoff = "Slower early lane tempo; track jungle pathing until first item spike."
-            elif "early" in item["traits"] or "assassin" in item["traits"]:
-                tradeoff = "Demands proactive mid-game skirmish execution to convert early pressure."
-            else:
-                tradeoff = "Balanced lane/teamfight profile; tune defensive rune shard to primary lane threat."
-
-            recs.append(
-                ChampionRecommendation(
-                    rank=idx,
-                    champion_name=item["name"],
-                    tag=item["tag"],
-                    confidence_score=int(max(62, min(98, round(item["score"])))),
-                    meta_win_rate=item["meta_wr"],
-                    win_rate_rank=item["wr_rank"],
-                    opgg_tier=item["tier"],
-                    matchup_delta=item["counter_delta"],
-                    personal_win_rate=item["personal_wr"],
-                    personal_games=item["personal_games"],
-                    mastery_points=item["mastery_pts"],
-                    rationale="Combines " + ", ".join(parts) + ".",
-                    synergy_notes=item["synergy_notes"][:3]
-                    or [f"Flexible fit alongside {', '.join(ally_champs[:3]) or 'current comp'}"],
-                    counter_notes=item["counter_notes"][:3]
-                    or [
-                        f"Solid spread vs guessed {direct_enemy_opp}"
-                        if direct_enemy_opp and direct_enemy_status == "predicted"
-                        else f"Solid matchup spread into {', '.join(enemy_champs[:3]) or 'blind draft'}"
-                    ],
-                    tradeoff=tradeoff,
-                )
-            )
+        recs = [
+            self.build_pick_recommendation(item, rank=idx, context=context)
+            for idx, item in enumerate(chosen[:4], start=1)
+        ]
 
         if direct_enemy_opp and direct_enemy_status == "predicted":
             guess_list = "/".join(p["champion"] for p in predicted_opps[:2]) or direct_enemy_opp
@@ -2291,10 +2490,17 @@ class StatisticalFallbackProvider(LLMProvider):
 
             # 4. Personal comfort tie-breaker (secondary)
             comfort_score = 0.0
-            if mastery_pts >= 40_000:
-                comfort_score += min(mastery_pts / 100_000.0, 3.5)
+            if mastery_pts >= 150_000:
+                comfort_score += 3.5 + min((mastery_pts - 150_000) / 300_000.0, 1.0)
+            elif mastery_pts >= 50_000:
+                comfort_score += 2.2 + ((mastery_pts - 50_000) / 100_000.0) * 1.3
+            elif mastery_pts >= 15_000:
+                comfort_score += 1.0 + ((mastery_pts - 15_000) / 35_000.0) * 1.2
             if personal_games >= 3 and personal_wr is not None:
-                comfort_score += max(-1.5, min(3.0, (personal_wr - 50.0) * 0.18))
+                comfort_score += max(-1.5, min(3.0, (personal_wr - 50.0) * 0.18 + min(personal_games, 10) * 0.08))
+            elif personal_games == 2 and personal_wr is not None:
+                comfort_score += 0.9 if personal_wr >= 50.0 else 0.2
+            comfort_score = max(-1.5, min(6.5, comfort_score))
 
             # Penalize trade_target slightly so real current + bench picks always rank first
             pool_priority = -8.0 if pool_status == "trade_target" else 0.0
@@ -2314,6 +2520,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 tag = f"{action_prefix} · Top ARAM WR"
             elif traits.intersection({"tank", "frontline", "engage"}):
                 tag = f"{action_prefix} · Frontline"
+            elif comfort_score >= 3.5:
+                tag = f"{action_prefix} · Mastery Comfort"
             else:
                 tag = f"{action_prefix} · Bridge Fit"
 
@@ -2353,7 +2561,16 @@ class StatisticalFallbackProvider(LLMProvider):
                 parts.append(
                     f"high-rolls with {', '.join(a.name for a in item['recommended_augments'][:2])}"
                 )
-            elif item["mastery_pts"] >= 50_000:
+            if item["personal_games"] >= 2 and item["personal_wr"] is not None:
+                if item["mastery_pts"] >= 15_000:
+                    parts.append(
+                        f"your comfort ({item['personal_wr']}% WR in {item['personal_games']}g, {item['mastery_pts']:,} mastery)"
+                    )
+                else:
+                    parts.append(
+                        f"your recent form ({item['personal_wr']}% WR in {item['personal_games']}g)"
+                    )
+            elif item["mastery_pts"] >= 15_000:
                 parts.append(f"{item['mastery_pts']:,} mastery comfort")
 
             tradeoff = (

@@ -1404,8 +1404,22 @@ export default function App() {
         return [...recs].sort((a, b) => protectScore(b) - protectScore(a) || a.rank - b.rank);
       }
       return [...recs].sort((a, b) => {
-        const aHas = a.personal_games > 0 || a.mastery_points >= 50_000 ? 1 : 0;
-        const bHas = b.personal_games > 0 || b.mastery_points >= 50_000 ? 1 : 0;
+        const aTag = a.tag.toLowerCase();
+        const bTag = b.tag.toLowerCase();
+        const aHas =
+          a.personal_games > 0 ||
+          a.mastery_points >= 10_000 ||
+          aTag.includes("mastery") ||
+          aTag.includes("comfort")
+            ? 1
+            : 0;
+        const bHas =
+          b.personal_games > 0 ||
+          b.mastery_points >= 10_000 ||
+          bTag.includes("mastery") ||
+          bTag.includes("comfort")
+            ? 1
+            : 0;
         if (bHas !== aHas) return bHas - aHas;
         return (
           b.personal_games - a.personal_games ||
@@ -3007,7 +3021,9 @@ export default function App() {
                       {filteredRecommendations.map((rec) => {
                         const isBan = recommendation.turn_type === "ban";
                         const isCompFix = rec.tag.toLowerCase().includes("comp");
-                        const isComfort = rec.tag.toLowerCase().includes("comfort");
+                        const isComfort =
+                          rec.tag.toLowerCase().includes("comfort") ||
+                          rec.tag.toLowerCase().includes("mastery");
                         const isTopWr = rec.tag.toLowerCase().includes("win");
                         const tagCls = isBan
                           ? "archetype-tag archetype-tag--ban"
@@ -3084,6 +3100,8 @@ export default function App() {
                                         </strong>{" "}
                                         ({rec.personal_games}g)
                                       </span>
+                                    ) : rec.mastery_points > 0 ? (
+                                      <span style={{ color: "var(--gold-bright)" }}>Your Mastery Pool</span>
                                     ) : (
                                       <span>
                                         {isAramMode ? `OP.GG ${modeLabel} Contender` : "OP.GG Win-Rate Contender"}
@@ -3170,15 +3188,23 @@ export default function App() {
                               <div className="signal-badge-row" aria-label="Draft intelligence signals">
                                 {signalBadges.map((badge) => {
                                   const isWarn = badge.startsWith("⚠");
-                                  const isDuo = /duo|2v2|wombo|gank synergy|win-con/i.test(badge);
+                                  const isMastery =
+                                    !isWarn && /mastery|hot streak/i.test(badge);
+                                  const isDuo =
+                                    !isWarn &&
+                                    !isMastery &&
+                                    /duo|2v2|wombo|gank synergy|win-con/i.test(badge);
                                   const isCounter =
                                     !isWarn &&
+                                    !isMastery &&
                                     !isDuo &&
                                     /counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(
                                       badge
                                     );
                                   const badgeCls = isWarn
                                     ? "signal-badge signal-badge--warn"
+                                    : isMastery
+                                    ? "signal-badge signal-badge--mastery"
                                     : isDuo
                                     ? "signal-badge signal-badge--duo"
                                     : isCounter
