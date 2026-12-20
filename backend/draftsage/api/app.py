@@ -485,6 +485,10 @@ class AppStateContainer:
             live.is_dead,
             live.unlocked_augment_slots,
             live.can_select_augment_now,
+            live.build_archetype,
+            tuple(live.items),
+            tuple(sorted((k, round(float(v), 2)) for k, v in live.my_stats.items())),
+            int(live.game_time_seconds // 5),
         )
 
     def _stop_live_game_monitor(self) -> None:

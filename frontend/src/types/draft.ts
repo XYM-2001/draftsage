@@ -475,14 +475,14 @@ export interface LiveGameState {
   enemy_healer_count?: number;
   build_archetype?: string;
   my_stats?: {
-    ap?: number;
-    ad?: number;
-    attack_speed?: number;
-    crit_chance?: number;
-    ability_haste?: number;
+    abilityPower?: number;
+    attackDamage?: number;
+    attackSpeed?: number;
+    critChance?: number;
+    maxHealth?: number;
     armor?: number;
-    mr?: number;
-    max_health?: number;
+    magicResist?: number;
+    abilityHaste?: number;
   };
   augment_breakpoints: number[];
   unlocked_augment_slots: number;

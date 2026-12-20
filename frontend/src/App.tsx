@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowLeftRight,
   Bell,
@@ -41,6 +42,9 @@ const ChampionPickerModal = lazy(() =>
 );
 const ComplianceModal = lazy(() =>
   import("./components/ComplianceModal").then((m) => ({ default: m.ComplianceModal }))
+);
+const LiveStatsView = lazy(() =>
+  import("./components/LiveStatsView").then((m) => ({ default: m.LiveStatsView }))
 );
 const MayhemInGameView = lazy(() =>
   import("./components/MayhemInGameView").then((m) => ({ default: m.MayhemInGameView }))
@@ -96,7 +100,7 @@ const META_ROLES: { id: RoleName; short: string }[] = [
 ];
 
 type RecFilter = "all" | "winrate" | "comfort" | "counter" | "synergy";
-type AppView = "draft" | "opgg_meta" | "mayhem_ingame";
+type AppView = "draft" | "live_stats" | "opgg_meta" | "mayhem_ingame";
 type MetaMode = "draft" | "aram" | "aram_mayhem";
 
 interface ToastItem {
@@ -213,6 +217,20 @@ function sameDraftSnapshot(prev: DraftState | null, next: DraftState): boolean {
   );
 }
 
+function sameStatsMap(
+  a: Record<string, number | undefined> | undefined,
+  b: Record<string, number | undefined> | undefined
+): boolean {
+  if (a === b) return true;
+  const aEntries = Object.entries(a || {});
+  const bEntries = Object.entries(b || {});
+  if (aEntries.length !== bEntries.length) return false;
+  for (const [k, v] of aEntries) {
+    if (!b || b[k] !== v) return false;
+  }
+  return true;
+}
+
 function sameLiveGameSnapshot(prev: LiveGameState | null, next: LiveGameState): boolean {
   if (!prev) return false;
   return (
@@ -222,12 +240,20 @@ function sameLiveGameSnapshot(prev: LiveGameState | null, next: LiveGameState): 
     prev.normalized_mode === next.normalized_mode &&
     prev.is_mayhem === next.is_mayhem &&
     prev.level === next.level &&
+    prev.is_dead === next.is_dead &&
+    prev.build_archetype === next.build_archetype &&
     prev.unlocked_augment_slots === next.unlocked_augment_slots &&
     prev.current_augment_milestone === next.current_augment_milestone &&
     prev.can_select_augment_now === next.can_select_augment_now &&
-    Math.floor(prev.game_time_seconds || 0) === Math.floor(next.game_time_seconds || 0) &&
+    Math.floor((prev.game_time_seconds ?? 0) / 5) ===
+      Math.floor((next.game_time_seconds ?? 0) / 5) &&
     (prev.items || []).join("|") === (next.items || []).join("|") &&
-    (prev.enemy_champions || []).join("|") === (next.enemy_champions || []).join("|")
+    prev.enemy_tank_count === next.enemy_tank_count &&
+    prev.enemy_ranged_count === next.enemy_ranged_count &&
+    prev.enemy_assassin_dive_count === next.enemy_assassin_dive_count &&
+    prev.enemy_healer_count === next.enemy_healer_count &&
+    (prev.enemy_champions || []).join("|") === (next.enemy_champions || []).join("|") &&
+    sameStatsMap(prev.my_stats, next.my_stats)
   );
 }
 
@@ -986,6 +1012,42 @@ export default function App() {
     }
   }, [applyRestRecommendation, pushToast]);
 
+  const refreshLiveGame = useCallback(async () => {
+    try {
+      const res = await api.getMayhemLiveGame();
+      if (res?.live_game) {
+        setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
+      }
+      if (res?.suggested_champion) {
+        setSuggestedMayhemChamp(res.suggested_champion);
+      }
+    } catch {
+      // ignore transient offline live-game refresh failures
+    }
+  }, []);
+
+  useEffect(() => {
+    if (appView !== "live_stats") return;
+    let cancelled = false;
+    api
+      .getMayhemLiveGame()
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.live_game) {
+          setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
+        }
+        if (res?.suggested_champion) {
+          setSuggestedMayhemChamp(res.suggested_champion);
+        }
+      })
+      .catch(() => {
+        // ignore transient offline live-game refresh failures
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [appView]);
+
   const handleOpenMayhemInGame = useCallback(() => {
     const selfChamp = draft?.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
     if (selfChamp) setSuggestedMayhemChamp(selfChamp);
@@ -1740,7 +1802,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Clean 3-Tab Real-Player Navigation */}
+        {/* Clean 4-Tab Real-Player Navigation */}
         <nav className="mode-nav-group" aria-label="Primary Navigation">
           <button
             id="nav-live-draft-btn"
@@ -1765,7 +1827,21 @@ export default function App() {
               ? `Practice · ${modeLabel}`
               : draft?.lcu_connected
               ? `Live · ${liveStatus.short}`
-              : "Live Draft"}
+              : "Draft"}
+          </button>
+
+          <button
+            id="nav-live-stats-btn"
+            type="button"
+            className={`mode-nav-btn ${
+              appView === "live_stats" ? "mode-nav-btn--active mode-nav-btn--live" : ""
+            }`}
+            onClick={() => setAppView("live_stats")}
+            title="Live match stats, items, enemy comp counts & Mayhem augment milestones"
+          >
+            {liveGame?.in_game && <span className="status-dot" />}
+            <Activity size={13} />
+            Stats
           </button>
 
           <button
@@ -1776,7 +1852,7 @@ export default function App() {
             title="Live OP.GG Win-Rate Meta Leaderboard (WR > Tier) for Ranked, ARAM & Mayhem"
           >
             <TrendingUp size={13} />
-            OP.GG Meta
+            Meta
           </button>
 
           <button
@@ -1790,7 +1866,7 @@ export default function App() {
           >
             {liveGame?.in_game && <span className="status-dot" />}
             <Sparkles size={13} />
-            In-Game Augments
+            Augments
           </button>
 
           {(appView === "mayhem_ingame" || liveGame?.is_mayhem || overlayState?.visible) && (
@@ -1943,23 +2019,23 @@ export default function App() {
                 <div className="update-banner-title">
                   {updateStatus.state === "downloading" ? (
                     <span>
-                      Downloading DraftSage v{updateStatus.latest_version} ({Math.round(updateStatus.progress_pct)}%)
+                      Downloading v{updateStatus.latest_version} ({Math.round(updateStatus.progress_pct)}%)
                     </span>
                   ) : updateStatus.state === "verifying" ? (
-                    <span>Verifying SHA-256 checksum for v{updateStatus.latest_version}...</span>
+                    <span>Verifying v{updateStatus.latest_version}...</span>
                   ) : updateStatus.state === "installing" ? (
-                    <span>Installing DraftSage v{updateStatus.latest_version} — relaunching automatically...</span>
+                    <span>Installing v{updateStatus.latest_version}...</span>
                   ) : updateStatus.state === "ready_to_install" ? (
                     <span>
-                      DraftSage v{updateStatus.latest_version} ready
+                      v{updateStatus.latest_version} ready
                       {updateStatus.auto_install_countdown > 0
-                        ? ` — restarting to update in ${updateStatus.auto_install_countdown}s`
+                        ? ` (${updateStatus.auto_install_countdown}s)`
                         : ""}
                     </span>
                   ) : updateStatus.state === "error" ? (
-                    <span>DraftSage update needs attention</span>
+                    <span>Update error</span>
                   ) : (
-                    <span>DraftSage v{updateStatus.latest_version} is available</span>
+                    <span>v{updateStatus.latest_version} available</span>
                   )}
                   {updateStatus.sha256_verified && (
                     <span className="meta-pill meta-pill--emerald">SHA-256 Verified</span>
@@ -1978,9 +2054,15 @@ export default function App() {
                     {updateStatus.state === "error"
                       ? updateStatus.error
                       : updateStatus.deferred_reason ||
-                        (updateStatus.can_auto_install
-                          ? "Updates automatically while idle — your API keys and settings in AppData are preserved."
-                          : "Running from source — download the latest release or run git pull.")}
+                        (updateStatus.state === "ready_to_install"
+                          ? "Ready to install"
+                          : updateStatus.state === "verifying"
+                          ? "Checking SHA-256"
+                          : updateStatus.state === "installing"
+                          ? "Relaunching..."
+                          : updateStatus.can_auto_install
+                          ? "Auto-updates when idle"
+                          : "Source build")}
                   </div>
                 )}
               </div>
@@ -2054,6 +2136,23 @@ export default function App() {
               onOverlayStateChange={setOverlayState}
               overlayConfig={config?.overlay}
               onOpenSettings={handleOpenSettings}
+            />
+          </Suspense>
+        </main>
+      ) : appView === "live_stats" ? (
+        <main className="live-stats-shell">
+          <Suspense
+            fallback={
+              <div className="loading-state" style={{ minHeight: 240 }}>
+                <div className="spinner" />
+                <span>Loading stats...</span>
+              </div>
+            }
+          >
+            <LiveStatsView
+              liveGame={liveGame}
+              onOpenMayhem={handleOpenMayhemInGame}
+              onRefresh={() => void refreshLiveGame()}
             />
           </Suspense>
         </main>
