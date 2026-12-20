@@ -3188,14 +3188,19 @@ export default function App() {
                               <div className="signal-badge-row" aria-label="Draft intelligence signals">
                                 {signalBadges.map((badge) => {
                                   const isWarn = badge.startsWith("⚠");
+                                  const isMuted = !isWarn && /^rusty$/i.test(badge);
                                   const isMastery =
-                                    !isWarn && /mastery|hot streak/i.test(badge);
+                                    !isWarn &&
+                                    !isMuted &&
+                                    /mastery|hot streak|proven main/i.test(badge);
                                   const isDuo =
                                     !isWarn &&
+                                    !isMuted &&
                                     !isMastery &&
                                     /duo|2v2|wombo|gank synergy|win-con/i.test(badge);
                                   const isCounter =
                                     !isWarn &&
+                                    !isMuted &&
                                     !isMastery &&
                                     !isDuo &&
                                     /counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(
@@ -3203,6 +3208,8 @@ export default function App() {
                                     );
                                   const badgeCls = isWarn
                                     ? "signal-badge signal-badge--warn"
+                                    : isMuted
+                                    ? "signal-badge signal-badge--muted"
                                     : isMastery
                                     ? "signal-badge signal-badge--mastery"
                                     : isDuo

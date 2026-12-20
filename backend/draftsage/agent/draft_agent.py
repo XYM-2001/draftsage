@@ -57,7 +57,7 @@ RULES:
 2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`):
    - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive, waveclear, `melee`/channels/dashes.
    - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1; weigh `syn+`/`wr`/`rk`.
-   - #3 MASTERY: Keep #1-#2 comp/counter/WR-first; include >=1 viable `my` pick (#3-#4) when safe.
+   - #3 PERSONAL EV: Weigh `my` (form/recency/mastery); never force weak, rusty, cold, or countered mains.
 3. Compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge advice.
 4. BREVITY: `strategic_summary`<=14w, `team_comp_gap`<=12w, `rationale`<=16w, `tradeoff`<=10w, 1 phrase/note."""
 
@@ -1495,7 +1495,9 @@ class DraftAdvisorAgent:
             "BLIND_SAFE": "Blind-Safe",
             "COUNTER_PICK": "Lane Counter",
             "COMFORT_HOT": "Hot Streak",
-            "MASTERY_COMFORT": "Mastery Pick",
+            "MASTERY_COMFORT": "Proven Main",
+            "COLD_FORM": "⚠ Cold Form",
+            "RUSTY_MASTERY": "Rusty",
             "ALL_IN_ONE": "All-Around Fit",
             "CHANNEL_STOP": "Channel Stop",
             "PROJ_DENY": "Projectile Deny",
@@ -1640,99 +1642,7 @@ class DraftAdvisorAgent:
                                     "Guardrail: promoted safer high-value option over flagged trap pick."
                                 )
 
-        # Stage 2 Mastery Comfort Guarantee Guard: keep LLM ranks #1-#3 intact while ensuring
-        # at least 1 viable mastery/match-history pick appears in the 4 recommendations when available.
-        if (
-            game_mode == "draft"
-            and turn_type == "pick"
-            and not is_preliminary
-            and (provider_override or llm_result.provider_id) != "statistical_fallback"
-            and scored_picks
-        ):
-            scored_by_low_m = {item["name"].lower(): item for item in scored_picks}
-
-            def _canon_low_m(name: str) -> str:
-                d_i = self.ddragon.get_by_name(name)
-                return (d_i.name if d_i else name).lower()
-
-            def _rec_is_mastery(rec_obj: Any, *, relaxed: bool) -> bool:
-                c_low = _canon_low_m(rec_obj.champion_name)
-                sc_item = scored_by_low_m.get(c_low)
-                if sc_item is not None and StatisticalFallbackProvider.is_mastery_history_candidate(
-                    sc_item, relaxed=relaxed
-                ):
-                    return True
-                m_obj = mastery_lookup.get(c_low)
-                r_obj = recent_lookup.get(c_low)
-                synth = {
-                    "mastery_pts": max(
-                        int(getattr(rec_obj, "mastery_points", 0) or 0),
-                        int(m_obj.mastery_points) if m_obj else 0,
-                    ),
-                    "mastery_level": int(m_obj.mastery_level) if m_obj else 0,
-                    "personal_games": max(
-                        int(getattr(rec_obj, "personal_games", 0) or 0),
-                        int(r_obj.games) if r_obj else 0,
-                    ),
-                    "personal_wr": (
-                        r_obj.win_rate
-                        if r_obj is not None
-                        else getattr(rec_obj, "personal_win_rate", None)
-                    ),
-                }
-                return StatisticalFallbackProvider.is_mastery_history_candidate(
-                    synth, relaxed=relaxed
-                )
-
-            use_relaxed_s2 = not any(
-                StatisticalFallbackProvider.is_mastery_history_candidate(it, relaxed=False)
-                for it in scored_picks
-            )
-            has_mastery_in_llm = any(
-                _rec_is_mastery(r, relaxed=use_relaxed_s2) for r in payload.recommendations[:4]
-            )
-            if not has_mastery_in_llm:
-                exclude_set = {_canon_low_m(r.champion_name) for r in payload.recommendations}
-                best_mastery = StatisticalFallbackProvider.select_best_mastery_candidate(
-                    scored_picks,
-                    context,
-                    exclude_lows=exclude_set,
-                    primary_only=not use_relaxed_s2,
-                )
-                if best_mastery is not None:
-                    mastery_rec = StatisticalFallbackProvider.build_pick_recommendation(
-                        best_mastery,
-                        rank=4,
-                        context=context,
-                        force_mastery_tag=True,
-                    )
-                    m_badges = [
-                        _FIT_TAG_LABELS[t]
-                        for t in (best_mastery.get("fit_tags") or [])
-                        if t in _FIT_TAG_LABELS
-                    ][:3]
-                    if "Hot Streak" not in m_badges and "Mastery Pick" not in m_badges:
-                        if len(m_badges) < 3:
-                            m_badges.append("Mastery Pick")
-                        else:
-                            for idx_b in range(len(m_badges) - 1, -1, -1):
-                                if not m_badges[idx_b].startswith("⚠") and m_badges[idx_b] not in {
-                                    "AD Balance",
-                                    "AP Balance",
-                                }:
-                                    m_badges[idx_b] = "Mastery Pick"
-                                    break
-                    mastery_rec.signal_badges = m_badges
-                    if len(payload.recommendations) >= 4:
-                        payload.recommendations[3] = mastery_rec
-                    else:
-                        payload.recommendations.append(mastery_rec)
-                    for idx_n, rec_n in enumerate(payload.recommendations, start=1):
-                        rec_n.rank = idx_n
-                    compliance_notes.append(
-                        "Mastery pool: included your top viable mastery/history pick at #4."
-                    )
-
+        scored_picks_by_low = {item["name"].lower(): item for item in scored_picks}
         for rec in payload.recommendations:
             info = self.ddragon.get_by_name(rec.champion_name)
             if info:
@@ -1752,25 +1662,21 @@ class DraftAdvisorAgent:
                 rec.personal_games = rc.games
             if low in mastery_lookup and rec.mastery_points == 0:
                 rec.mastery_points = mastery_lookup[low].mastery_points
-            if (
-                game_mode == "draft"
-                and turn_type == "pick"
-                and (
-                    rec.tag in {"Mastery Pick", "Comfort + Meta"}
-                    or rec.mastery_points >= 20_000
-                    or (rec.personal_games >= 3 and (rec.personal_win_rate or 0.0) >= 50.0)
-                )
-                and "Hot Streak" not in rec.signal_badges
-                and "Mastery Pick" not in rec.signal_badges
-            ):
-                if len(rec.signal_badges) < 3:
-                    rec.signal_badges.append("Mastery Pick")
-                elif (
-                    rec.tag in {"Mastery Pick", "Comfort + Meta"}
-                    and not rec.signal_badges[2].startswith("⚠")
-                    and rec.signal_badges[2] not in {"AD Balance", "AP Balance"}
+            sc_item = scored_picks_by_low.get(low)
+            if game_mode == "draft" and turn_type == "pick" and sc_item is not None:
+                if (
+                    sc_item.get("is_cold_form")
+                    and "⚠ Cold Form" not in rec.signal_badges
+                    and len(rec.signal_badges) < 3
                 ):
-                    rec.signal_badges[2] = "Mastery Pick"
+                    rec.signal_badges.append("⚠ Cold Form")
+                elif (
+                    sc_item.get("is_proven_main")
+                    and "Hot Streak" not in rec.signal_badges
+                    and "Proven Main" not in rec.signal_badges
+                    and len(rec.signal_badges) < 3
+                ):
+                    rec.signal_badges.append("Proven Main")
             if low in meta_lookup:
                 ms = meta_lookup[low]
                 if rec.meta_win_rate == 50.0:
@@ -2376,47 +2282,30 @@ class DraftAdvisorAgent:
             if len(picked_order) >= 8:
                 break
 
-        # 4. Guaranteed mastery/history representation (ensure top 2 viable role comfort picks enter the shortlist)
-        use_relaxed_mastery = not any(
-            StatisticalFallbackProvider.is_mastery_history_candidate(s, relaxed=False)
-            for s in scored_avail
-        )
-        _WARN_TAGS = {"WARN_4AP", "WARN_4AD", "NO_PEEL_DIVE", "BLIND_RISK", "WEAK_DUO"}
-        _HARD_COMP_TAGS = {"WARN_4AP", "WARN_4AD"}
-        mastery_in_shortlist = sum(
-            1
-            for low in picked_order
-            if low in scored_by_low
-            and StatisticalFallbackProvider.is_mastery_history_candidate(
-                scored_by_low[low], relaxed=use_relaxed_mastery
+        # 4. Competitive mastery/history candidates (only enter shortlist if genuinely competitive — never force bad mains)
+        if personal_lows and scored_avail:
+            ref_score = float(scored_avail[min(3, len(scored_avail) - 1)]["score"])
+            mastery_in_shortlist = sum(
+                1
+                for low in picked_order
+                if low in scored_by_low
+                and StatisticalFallbackProvider.is_competitive_mastery_candidate(
+                    scored_by_low[low], ref_score=ref_score
+                )
             )
-        )
-        if mastery_in_shortlist < 2 and personal_lows:
-            for s in scored_avail:
-                if mastery_in_shortlist >= 2 or len(picked_order) >= max_candidates:
-                    break
-                low = s["name"].lower()
-                if low not in personal_lows or not StatisticalFallbackProvider.is_mastery_history_candidate(
-                    s, relaxed=use_relaxed_mastery
-                ):
-                    continue
-                if set(s.get("fit_tags") or ()) & _WARN_TAGS:
-                    continue
-                if _add(low):
-                    mastery_in_shortlist += 1
-        if mastery_in_shortlist < 2 and personal_lows:
-            for s in scored_avail:
-                if mastery_in_shortlist >= 2 or len(picked_order) >= max_candidates:
-                    break
-                low = s["name"].lower()
-                if low not in personal_lows or not StatisticalFallbackProvider.is_mastery_history_candidate(
-                    s, relaxed=use_relaxed_mastery
-                ):
-                    continue
-                if set(s.get("fit_tags") or ()) & _HARD_COMP_TAGS:
-                    continue
-                if _add(low):
-                    mastery_in_shortlist += 1
+            if mastery_in_shortlist < 2:
+                for s in scored_avail:
+                    if mastery_in_shortlist >= 2 or len(picked_order) >= max_candidates:
+                        break
+                    low = s["name"].lower()
+                    if low not in personal_lows:
+                        continue
+                    if not StatisticalFallbackProvider.is_competitive_mastery_candidate(
+                        s, ref_score=ref_score
+                    ):
+                        continue
+                    if _add(low):
+                        mastery_in_shortlist += 1
 
         # 5. Top raw OP.GG win rate in role (respecting comp guard)
         for m in available_meta[:4]:
@@ -2474,18 +2363,23 @@ class DraftAdvisorAgent:
                     row["augs"] = [
                         f"{a['name']}(T{a.get('tier', 3)})" for a in m["top_augments"][:3]
                     ]
-                my_parts: list[str] = []
                 mast_e = mastery_by_low.get(low)
                 rec_e = recent_by_low.get(low)
-                m_pts = int(mast_e.get("mastery_points", 0) or 0) if mast_e else 0
-                if m_pts >= 10_000:
-                    my_parts.append(f"{round(m_pts / 1000)}k")
-                if rec_e and int(rec_e.get("games", 0) or 0) >= 1:
-                    my_parts.append(
-                        f"{int(rec_e['games'])}g/{round(float(rec_e.get('win_rate', 50.0)))}%"
+                if mast_e or rec_e:
+                    r_info = StatisticalFallbackProvider.compute_personal_readiness(
+                        mastery_pts=int(mast_e.get("mastery_points", 0) or 0) if mast_e else 0,
+                        mastery_level=int(mast_e.get("mastery_level", 0) or 0) if mast_e else 0,
+                        last_play_time_ms=int(mast_e.get("last_play_time", 0) or 0) if mast_e else 0,
+                        personal_games=int(rec_e.get("games", 0) or 0) if rec_e else 0,
+                        personal_wr=float(rec_e.get("win_rate", 50.0)) if rec_e else None,
+                        personal_kda=float(rec_e.get("kda", 0.0) or 0.0) if rec_e else 0.0,
+                        recent_streak=str(rec_e.get("recent_streak", "") or "") if rec_e else "",
+                        target_role="ARAM",
+                        meta_wr=float(m["win_rate"]),
+                        ignore_role_mismatch=True,
                     )
-                if my_parts:
-                    row["my"] = ",".join(my_parts)
+                    if r_info["prompt_tag"]:
+                        row["my"] = r_info["prompt_tag"]
                 compact_pool.append(row)
 
             # Only include mastery entries for champions actually in the ARAM pool
@@ -2610,16 +2504,8 @@ class DraftAdvisorAgent:
                         row["syn-"] = s_item["syn_neg"][:2]
                     if s_item.get("fit_tags"):
                         row["fit"] = s_item["fit_tags"][:2]
-                    my_parts: list[str] = []
-                    m_pts = int(s_item.get("mastery_pts", 0) or 0)
-                    p_g = int(s_item.get("personal_games", 0) or 0)
-                    p_wr = s_item.get("personal_wr")
-                    if m_pts >= 5_000:
-                        my_parts.append(f"{round(m_pts / 1000)}k")
-                    if p_g >= 1 and p_wr is not None:
-                        my_parts.append(f"{p_g}g/{round(float(p_wr))}%")
-                    if my_parts:
-                        row["my"] = ",".join(my_parts)
+                    if s_item.get("my_tag"):
+                        row["my"] = s_item["my_tag"]
             compact_meta.append(row)
 
         # Keep compact lane_read with only populated tactical fields

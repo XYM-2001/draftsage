@@ -3655,6 +3655,12 @@
   color: #fde68a;
 }
 
+.signal-badge--muted {
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  color: #cbd5e1;
+}
+
 .comp-arch-pill {
   display: inline-flex;
   align-items: center;
