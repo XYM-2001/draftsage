@@ -249,6 +249,7 @@ export function MayhemOverlayHUD() {
   // Fast HUD keyboard shortcuts: 1/2/3 pick slot, R rescan, Esc hide
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const tag = document.activeElement?.tagName ?? "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.key === "Escape") {

@@ -300,7 +300,8 @@ class StatisticalFallbackProvider(LLMProvider):
         comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
-        min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
+        raw_mpr = context.get("opgg_min_pick_rate")
+        min_pick_rate: float = 1.0 if raw_mpr is None else float(raw_mpr)
 
         threat_scores: dict[str, dict[str, Any]] = {}
         meta_by_low: dict[str, dict[str, Any]] = {}
@@ -701,6 +702,12 @@ class StatisticalFallbackProvider(LLMProvider):
                 )
             )
 
+        recs = self._pad_recommendations_to_min(
+            recs,
+            context=context,
+            turn_type="ban",
+            game_mode="draft",
+        )
         protected_count = len(ally_all) + (1 if self_intent and self_intent.lower() not in {a.lower() for a in ally_all} else 0)
         return DraftRecommendationPayload(
             turn_type="ban",
@@ -877,7 +884,8 @@ class StatisticalFallbackProvider(LLMProvider):
         has_enemy_anti_ad = any("anti_ad" in traits_by_low.get(e_low, ()) for e_low in enemy_champs_low)
         ally_partner_traits = traits_by_low.get(ally_partner_low, frozenset()) if ally_partner_low else frozenset()
         ranking_priority: str = context.get("opgg_ranking_priority", "win_rate")
-        min_pick_rate: float = float(context.get("opgg_min_pick_rate", 1.0) or 1.0)
+        raw_mpr = context.get("opgg_min_pick_rate")
+        min_pick_rate: float = 1.0 if raw_mpr is None else float(raw_mpr)
 
         def _enemy_weight(enemy_low: str) -> tuple[float, str, int]:
             if direct_enemy_low and enemy_low == direct_enemy_low:
@@ -2035,6 +2043,163 @@ class StatisticalFallbackProvider(LLMProvider):
         return scored
 
     @staticmethod
+    def _finite_float(value: Any, default: float = 0.0) -> float:
+        if value is None or isinstance(value, bool):
+            return default
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return default
+        return num if math.isfinite(num) else default
+
+    @staticmethod
+    def _pad_recommendations_to_min(
+        recs: list[ChampionRecommendation],
+        *,
+        context: dict[str, Any],
+        turn_type: str,
+        game_mode: str,
+        min_choices: int = 3,
+    ) -> list[ChampionRecommendation]:
+        """Pad recommendations up to min_choices using real unbanned/unpicked League champions."""
+        if len(recs) >= min_choices:
+            return recs
+
+        from draftsage.services.ddragon import _CORE_CHAMPIONS
+
+        core_by_low = {
+            name.lower(): (name, key, roles, dmg)
+            for _, key, name, roles, dmg, _ in _CORE_CHAMPIONS
+        }
+        key_to_low = {key.lower(): name.lower() for _, key, name, _, _, _ in _CORE_CHAMPIONS}
+
+        def _canon_low(raw: str) -> str:
+            norm = raw.strip().lower()
+            if norm in core_by_low:
+                return norm
+            if norm in key_to_low:
+                return key_to_low[norm]
+            cleaned = norm.replace("'", "").replace(" ", "").replace(".", "")
+            return key_to_low.get(cleaned, norm)
+
+        forbidden_low: set[str] = {
+            _canon_low(str(c)) for c in context.get("unavailable_champions", []) if c
+        }
+        forbidden_low.update(_canon_low(r.champion_name) for r in recs if r.champion_name)
+        if turn_type == "ban":
+            forbidden_low.update(_canon_low(str(c)) for c in context.get("ally_champions", []) if c)
+            self_intent = str(context.get("self_intent_champion", "") or "")
+            if self_intent:
+                forbidden_low.add(_canon_low(self_intent))
+
+        role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
+        candidates: list[tuple[str, float, int, int, str]] = []
+
+        all_roles_meta: dict[str, list[dict[str, Any]]] = context.get("all_roles_meta") or {}
+        role_entries = sorted(
+            all_roles_meta.get(role) or [],
+            key=lambda s: StatisticalFallbackProvider._finite_float(s.get("win_rate"), 50.0),
+            reverse=True,
+        )
+        other_entries: list[dict[str, Any]] = []
+        for r_key, r_list in all_roles_meta.items():
+            if str(r_key).upper() != role and isinstance(r_list, list):
+                other_entries.extend(r_list)
+        other_entries.sort(
+            key=lambda s: StatisticalFallbackProvider._finite_float(s.get("win_rate"), 50.0),
+            reverse=True,
+        )
+        for stat in (*role_entries, *other_entries):
+            raw_name = str(stat.get("champion_name", "") or "").strip()
+            if not raw_name:
+                continue
+            c_low = _canon_low(raw_name)
+            core_match = core_by_low.get(c_low)
+            disp_name = core_match[0] if core_match else raw_name
+            dmg = core_match[3] if core_match else ""
+            wr = StatisticalFallbackProvider._finite_float(stat.get("win_rate"), 50.0)
+            wr_rank = int(stat.get("win_rate_rank", 0) or 0)
+            tier = int(stat.get("tier", 3) or 3)
+            candidates.append((disp_name, wr, wr_rank, tier, dmg))
+
+        core_matching_role = [
+            (name, 50.0, 0, 3, dmg)
+            for _, _, name, roles, dmg, _ in _CORE_CHAMPIONS
+            if role in roles
+        ]
+        core_other_roles = [
+            (name, 50.0, 0, 3, dmg)
+            for _, _, name, roles, dmg, _ in _CORE_CHAMPIONS
+            if role not in roles
+        ]
+        candidates.extend(core_matching_role)
+        candidates.extend(core_other_roles)
+
+        padded = list(recs)
+        for disp_name, wr, wr_rank, tier, dmg in candidates:
+            if len(padded) >= min_choices:
+                break
+            c_low = _canon_low(disp_name)
+            if c_low in forbidden_low:
+                continue
+            forbidden_low.add(c_low)
+            if game_mode in {"aram", "aram_mayhem"}:
+                tag = "Trade Target · Bridge Fit"
+                pool_status = "trade_target"
+                rationale = (
+                    f"Consider trading for {disp_name}: fallback option added because fewer than "
+                    f"{min_choices} unbanned meta pool candidates were available."
+                )
+                tradeoff = "Outside current roll/bench pool; verify team frontline and damage balance before trading."
+                synergy_notes = ["Backup option preserving multi-choice draft diversity"]
+                counter_notes = ["Unbanned, unpicked fallback candidate"]
+            elif turn_type == "ban":
+                tag = "High-Threat Ban"
+                pool_status = ""
+                rationale = (
+                    f"Consider banning {disp_name}: fallback ban option added because fewer than "
+                    f"{min_choices} role meta candidates were available."
+                )
+                tradeoff = "General precaution ban when direct lane threat data is sparse."
+                synergy_notes = ["Keeps your planned picks and allies unbanned"]
+                counter_notes = ["Unbanned, unpicked fallback ban target"]
+            else:
+                tag = "Flex Backup"
+                pool_status = ""
+                rationale = (
+                    f"Backup option {disp_name}: added because fewer than "
+                    f"{min_choices} unbanned {role} meta candidates were available."
+                )
+                tradeoff = "Fallback flex pick — confirm lane comfort and team damage balance."
+                synergy_notes = ["Preserves multi-choice draft diversity across open champions"]
+                counter_notes = ["Unbanned, unpicked fallback pick option"]
+            padded.append(
+                ChampionRecommendation(
+                    rank=len(padded) + 1,
+                    champion_name=disp_name,
+                    tag=tag,
+                    pool_status=pool_status,
+                    confidence_score=55,
+                    meta_win_rate=wr,
+                    win_rate_rank=wr_rank,
+                    opgg_tier=tier,
+                    matchup_delta=0.0,
+                    damage_type=dmg,
+                    rationale=rationale,
+                    synergy_notes=synergy_notes,
+                    counter_notes=counter_notes,
+                    tradeoff=tradeoff,
+                )
+            )
+
+        if len(padded) < min_choices:
+            raise ValueError(
+                f"Unable to produce {min_choices} legal distinct {turn_type} recommendations "
+                f"(only {len(padded)} unbanned/unpicked candidates remain)."
+            )
+        return padded
+
+    @staticmethod
     def compute_personal_readiness(
         *,
         mastery_pts: int,
@@ -2058,6 +2223,27 @@ class StatisticalFallbackProvider(LLMProvider):
         """Compute Empirical Bayes personal expected value, recency decay, and draft-gated comfort score."""
         cur_ms = now_ms if now_ms is not None else int(time.time() * 1000)
         tag_set = set(fit_tags or ())
+
+        # Sanitize float inputs against NaN/inf and clamp win rate to [0, 100]
+        if personal_wr is not None and not isinstance(personal_wr, bool):
+            try:
+                pwr_f = float(personal_wr)
+                personal_wr = max(0.0, min(100.0, pwr_f)) if math.isfinite(pwr_f) else None
+            except (TypeError, ValueError):
+                personal_wr = None
+        else:
+            personal_wr = None
+        personal_kda = StatisticalFallbackProvider._finite_float(personal_kda, 0.0)
+        meta_wr = StatisticalFallbackProvider._finite_float(meta_wr, 50.0)
+        weighted_counter_pts = StatisticalFallbackProvider._finite_float(weighted_counter_pts, 0.0)
+        comp_bonus = StatisticalFallbackProvider._finite_float(comp_bonus, 0.0)
+
+        # Normalize epoch-seconds timestamps (0 < ts < 1e11) to epoch milliseconds
+        raw_lpt = StatisticalFallbackProvider._finite_float(last_play_time_ms, 0.0)
+        if 0.0 < raw_lpt < 1e11:
+            raw_lpt *= 1000.0
+        last_play_time_ms = int(raw_lpt) if raw_lpt > 0.0 else 0
+
         role_match = (
             ignore_role_mismatch
             or not personal_role
@@ -2118,8 +2304,14 @@ class StatisticalFallbackProvider(LLMProvider):
             elif personal_kda < 1.8:
                 momentum_pts -= 0.7 * role_form_factor
 
-        streak_upper = recent_streak.strip().upper()
-        if len(streak_upper) >= 2 and streak_upper[0] in {"W", "L"} and streak_upper[1:].isdigit():
+        streak_upper = str(recent_streak or "").strip().upper()
+        is_valid_streak = (
+            len(streak_upper) >= 2
+            and streak_upper[0] in {"W", "L"}
+            and streak_upper[1:].isascii()
+            and streak_upper[1:].isdigit()
+        )
+        if is_valid_streak:
             s_len = int(streak_upper[1:])
             if streak_upper[0] == "W":
                 if personal_games >= 3 and s_len >= 3:
@@ -2143,9 +2335,10 @@ class StatisticalFallbackProvider(LLMProvider):
         complexity_mult = 1.30 if "high_skill" in traits else 1.0
         mastery_pts_bonus = base_mast * recency_factor * complexity_mult * role_mast_factor * 3.5
 
-        # 5. Cold-form & high-skill novice detection
+        # 5. Cold-form & high-skill novice detection (gated on role_match so off-role losses stay off main role)
         is_cold_form = (
-            personal_games >= 4
+            role_match
+            and personal_games >= 4
             and personal_wr is not None
             and (
                 (raw_ev_delta <= -5.5 and personal_wr <= 44.0)
@@ -2212,11 +2405,8 @@ class StatisticalFallbackProvider(LLMProvider):
             my_parts.append(f"{round(mastery_pts / 1000)}k")
         if personal_games >= 1 and personal_wr is not None:
             my_parts.append(f"{personal_games}g/{round(personal_wr)}%")
-        if streak_upper and len(streak_upper) >= 2 and streak_upper[1:].isdigit() and int(streak_upper[1:]) >= 2:
-            if streak_upper[0] == "W" and personal_games >= 3:
-                my_parts.append(streak_upper)
-            elif streak_upper[0] == "L" and personal_games >= 3:
-                my_parts.append(streak_upper)
+        if is_valid_streak and int(streak_upper[1:]) >= 2 and personal_games >= 3:
+            my_parts.append(streak_upper)
         if is_cold_form:
             my_parts.append("cold")
         elif is_rusty:
@@ -2244,9 +2434,23 @@ class StatisticalFallbackProvider(LLMProvider):
         """Return True only when a mastery/history pick genuinely competes on draft EV (no blind forcing)."""
         if item.get("is_rusty") or item.get("is_cold_form"):
             return False
-        if float(item.get("comfort_score", 0.0) or 0.0) < 1.5:
+        try:
+            comfort = float(item.get("comfort_score", 0.0) or 0.0)
+            w_ctr = float(item.get("weighted_counter_pts", 0.0) or 0.0)
+            score = float(item.get("score", 0.0) or 0.0)
+            ref = float(ref_score)
+        except (TypeError, ValueError):
             return False
-        if float(item.get("weighted_counter_pts", 0.0) or 0.0) <= -2.5:
+        if not (
+            math.isfinite(comfort)
+            and math.isfinite(w_ctr)
+            and math.isfinite(score)
+            and math.isfinite(ref)
+        ):
+            return False
+        if comfort < 1.5:
+            return False
+        if w_ctr <= -2.5:
             return False
         if set(item.get("fit_tags") or ()) & {
             "WARN_4AP",
@@ -2257,7 +2461,7 @@ class StatisticalFallbackProvider(LLMProvider):
             "COLD_FORM",
         }:
             return False
-        return float(item.get("score", 0.0) or 0.0) >= (ref_score - 22.0)
+        return score >= (ref - 22.0)
 
     @staticmethod
     def _critical_comp_selection_pool(
@@ -2523,6 +2727,12 @@ class StatisticalFallbackProvider(LLMProvider):
         elif needed_dmg == "AP" and (skew_severity == "critical" or allies_pure_ad >= 3):
             comp_headline = f" Prioritized AP/mixed magic threat to fix {allies_pure_ad}-AD comp skew."
 
+        recs = self._pad_recommendations_to_min(
+            recs,
+            context=context,
+            turn_type="pick",
+            game_mode="draft",
+        )
         return DraftRecommendationPayload(
             turn_type="pick",
             strategic_summary=(
@@ -2630,7 +2840,7 @@ class StatisticalFallbackProvider(LLMProvider):
             if allies_picked >= 2 and allies_engage == 0 and "engage" in traits:
                 comp_bonus += 7.0
                 synergy_notes.append("Adds reliable 5v5 engage down the bridge")
-            if allies_poke == 0 and traits.intersection({"poke", "artillery", "siege"}):
+            if allies_picked >= 1 and allies_poke == 0 and traits.intersection({"poke", "artillery", "siege"}):
                 comp_bonus += 4.5
                 bridge_notes.append("Adds long-range poke & waveclear pressure")
             if has_ally_hypercarry and traits.intersection({"enchanter", "peel"}):
@@ -2639,7 +2849,7 @@ class StatisticalFallbackProvider(LLMProvider):
             if traits.intersection({"hypercarry", "marksman"}) and allies_tanks >= 1:
                 comp_bonus += 4.5
                 synergy_notes.append("Free-hits safely behind your allied frontline")
-            if traits.intersection({"assassin"}) and allies_tanks == 0 and allies_engage == 0:
+            if allies_picked >= 1 and traits.intersection({"assassin"}) and allies_tanks == 0 and allies_engage == 0:
                 comp_bonus -= 4.5
                 bridge_notes.append("Harder to find clean flanks without allied frontline engage")
 
@@ -2812,6 +3022,12 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"Recommendation: SWAP from {current_champ or 'current roll'} to Bench {best_opt.champion_name}!"
                 )
 
+        recs = self._pad_recommendations_to_min(
+            recs,
+            context=context,
+            turn_type="pick",
+            game_mode=game_mode,
+        )
         return DraftRecommendationPayload(
             turn_type="pick",
             strategic_summary=(

@@ -21,7 +21,7 @@ interface OpggMetaViewProps {
   unavailableNames: Set<string>;
   hidePersonalForm?: boolean;
   onRefresh: () => void;
-  onCopyChampion: (name: string) => void;
+  onCopyChampion: (name: string) => boolean | void | Promise<boolean | void>;
   onInspectAugments?: (championName: string) => void;
 }
 
@@ -325,15 +325,21 @@ export const OpggMetaView = memo(function OpggMetaView({
 
   const handleCopy = useCallback(
     (name: string) => {
-      onCopyChampion(name);
-      setCopied(name);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        setCopied((prev) => (prev === name ? "" : prev));
-        copyTimerRef.current = null;
-      }, 1500);
+      void Promise.resolve(onCopyChampion(name))
+        .then((ok) => {
+          if (ok !== true) return;
+          setCopied(name);
+          if (copyTimerRef.current !== null) {
+            window.clearTimeout(copyTimerRef.current);
+          }
+          copyTimerRef.current = window.setTimeout(() => {
+            setCopied((prev) => (prev === name ? "" : prev));
+            copyTimerRef.current = null;
+          }, 1500);
+        })
+        .catch(() => {
+          // Do not show copied state if clipboard copy failed
+        });
     },
     [onCopyChampion]
   );

@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections import defaultdict
 from typing import Any
 from urllib.parse import quote
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from draftsage.compliance.policy import (
     EXCLUDED_QUEUE_IDS,
@@ -28,6 +29,21 @@ from draftsage.services.cache import SqliteCache
 from draftsage.services.ddragon import DataDragonService
 
 logger = logging.getLogger(__name__)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Safely coerce untrusted JSON numbers/strings to int, ignoring bool/None/NaN/inf."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    try:
+        fval = float(val)
+        if not math.isfinite(fval):
+            return default
+        return int(fval)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 class ChampionMasterySummary(BaseModel):
@@ -170,9 +186,17 @@ class RiotApiClient:
         if not force_refresh and self.cache:
             cached = self.cache.get(cache_key)
             if cached:
-                profile = PlayerProfile.model_validate(cached)
-                profile.data_source = "riot_api_cached"
-                return profile
+                try:
+                    profile = PlayerProfile.model_validate(cached)
+                    profile.data_source = "riot_api_cached"
+                    return profile
+                except (ValidationError, TypeError, ValueError) as exc:
+                    logger.warning("Evicting corrupt cached Riot profile for %s: %s", cache_key, exc)
+                    try:
+                        # Exact-key eviction so sibling keys sharing a prefix are untouched
+                        self.cache.set(cache_key, None, ttl_seconds=-1)
+                    except Exception:
+                        pass
 
         if not self.secrets.has_key("RIOT_API_KEY") or not game_name or not tag_line:
             return build_demo_player_profile(
@@ -204,9 +228,11 @@ class RiotApiClient:
             )
             masteries: list[ChampionMasterySummary] = []
             for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
-                if not isinstance(entry, dict) or entry.get("championId") is None:
+                if not isinstance(entry, dict):
                     continue
-                cid = int(entry["championId"])
+                cid = _safe_int(entry.get("championId"), 0)
+                if cid <= 0:
+                    continue
                 info = self.ddragon.get_by_id(cid)
                 masteries.append(
                     ChampionMasterySummary(
@@ -214,9 +240,9 @@ class RiotApiClient:
                         champion_name=info.name if info else f"Champion {cid}",
                         champion_key=info.key if info else str(cid),
                         icon_url=info.icon_url if info else "",
-                        mastery_level=int(entry.get("championLevel", 0) or 0),
-                        mastery_points=int(entry.get("championPoints", 0) or 0),
-                        last_play_time=int(entry.get("lastPlayTime", 0) or 0),
+                        mastery_level=_safe_int(entry.get("championLevel"), 0),
+                        mastery_points=_safe_int(entry.get("championPoints"), 0),
+                        last_play_time=_safe_int(entry.get("lastPlayTime"), 0),
                     )
                 )
 
@@ -233,7 +259,11 @@ class RiotApiClient:
             total_games = 0
             total_wins = 0
 
-            target_match_ids = match_ids[:15]
+            target_match_ids = [
+                mid.strip()
+                for mid in match_ids
+                if isinstance(mid, str) and mid.strip()
+            ][:15]
             cached_matches: dict[str, Any] = {}
             missing_match_ids: list[str] = []
             for match_id in target_match_ids:
@@ -302,12 +332,22 @@ class RiotApiClient:
                 info_block = match_data.get("info")
                 if not isinstance(info_block, dict):
                     continue
-                queue_id = int(info_block.get("queueId", 0) or 0)
+                queue_id = _safe_int(info_block.get("queueId"), 0)
                 if queue_id in EXCLUDED_QUEUE_IDS:
                     continue
 
                 raw_duration = info_block.get("gameDuration")
-                duration_min = max((float(raw_duration) if raw_duration is not None else 1800.0) / 60.0, 1.0)
+                try:
+                    dur_sec = (
+                        float(raw_duration)
+                        if raw_duration is not None and not isinstance(raw_duration, bool)
+                        else 1800.0
+                    )
+                    if not math.isfinite(dur_sec) or dur_sec <= 0:
+                        dur_sec = 1800.0
+                except (TypeError, ValueError, OverflowError):
+                    dur_sec = 1800.0
+                duration_min = max(dur_sec / 60.0, 1.0)
                 participants = info_block.get("participants")
                 if not isinstance(participants, list):
                     continue
@@ -315,23 +355,33 @@ class RiotApiClient:
                 if not me:
                     continue
 
-                cid = int(me.get("championId", 0) or 0)
+                cid = _safe_int(me.get("championId"), 0)
+                if cid <= 0:
+                    continue
                 won = bool(me.get("win", False))
-                role = (me.get("teamPosition") or me.get("individualPosition") or preferred_role).upper()
-                if role not in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                raw_role = str(me.get("teamPosition") or me.get("individualPosition") or "").strip().upper()
+                is_aram_queue = queue_id == 450
+                if raw_role in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                    role = raw_role
+                    if not is_aram_queue:
+                        role_counts[role] += 1
+                elif is_aram_queue:
+                    # Do not let ARAM matches inherit preferred_role and inflate primary_role
+                    role = "ARAM"
+                else:
                     role = preferred_role
-                role_counts[role] += 1
+                    role_counts[role] += 1
                 total_games += 1
                 if won:
                     total_wins += 1
 
-                cs = int(me.get("totalMinionsKilled", 0)) + int(me.get("neutralMinionsKilled", 0))
+                cs = _safe_int(me.get("totalMinionsKilled"), 0) + _safe_int(me.get("neutralMinionsKilled"), 0)
                 champ_buckets[cid].append(
                     {
                         "win": won,
-                        "kills": int(me.get("kills", 0)),
-                        "deaths": int(me.get("deaths", 0)),
-                        "assists": int(me.get("assists", 0)),
+                        "kills": _safe_int(me.get("kills"), 0),
+                        "deaths": _safe_int(me.get("deaths"), 0),
+                        "assists": _safe_int(me.get("assists"), 0),
                         "cs_per_min": cs / duration_min,
                         "role": role,
                     }

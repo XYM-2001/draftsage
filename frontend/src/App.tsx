@@ -222,36 +222,51 @@ function sameStatsMap(
   b: Record<string, number | undefined> | undefined
 ): boolean {
   if (a === b) return true;
-  const aEntries = Object.entries(a || {});
-  const bEntries = Object.entries(b || {});
-  if (aEntries.length !== bEntries.length) return false;
-  for (const [k, v] of aEntries) {
-    if (!b || b[k] !== v) return false;
+  const aObj = a || {};
+  const bObj = b || {};
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(bObj, k) || !Object.is(aObj[k], bObj[k])) {
+      return false;
+    }
   }
   return true;
 }
 
-function sameLiveGameSnapshot(prev: LiveGameState | null, next: LiveGameState): boolean {
+function sameLiveGameSnapshot(
+  prev: LiveGameState | null,
+  next: LiveGameState,
+  bucketClock = true
+): boolean {
   if (!prev) return false;
+  const sameTime = bucketClock
+    ? Math.floor((prev.game_time_seconds ?? 0) / 5) ===
+      Math.floor((next.game_time_seconds ?? 0) / 5)
+    : Object.is(prev.game_time_seconds, next.game_time_seconds);
   return (
     prev.in_game === next.in_game &&
     prev.source === next.source &&
     prev.champion_name === next.champion_name &&
+    prev.icon_url === next.icon_url &&
     prev.normalized_mode === next.normalized_mode &&
     prev.is_mayhem === next.is_mayhem &&
     prev.level === next.level &&
     prev.is_dead === next.is_dead &&
     prev.build_archetype === next.build_archetype &&
     prev.unlocked_augment_slots === next.unlocked_augment_slots &&
+    prev.augment_round === next.augment_round &&
     prev.current_augment_milestone === next.current_augment_milestone &&
+    prev.next_augment_level === next.next_augment_level &&
     prev.can_select_augment_now === next.can_select_augment_now &&
-    Math.floor((prev.game_time_seconds ?? 0) / 5) ===
-      Math.floor((next.game_time_seconds ?? 0) / 5) &&
+    sameTime &&
     (prev.items || []).join("|") === (next.items || []).join("|") &&
     prev.enemy_tank_count === next.enemy_tank_count &&
     prev.enemy_ranged_count === next.enemy_ranged_count &&
     prev.enemy_assassin_dive_count === next.enemy_assassin_dive_count &&
     prev.enemy_healer_count === next.enemy_healer_count &&
+    (prev.ally_champions || []).join("|") === (next.ally_champions || []).join("|") &&
     (prev.enemy_champions || []).join("|") === (next.enemy_champions || []).join("|") &&
     sameStatsMap(prev.my_stats, next.my_stats)
   );
@@ -327,6 +342,7 @@ export default function App() {
   const [loadingCompliance, setLoadingCompliance] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [isRefreshingLiveGame, setIsRefreshingLiveGame] = useState(false);
   const [switchingRole, setSwitchingRole] = useState(false);
 
   const [scenarios, setScenarios] = useState<SimulatorScenario[]>([]);
@@ -349,10 +365,13 @@ export default function App() {
   const lastAiNotifiedAtRef = useRef<number>(0);
   const lastAutoOpenedMatchRef = useRef<string>("");
   const lastUnlockedSlotsRef = useRef<number>(0);
+  const lastSeenUpdateVersionRef = useRef<string>("");
   const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const navReqIdRef = useRef<number>(0);
+  const liveGameReqRef = useRef<number>(0);
+  const opggMetaReqRef = useRef<number>(0);
   const prevChampSelectRef = useRef<boolean>(false);
   const prevMyTurnRef = useRef<boolean>(false);
 
@@ -427,14 +446,15 @@ export default function App() {
   );
 
   const copyChampionName = useCallback(
-    async (name: string) => {
+    async (name: string): Promise<boolean> => {
       let copiedOk = false;
       try {
         await navigator.clipboard.writeText(name);
         copiedOk = true;
       } catch {
+        let ta: HTMLTextAreaElement | null = null;
         try {
-          const ta = document.createElement("textarea");
+          ta = document.createElement("textarea");
           ta.value = name;
           ta.setAttribute("readonly", "");
           ta.style.position = "fixed";
@@ -442,9 +462,12 @@ export default function App() {
           document.body.appendChild(ta);
           ta.select();
           copiedOk = document.execCommand("copy");
-          document.body.removeChild(ta);
         } catch {
           copiedOk = false;
+        } finally {
+          if (ta && ta.parentNode) {
+            ta.parentNode.removeChild(ta);
+          }
         }
       }
       if (copiedOk) {
@@ -458,6 +481,7 @@ export default function App() {
       } else {
         pushToast(`Could not copy "${name}" — type it directly in League Client`, "warn");
       }
+      return copiedOk;
     },
     [pushToast]
   );
@@ -498,6 +522,7 @@ export default function App() {
           setSuggestedMayhemChamp(data.suggested_mayhem_champion);
         }
         if (data.update_status) {
+          lastSeenUpdateVersionRef.current = data.update_status.latest_version || "";
           setUpdateStatus(data.update_status);
         }
         setSoundEnabled(data.config.notifications.sound_alerts);
@@ -575,10 +600,12 @@ export default function App() {
   const loadOpggMeta = useCallback(
     async (role?: string, forceRefresh = false, gameMode?: string) => {
       const cacheKey = `${gameMode || "draft"}:${role || "MIDDLE"}:${config?.opgg.ranking_priority || "win_rate"}:${config?.opgg.tier || "emerald_plus"}:${config?.opgg.min_pick_rate ?? 0.5}`;
+      const reqId = ++opggMetaReqRef.current;
       if (!forceRefresh) {
         const hit = opggMetaCacheRef.current.get(cacheKey);
         if (hit && Date.now() < hit.expiresAt) {
           setOpggMeta(hit.data);
+          setLoadingOpggMeta(false);
           return;
         }
       }
@@ -592,11 +619,15 @@ export default function App() {
           if (oldest !== undefined) cache.delete(oldest);
         }
         cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
+        if (reqId !== opggMetaReqRef.current) return;
         setOpggMeta(res);
       } catch (err) {
+        if (reqId !== opggMetaReqRef.current) return;
         pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
       } finally {
-        setLoadingOpggMeta(false);
+        if (reqId === opggMetaReqRef.current) {
+          setLoadingOpggMeta(false);
+        }
       }
     },
     [pushToast, config?.opgg.ranking_priority, config?.opgg.tier, config?.opgg.min_pick_rate]
@@ -616,9 +647,11 @@ export default function App() {
   useEffect(() => {
     if (!metaQueryActive) return;
     const cacheKey = `${activeMetaGameMode}:${activeMetaRole}:${config?.opgg.ranking_priority || "win_rate"}:${config?.opgg.tier || "emerald_plus"}:${config?.opgg.min_pick_rate ?? 0.5}`;
+    const reqId = ++opggMetaReqRef.current;
     const hit = opggMetaCacheRef.current.get(cacheKey);
     if (hit && Date.now() < hit.expiresAt) {
       const t = window.setTimeout(() => {
+        if (reqId !== opggMetaReqRef.current) return;
         setOpggMeta(hit.data);
         setLoadingOpggMeta(false);
       }, 0);
@@ -630,20 +663,20 @@ export default function App() {
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(activeMetaRole, false, activeMetaGameMode);
-        if (!cancelled) {
-          const cache = opggMetaCacheRef.current;
-          if (cache.has(cacheKey)) cache.delete(cacheKey);
-          else if (cache.size >= 6) {
-            const oldest = cache.keys().next().value;
-            if (oldest !== undefined) cache.delete(oldest);
-          }
-          cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
+        const cache = opggMetaCacheRef.current;
+        if (cache.has(cacheKey)) cache.delete(cacheKey);
+        else if (cache.size >= 6) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
+        cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
+        if (!cancelled && reqId === opggMetaReqRef.current) {
           setOpggMeta(res);
         }
       } catch {
         // ignore transient fetch failure on tab switch
       } finally {
-        if (!cancelled) setLoadingOpggMeta(false);
+        if (!cancelled && reqId === opggMetaReqRef.current) setLoadingOpggMeta(false);
       }
     })();
     return () => {
@@ -720,9 +753,17 @@ export default function App() {
                 setAppView("draft");
                 setCenterTab("advice");
               }
+              const leftChampSelect = prevChampSelectRef.current && !isLiveChampSelect;
               prevChampSelectRef.current = isLiveChampSelect;
               prevMyTurnRef.current = isMyTurnNow;
-              if (isLiveChampSelect && !nextDraft.is_my_turn) {
+              if (
+                (isLiveChampSelect && !nextDraft.is_my_turn) ||
+                (leftChampSelect && nextDraft.source !== "simulator")
+              ) {
+                if (leftChampSelect) {
+                  lastTurnIdRef.current = "";
+                  lastChimeKeyRef.current = "";
+                }
                 setRecommendation(null);
                 setLoadingRec(false);
                 setRefiningAi(false);
@@ -871,11 +912,15 @@ export default function App() {
               break;
             case "update_status": {
               const nextUpd = msg.payload as UpdateStatus;
+              const prevVersion = lastSeenUpdateVersionRef.current;
+              const nextVersion = nextUpd.latest_version || "";
+              const versionChanged = Boolean(nextVersion && nextVersion !== prevVersion);
+              if (nextVersion) lastSeenUpdateVersionRef.current = nextVersion;
               setUpdateStatus(nextUpd);
               if (
                 nextUpd.state === "downloading" ||
-                nextUpd.state === "ready_to_install" ||
-                nextUpd.state === "installing"
+                nextUpd.state === "installing" ||
+                (nextUpd.state === "ready_to_install" && (!nextUpd.deferred_reason || versionChanged))
               ) {
                 setUpdateBannerDismissed(false);
               }
@@ -1012,27 +1057,44 @@ export default function App() {
     }
   }, [applyRestRecommendation, pushToast]);
 
-  const refreshLiveGame = useCallback(async () => {
-    try {
-      const res = await api.getMayhemLiveGame();
-      if (res?.live_game) {
-        setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
+  const refreshLiveGame = useCallback(
+    async (forceFresh = false) => {
+      const reqId = ++liveGameReqRef.current;
+      setIsRefreshingLiveGame(true);
+      try {
+        const res = await api.getMayhemLiveGame();
+        if (reqId !== liveGameReqRef.current) return;
+        if (res?.live_game) {
+          setLiveGame((prev) =>
+            sameLiveGameSnapshot(prev, res.live_game, !forceFresh) ? prev : res.live_game
+          );
+        }
+        if (res?.suggested_champion) {
+          setSuggestedMayhemChamp(res.suggested_champion);
+        }
+      } catch (err) {
+        if (reqId !== liveGameReqRef.current) return;
+        pushToast(
+          err instanceof Error ? err.message : "Could not refresh live match stats.",
+          "warn"
+        );
+      } finally {
+        if (reqId === liveGameReqRef.current) {
+          setIsRefreshingLiveGame(false);
+        }
       }
-      if (res?.suggested_champion) {
-        setSuggestedMayhemChamp(res.suggested_champion);
-      }
-    } catch {
-      // ignore transient offline live-game refresh failures
-    }
-  }, []);
+    },
+    [pushToast]
+  );
 
   useEffect(() => {
     if (appView !== "live_stats") return;
     let cancelled = false;
+    const reqId = ++liveGameReqRef.current;
     api
       .getMayhemLiveGame()
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || reqId !== liveGameReqRef.current) return;
         if (res?.live_game) {
           setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
         }
@@ -1401,6 +1463,7 @@ export default function App() {
   const handleCheckUpdates = async () => {
     try {
       const st = await api.checkForUpdates(true, Boolean(config?.updates?.auto_install));
+      if (st.latest_version) lastSeenUpdateVersionRef.current = st.latest_version;
       setUpdateStatus(st);
       if (st.update_available) {
         setUpdateBannerDismissed(false);
@@ -1419,6 +1482,7 @@ export default function App() {
     try {
       setUpdateBannerDismissed(false);
       const st = await api.installUpdate();
+      if (st.latest_version) lastSeenUpdateVersionRef.current = st.latest_version;
       setUpdateStatus(st);
       if (st.state === "installing") {
         pushToast(`Installing DraftSage v${st.latest_version} — relaunching automatically...`, "success");
@@ -1435,6 +1499,7 @@ export default function App() {
   const handleDeferUpdate = async () => {
     try {
       const st = await api.deferUpdate();
+      if (st.latest_version) lastSeenUpdateVersionRef.current = st.latest_version;
       setUpdateStatus(st);
     } catch {
       // ignore
@@ -1465,24 +1530,28 @@ export default function App() {
         };
         return [...recs].sort((a, b) => protectScore(b) - protectScore(a) || a.rank - b.rank);
       }
+      const comfortTier = (r: (typeof recs)[number]): number => {
+        const badges = r.signal_badges ?? [];
+        const isColdForm = badges.some((b) => /cold form/i.test(b));
+        const isRusty = badges.some((b) => /^rusty$/i.test(b.trim()));
+        if (isColdForm) return 0;
+        if (isRusty) return 1;
+        const rTag = r.tag.toLowerCase();
+        const hasComfort =
+          r.personal_games > 0 ||
+          r.mastery_points >= 10_000 ||
+          rTag.includes("mastery") ||
+          rTag.includes("comfort");
+        return hasComfort ? 3 : 2;
+      };
       return [...recs].sort((a, b) => {
-        const aTag = a.tag.toLowerCase();
-        const bTag = b.tag.toLowerCase();
-        const aHas =
-          a.personal_games > 0 ||
-          a.mastery_points >= 10_000 ||
-          aTag.includes("mastery") ||
-          aTag.includes("comfort")
-            ? 1
-            : 0;
-        const bHas =
-          b.personal_games > 0 ||
-          b.mastery_points >= 10_000 ||
-          bTag.includes("mastery") ||
-          bTag.includes("comfort")
-            ? 1
-            : 0;
-        if (bHas !== aHas) return bHas - aHas;
+        const aTier = comfortTier(a);
+        const bTier = comfortTier(b);
+        if (bTier !== aTier) return bTier - aTier;
+        if (aTier === 3) {
+          const wrDiff = (b.personal_win_rate ?? 0) - (a.personal_win_rate ?? 0);
+          if (wrDiff !== 0) return wrDiff;
+        }
         return (
           b.personal_games - a.personal_games ||
           b.mastery_points - a.mastery_points ||
@@ -1534,8 +1603,9 @@ export default function App() {
   // Global keyboard shortcuts for fast 30-second live draft execution
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
         if (e.key === "Escape") {
           setSettingsOpen(false);
           setWizardOpen(false);
@@ -1566,7 +1636,12 @@ export default function App() {
       } else if ((e.key === "r" || e.key === "R") && inActiveDraft && draft?.is_my_turn) {
         e.preventDefault();
         handleRefreshAdvice();
-      } else if (["1", "2", "3", "4"].includes(e.key) && filteredRecommendations.length > 0) {
+      } else if (
+        ["1", "2", "3", "4"].includes(e.key) &&
+        centerTab === "advice" &&
+        inActiveDraft &&
+        filteredRecommendations.length > 0
+      ) {
         const idx = Number(e.key) - 1;
         const targetRec = filteredRecommendations[idx];
         if (targetRec) {
@@ -1579,6 +1654,7 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     appView,
+    centerTab,
     inActiveDraft,
     draft?.is_my_turn,
     filteredRecommendations,
@@ -2078,9 +2154,17 @@ export default function App() {
                     type="button"
                     className="btn btn--primary"
                     style={{ padding: "5px 11px", fontSize: 12 }}
-                    onClick={handleInstallUpdate}
+                    onClick={
+                      updateStatus.state === "error" && !updateStatus.update_available
+                        ? handleCheckUpdates
+                        : handleInstallUpdate
+                    }
                   >
-                    <Download size={13} />
+                    {updateStatus.state === "error" && !updateStatus.update_available ? (
+                      <RefreshCw size={13} />
+                    ) : (
+                      <Download size={13} />
+                    )}
                     {updateStatus.state === "ready_to_install"
                       ? "Restart & Update Now"
                       : updateStatus.state === "error"
@@ -2151,8 +2235,9 @@ export default function App() {
           >
             <LiveStatsView
               liveGame={liveGame}
+              isRefreshing={isRefreshingLiveGame}
               onOpenMayhem={handleOpenMayhemInGame}
-              onRefresh={() => void refreshLiveGame()}
+              onRefresh={() => void refreshLiveGame(true)}
             />
           </Suspense>
         </main>

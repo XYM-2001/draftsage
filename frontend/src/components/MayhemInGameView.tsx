@@ -447,6 +447,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     ]);
     const cachedHit = evalCacheRef.current.get(cacheKey);
     if (cachedHit) {
+      evalReqRef.current += 1;
       setRawEvaluation(cachedHit);
       setEvaluating(false);
       return;

@@ -658,7 +658,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.5.7"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.5.8"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates
@@ -698,6 +698,10 @@ export function SettingsDrawer({
                   ? "Checking..."
                   : updateStatus?.state === "downloading"
                   ? `Downloading (${Math.round(updateStatus.progress_pct)}%)`
+                  : updateStatus?.state === "verifying"
+                  ? "Verifying..."
+                  : updateStatus?.state === "installing"
+                  ? "Installing..."
                   : "Check for Updates"}
               </button>
 
@@ -707,7 +711,11 @@ export function SettingsDrawer({
                   type="button"
                   className="btn btn--primary"
                   onClick={() => void onInstallUpdate()}
-                  disabled={updateStatus.state === "downloading" || updateStatus.state === "installing"}
+                  disabled={
+                    updateStatus.state === "downloading" ||
+                    updateStatus.state === "verifying" ||
+                    updateStatus.state === "installing"
+                  }
                 >
                   <Download size={13} />
                   {updateStatus.state === "ready_to_install"
@@ -734,11 +742,17 @@ export function SettingsDrawer({
                   ? `You're up to date on DraftSage v${updateStatus.current_version}.`
                   : updateStatus.state === "available"
                   ? `New release available: v${updateStatus.latest_version}`
+                  : updateStatus.state === "checking"
+                  ? "Checking for updates..."
+                  : updateStatus.state === "downloading"
+                  ? `Downloading v${updateStatus.latest_version} (${Math.round(updateStatus.progress_pct)}%)...`
+                  : updateStatus.state === "verifying"
+                  ? `Verifying v${updateStatus.latest_version}...`
                   : updateStatus.state === "ready_to_install"
                   ? `v${updateStatus.latest_version} downloaded${updateStatus.sha256_verified ? " & SHA-256 verified" : ""} — ready to install.`
                   : updateStatus.state === "installing"
                   ? `Installing v${updateStatus.latest_version} — DraftSage will relaunch automatically...`
-                  : updateStatus.error || `Status: ${updateStatus.state}`}
+                  : updateStatus.error || `Status: ${updateStatus.state.replace(/_/g, " ")}`}
               </span>
             )}
           </div>

@@ -282,15 +282,19 @@ def validate_recommendation_bundle(
                 f"Recommended champion '{champ}' is already banned or picked in this draft."
             )
 
-    combined_text = " ".join(
-        [
-            narrative_text,
-            *[
-                f"{r.get('rationale', '')} {r.get('matchup_note', '')}"
-                for r in recommendations
-            ],
-        ]
-    )
+    text_parts: list[str] = [str(narrative_text or "")]
+    for r in recommendations:
+        for field in ("rationale", "matchup_note", "tradeoff", "tag"):
+            val = r.get(field)
+            if val:
+                text_parts.append(str(val))
+        for list_field in ("synergy_notes", "counter_notes"):
+            vals = r.get(list_field)
+            if isinstance(vals, (list, tuple)):
+                text_parts.extend(str(item) for item in vals if item)
+            elif vals:
+                text_parts.append(str(vals))
+    combined_text = "\n".join(text_parts)
     for rule_id, pattern in _FORBIDDEN_OUTPUT_PATTERNS:
         if pattern.search(combined_text):
             violations.append(f"Output matched prohibited Riot policy pattern: {rule_id}.")

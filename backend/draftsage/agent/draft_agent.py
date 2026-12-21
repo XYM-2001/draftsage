@@ -1259,12 +1259,35 @@ class DraftAdvisorAgent:
         payload = llm_result.payload.model_copy(deep=True)
         payload.turn_type = turn_type  # type: ignore[assignment]
 
+        # Canonicalize LLM champion names via Data Dragon BEFORE validation, dedupe, and ban filtering;
+        # drop unknown hallucinated champion names so they can never pass compliance.
+        canonical_recs = []
+        dropped_unknown: list[str] = []
+        for r in payload.recommendations:
+            raw_name = (r.champion_name or "").strip()
+            info = self.ddragon.get_by_name(raw_name) if raw_name else None
+            if info is None:
+                dropped_unknown.append(raw_name or "<empty>")
+                continue
+            r.champion_name = info.name
+            canonical_recs.append(r)
+
+        unavailable_canonical = {
+            (d_info.name if (d_info := self.ddragon.get_by_name(u)) else u)
+            for u in unavailable
+        }
+        payload.recommendations = canonical_recs
+
         # Enforce Riot Compliance validation (no banned/picked champs, >= 3 diverse options, no augment WR)
         violations = validate_recommendation_bundle(
             recommendations=[r.model_dump() for r in payload.recommendations],
-            unavailable_champion_names=unavailable,
+            unavailable_champion_names=unavailable_canonical,
             narrative_text=f"{payload.strategic_summary} {payload.team_comp_gap}",
         )
+        if dropped_unknown:
+            violations.append(
+                f"Dropped unknown hallucinated champion name(s): {', '.join(dropped_unknown)}."
+            )
         # In ARAM / Mayhem, ensure LLM recommendations stick strictly to the available pool when >= 3 exist
         if game_mode in {"aram", "aram_mayhem"} and len(pool_status_map) >= MIN_RECOMMENDATION_CHOICES:
             pool_allowed = set(pool_status_map.keys())
@@ -1279,7 +1302,7 @@ class DraftAdvisorAgent:
                 system_instruction, user_prompt, context
             )
             allowed_pool = set(pool_status_map.keys()) if (game_mode in {"aram", "aram_mayhem"} and pool_status_map) else None
-            unavailable_low_set = {u.lower() for u in unavailable}
+            unavailable_low_set = {u.lower() for u in unavailable_canonical}
             clean_recs = []
             seen: set[str] = set()
             for r in payload.recommendations:
@@ -1302,9 +1325,15 @@ class DraftAdvisorAgent:
             for fb_rec in fallback.payload.recommendations:
                 if len(clean_recs) >= 4:
                     break
-                if fb_rec.champion_name.lower() not in seen:
+                fb_raw = (fb_rec.champion_name or "").strip()
+                fb_info = self.ddragon.get_by_name(fb_raw) if fb_raw else None
+                if fb_info is None:
+                    continue
+                fb_rec.champion_name = fb_info.name
+                fb_low = fb_info.name.lower()
+                if fb_low not in seen and fb_low not in unavailable_low_set:
                     clean_recs.append(fb_rec)
-                    seen.add(fb_rec.champion_name.lower())
+                    seen.add(fb_low)
             for i, rec in enumerate(clean_recs[:5], start=1):
                 rec.rank = i
             payload.recommendations = clean_recs[:5]
@@ -1719,7 +1748,7 @@ class DraftAdvisorAgent:
 
         final_violations = validate_recommendation_bundle(
             recommendations=[r.model_dump() for r in payload.recommendations],
-            unavailable_champion_names=unavailable,
+            unavailable_champion_names=unavailable_canonical,
             narrative_text=f"{payload.strategic_summary} {payload.team_comp_gap}",
         )
         if not final_violations:
@@ -2313,15 +2342,25 @@ class DraftAdvisorAgent:
                 break
             _add(m["champion_name"].lower())
 
-        # 6. Fill remaining slots up to max_candidates in holistic score order
+        # 6. Fill remaining slots up to max_candidates in holistic score order, then raw available_meta
         if len(picked_order) < max_candidates:
             for s in scored_avail:
                 _add(s["name"].lower())
                 if len(picked_order) >= max_candidates:
                     break
         if len(picked_order) < max_candidates:
+            for m in available_meta:
+                _add(m["champion_name"].lower())
+                if len(picked_order) >= max_candidates:
+                    break
+        if len(picked_order) < max_candidates:
             for s in scored_avail:
                 _add(s["name"].lower(), allow_avoided=True)
+                if len(picked_order) >= max_candidates:
+                    break
+        if len(picked_order) < max_candidates:
+            for m in available_meta:
+                _add(m["champion_name"].lower(), allow_avoided=True)
                 if len(picked_order) >= max_candidates:
                     break
 

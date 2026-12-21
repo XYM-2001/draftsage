@@ -5,6 +5,7 @@ import { ChampionPortrait } from "./ChampionPortrait";
 
 interface LiveStatsViewProps {
   liveGame: LiveGameState | null;
+  isRefreshing?: boolean;
   onOpenMayhem?: () => void;
   onRefresh?: () => void;
 }
@@ -21,7 +22,8 @@ const ARCHETYPE_LABELS: Record<string, string> = {
 };
 
 function formatClock(seconds: number): string {
-  const total = Math.max(0, Math.floor(seconds || 0));
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const total = Math.floor(safe);
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
@@ -44,14 +46,20 @@ function formatStat(value: number | undefined, decimals = 0): string {
   return decimals > 0 ? value.toFixed(decimals) : String(Math.round(value));
 }
 
+function formatAttackSpeed(value: number | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "—";
+  return value.toFixed(2);
+}
+
 function formatCrit(value: number | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  const pct = value > 1 ? value : value * 100;
+  const pct = Math.max(0, Math.min(100, value));
   return `${Math.round(pct)}%`;
 }
 
 export const LiveStatsView = memo(function LiveStatsView({
   liveGame,
+  isRefreshing = false,
   onOpenMayhem,
   onRefresh,
 }: LiveStatsViewProps) {
@@ -65,9 +73,11 @@ export const LiveStatsView = memo(function LiveStatsView({
             type="button"
             className="btn btn--ghost live-stats-refresh-btn"
             onClick={onRefresh}
+            disabled={isRefreshing}
+            aria-busy={isRefreshing || undefined}
           >
-            <RefreshCw size={13} />
-            Refresh
+            <RefreshCw size={13} className={isRefreshing ? "spin" : ""} />
+            {isRefreshing ? "Refreshing..." : "Refresh"}
           </button>
         )}
       </section>
@@ -88,7 +98,7 @@ export const LiveStatsView = memo(function LiveStatsView({
     { label: "HP", value: formatStat(stats?.maxHealth) },
     { label: "Armor", value: formatStat(stats?.armor) },
     { label: "MR", value: formatStat(stats?.magicResist) },
-    { label: "AS", value: formatStat(stats?.attackSpeed, 2) },
+    { label: "AS", value: formatAttackSpeed(stats?.attackSpeed) },
     { label: "Crit", value: formatCrit(stats?.critChance) },
     { label: "AH", value: formatStat(stats?.abilityHaste) },
   ];
@@ -141,9 +151,11 @@ export const LiveStatsView = memo(function LiveStatsView({
             type="button"
             className="btn btn--ghost live-stats-refresh-btn"
             onClick={onRefresh}
+            disabled={isRefreshing}
+            aria-busy={isRefreshing || undefined}
           >
-            <RefreshCw size={13} />
-            Refresh
+            <RefreshCw size={13} className={isRefreshing ? "spin" : ""} />
+            {isRefreshing ? "Refreshing..." : "Refresh"}
           </button>
         )}
       </div>

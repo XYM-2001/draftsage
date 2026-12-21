@@ -14,6 +14,7 @@ Strict Riot Games Policy compliance:
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Any
 
@@ -27,6 +28,28 @@ logger = logging.getLogger(__name__)
 LIVE_CLIENT_DATA_URL = "https://127.0.0.1:2999/liveclientdata/allgamedata"
 MAYHEM_AUGMENT_LEVELS: tuple[int, ...] = (3, 7, 11, 15)
 _RAW_CHAMP_PREFIX_RE = re.compile(r"^game_character_displayname_", re.I)
+_EXPLICIT_NON_MAYHEM_MODES: frozenset[str] = frozenset(
+    {
+        "CLASSIC",
+        "SWIFTPLAY",
+        "QUICKPLAY",
+        "PRACTICETOOL",
+        "URF",
+        "ARURF",
+        "CHERRY",
+        "ARENA",
+        "TFT",
+        "NEXUSBLITZ",
+        "ONEFORALL",
+        "ULTBOOK",
+        "TUTORIAL",
+        "TUTORIAL_MODULE_1",
+        "TUTORIAL_MODULE_2",
+        "TUTORIAL_MODULE_3",
+        "STRAWBERRY",
+        "BRAWL",
+    }
+)
 
 
 class LiveGameState(BaseModel):
@@ -233,6 +256,40 @@ def _resolve_champion_info(
     return fallback_name, fallback_key, 0, "", None
 
 
+def count_enemy_comp_traits(
+    champion_names: list[str],
+    ddragon: DataDragonService | None = None,
+) -> dict[str, int]:
+    """Count anonymized enemy team comp archetype traits across unique champions."""
+    counts = {
+        "tank": 0,
+        "ranged": 0,
+        "assassin_dive": 0,
+        "healer": 0,
+    }
+    seen: set[str] = set()
+    for raw_name in champion_names:
+        name = str(raw_name or "").strip()
+        if not name:
+            continue
+        c_info = ddragon.get_by_name(name) if ddragon is not None else None
+        canonical_name = c_info.name if c_info is not None else name
+        low = canonical_name.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        traits = {t.lower() for t in (c_info.traits if c_info else ())}
+        if traits & {"tank", "juggernaut", "vanguard", "bruiser", "frontline"}:
+            counts["tank"] += 1
+        if (traits & {"marksman", "poke", "artillery", "mage", "enchanter"}) and "melee" not in traits:
+            counts["ranged"] += 1
+        if traits & {"assassin", "diver", "skirmisher", "burst"}:
+            counts["assassin_dive"] += 1
+        if (traits & {"enchanter", "healer", "sustain", "healing"}) or low in _HEALER_CHAMPIONS:
+            counts["healer"] += 1
+    return counts
+
+
 def parse_live_client_payload(
     raw_data: dict[str, Any] | None,
     ddragon: DataDragonService | None = None,
@@ -251,15 +308,27 @@ def parse_live_client_payload(
         return LiveGameState()
 
     raw_mode = str(game_data.get("gameMode") or "").strip().upper()
-    try:
-        map_number = int(game_data.get("mapNumber") or 0)
-    except (TypeError, ValueError):
+    raw_map = game_data.get("mapNumber")
+    if isinstance(raw_map, bool) or raw_map in (None, ""):
         map_number = 0
-    try:
-        game_time = max(0.0, float(game_data.get("gameTime") or 0.0))
-    except (TypeError, ValueError):
-        game_time = 0.0
+    else:
+        try:
+            parsed_map = float(raw_map)
+            map_number = int(parsed_map) if math.isfinite(parsed_map) else 0
+        except (TypeError, ValueError, OverflowError):
+            map_number = 0
 
+    raw_time = game_data.get("gameTime")
+    if isinstance(raw_time, bool) or raw_time in (None, ""):
+        game_time = 0.0
+    else:
+        try:
+            parsed_time = float(raw_time)
+            game_time = max(0.0, parsed_time) if math.isfinite(parsed_time) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            game_time = 0.0
+
+    valid_players = isinstance(all_players, list) and any(isinstance(p, dict) for p in all_players)
     local_row = _match_active_player(active_player, all_players if isinstance(all_players, list) else [])
     if local_row is None and isinstance(all_players, list) and len(all_players) == 1 and isinstance(all_players[0], dict):
         local_row = all_players[0]
@@ -268,13 +337,21 @@ def parse_live_client_payload(
         _resolve_champion_info(local_row, ddragon) if local_row else ("", "", 0, "", None)
     )
 
+    # Require meaningful match data so empty `{activePlayer: {}, gameData: {}}` stays offline
+    if not champ_name and not raw_mode and not valid_players:
+        return LiveGameState()
+
     raw_level = active_player.get("level")
     if raw_level is None and local_row:
         raw_level = local_row.get("level", 0)
-    try:
-        level = max(1, int(raw_level or 1))
-    except (TypeError, ValueError):
+    if isinstance(raw_level, bool) or raw_level in (None, ""):
         level = 1
+    else:
+        try:
+            parsed_level = float(raw_level)
+            level = max(1, int(parsed_level)) if math.isfinite(parsed_level) else 1
+        except (TypeError, ValueError, OverflowError):
+            level = 1
 
     is_dead = bool(local_row.get("isDead", False)) if local_row else False
 
@@ -287,22 +364,20 @@ def parse_live_client_payload(
                 if iname and iname not in items:
                     items.append(iname)
 
-    # Extract local player's own stats (never opponents' stats)
+    # Extract local player's own stats (never opponents' stats), dropping non-finite numbers
     my_stats: dict[str, float] = {}
     raw_stats = active_player.get("championStats")
     if isinstance(raw_stats, dict):
         for skey in _STAT_KEYS:
             val = raw_stats.get(skey)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                my_stats[skey] = round(float(val), 2)
+                fval = float(val)
+                if math.isfinite(fval):
+                    my_stats[skey] = round(fval, 2)
 
     # Extract strictly anonymized champion rosters (never names/RiotIDs/enemy items)
     ally_champions: list[str] = []
     enemy_champions: list[str] = []
-    enemy_tank_count = 0
-    enemy_ranged_count = 0
-    enemy_assassin_dive_count = 0
-    enemy_healer_count = 0
 
     local_team = str(local_row.get("team") or "").strip().upper() if local_row else ""
     if local_team and isinstance(all_players, list):
@@ -312,7 +387,7 @@ def parse_live_client_payload(
             r_team = str(row.get("team") or "").strip().upper()
             if not r_team:
                 continue
-            c_name, _, _, _, c_info = _resolve_champion_info(row, ddragon)
+            c_name, _, _, _, _ = _resolve_champion_info(row, ddragon)
             if not c_name:
                 continue
             if r_team == local_team:
@@ -321,32 +396,36 @@ def parse_live_client_payload(
             else:
                 if c_name not in enemy_champions:
                     enemy_champions.append(c_name)
-                    traits = {t.lower() for t in (c_info.traits if c_info else ())}
-                    if traits & {"tank", "juggernaut", "vanguard", "bruiser", "frontline"}:
-                        enemy_tank_count += 1
-                    if (traits & {"marksman", "poke", "artillery", "mage", "enchanter"}) and "melee" not in traits:
-                        enemy_ranged_count += 1
-                    if traits & {"assassin", "diver", "skirmisher", "burst"}:
-                        enemy_assassin_dive_count += 1
-                    if (traits & {"enchanter", "healer", "sustain", "healing"}) or c_name.lower() in _HEALER_CHAMPIONS:
-                        enemy_healer_count += 1
+
+    capped_enemies = enemy_champions[:5]
+    enemy_traits = count_enemy_comp_traits(capped_enemies, ddragon)
+    enemy_tank_count = enemy_traits["tank"]
+    enemy_ranged_count = enemy_traits["ranged"]
+    enemy_assassin_dive_count = enemy_traits["assassin_dive"]
+    enemy_healer_count = enemy_traits["healer"]
 
     build_archetype = _infer_build_archetype(items[:7], my_stats, local_champ_info)
 
-    # Determine whether this active match is ARAM: Mayhem (KIWI / KIWI_JADE) / ARAM
-    is_mayhem = (
+    # Determine whether this active match is ARAM: Mayhem (KIWI / KIWI_JADE) / ARAM.
+    # Apply Mayhem hints only when raw_mode is empty/unknown or generic ARAM on a non-SR map;
+    # never override explicit non-Mayhem modes (e.g. CLASSIC / SWIFTPLAY) or map 11 (SR).
+    explicit_mayhem = (
         raw_mode in {"KIWI", "KIWI_JADE", "ARAM_MAYHEM", "ARAM: MAYHEM"}
         or "MAYHEM" in raw_mode
-        or hint_mode == "aram_mayhem"
+    )
+    hint_is_mayhem = (
+        hint_mode == "aram_mayhem"
         or hint_queue_id in {2400, 2401, 2402, 3270}
         or "mayhem" in (hint_queue_name or "").lower()
     )
+    allow_mode_hints = map_number != 11 and raw_mode not in _EXPLICIT_NON_MAYHEM_MODES
+    is_mayhem = explicit_mayhem or (allow_mode_hints and hint_is_mayhem)
     if is_mayhem:
         norm_mode = "aram_mayhem"
-    elif raw_mode == "ARAM" or map_number == 12 or hint_mode == "aram":
-        norm_mode = "aram"
     elif raw_mode in {"CLASSIC", "SWIFTPLAY"} or map_number == 11:
         norm_mode = "summoners_rift"
+    elif raw_mode == "ARAM" or map_number == 12 or (allow_mode_hints and hint_mode == "aram"):
+        norm_mode = "aram"
     else:
         norm_mode = "other"
 
@@ -374,7 +453,7 @@ def parse_live_client_payload(
         next_augment_level=next_level,
         can_select_augment_now=can_select,
         ally_champions=ally_champions[:4],
-        enemy_champions=enemy_champions[:5],
+        enemy_champions=capped_enemies,
         enemy_tank_count=enemy_tank_count,
         enemy_ranged_count=enemy_ranged_count,
         enemy_assassin_dive_count=enemy_assassin_dive_count,

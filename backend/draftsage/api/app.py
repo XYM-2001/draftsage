@@ -14,6 +14,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from draftsage import APP_NAME, __version__
 from draftsage.agent.draft_agent import DraftAdvisorAgent
@@ -56,7 +57,11 @@ from draftsage.services.augment_screen_scanner import (
     AugmentScreenScanner,
     ScreenScanResult,
 )
-from draftsage.services.live_game import LiveGameState, ReadOnlyLiveGameClient
+from draftsage.services.live_game import (
+    LiveGameState,
+    ReadOnlyLiveGameClient,
+    count_enemy_comp_traits,
+)
 from draftsage.services.mayhem_advisor import MayhemAugmentEvaluation, evaluate_augment_offer
 from draftsage.services.opgg_mcp import OpggMcpClient
 from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
@@ -213,7 +218,7 @@ class MayhemOverlayActionRequest(BaseModel):
     augment_name: str = ""
     offered: list[str] | None = None
     rarity: str | None = Field(default=None, pattern="^(auto|silver|gold|prismatic)$")
-    refreshes_available: list[bool] | None = None
+    refreshes_available: list[bool] | None = Field(default=None, min_length=3, max_length=3)
     picked_augments: list[str] | None = None
     champion_name: str | None = None
     command_line_headliner: bool | None = None
@@ -463,6 +468,12 @@ class AppStateContainer:
         if draft.game_mode == "aram_mayhem" and champ:
             self._schedule_mayhem_prewarm(champ)
 
+    def _clear_last_locked_context(self) -> None:
+        self.last_locked_champion = ""
+        self.last_locked_mode = ""
+        self.last_locked_queue_id = 0
+        self.last_locked_queue_name = ""
+
     def suggested_mayhem_champion(self) -> str:
         """Best default champion for the In-Game Augment Advisor (live game > Champ Select > Jinx)."""
         if self.current_live_game.in_game and self.current_live_game.champion_name:
@@ -476,6 +487,23 @@ class AppStateContainer:
 
     @staticmethod
     def _live_game_signature(live: LiveGameState) -> tuple[Any, ...]:
+        raw_time = live.game_time_seconds
+        safe_time = (
+            float(raw_time)
+            if isinstance(raw_time, (int, float))
+            and not isinstance(raw_time, bool)
+            and math.isfinite(float(raw_time))
+            else 0.0
+        )
+        safe_stats = tuple(
+            sorted(
+                (k, round(float(v), 2))
+                for k, v in live.my_stats.items()
+                if isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v))
+            )
+        )
         return (
             live.in_game,
             live.source,
@@ -487,8 +515,8 @@ class AppStateContainer:
             live.can_select_augment_now,
             live.build_archetype,
             tuple(live.items),
-            tuple(sorted((k, round(float(v), 2)) for k, v in live.my_stats.items())),
-            int(live.game_time_seconds // 5),
+            safe_stats,
+            int(safe_time // 5),
         )
 
     def _stop_live_game_monitor(self) -> None:
@@ -1286,6 +1314,8 @@ class AppStateContainer:
         else:
             self._stop_live_game_monitor()
             self._stop_mayhem_ocr_loop()
+            if draft.gameflow_phase not in {"ChampSelect", "GameStart"}:
+                self._clear_last_locked_context()
             if self.current_live_game.in_game:
                 self.current_live_game = LiveGameState()
                 await self.ws_manager.broadcast_model("live_game_state", self.current_live_game)
@@ -1511,7 +1541,7 @@ class MayhemEvaluateRequest(BaseModel):
     champion_name: str
     offered: list[str] = Field(default_factory=list, max_length=3)
     rarity: str = Field(default="auto", pattern="^(auto|silver|gold|prismatic)$")
-    refreshes_available: list[bool] | None = None
+    refreshes_available: list[bool] | None = Field(default=None, min_length=3, max_length=3)
     already_seen: list[str] = Field(default_factory=list)
     command_line_headliner: bool = False
     force_refresh: bool = False
@@ -1677,7 +1707,11 @@ def create_app(
                     patch = {**patch, "providers": merged_providers}
                 merged[section] = {**merged[section], **patch}
 
-        state.config = AppConfig.model_validate(merged)
+        try:
+            validated_config = AppConfig.model_validate(merged)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        state.config = validated_config
         state.config.riot.region = state.config.riot.resolved_region()
         state.updater.config = state.config.updates
         if not state.config.overlay.enabled:
@@ -1818,15 +1852,8 @@ def create_app(
     async def sync_player(req: RiotSyncRequest) -> dict[str, Any]:
         game_name = req.game_name or state.config.riot.game_name
         tag_line = req.tag_line or state.config.riot.tag_line
-        platform_id = req.platform or state.config.riot.platform
+        platform_id = (req.platform or state.config.riot.platform).lower()
         role = req.preferred_role or state.config.riot.preferred_role
-
-        state.config.riot.game_name = game_name
-        state.config.riot.tag_line = tag_line
-        state.config.riot.platform = platform_id.lower()
-        state.config.riot.region = state.config.riot.resolved_region()
-        if role.upper() in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
-            state.config.riot.preferred_role = role.upper()  # type: ignore[assignment]
 
         try:
             profile = await state.riot.get_player_profile(
@@ -1839,6 +1866,13 @@ def create_app(
             )
         except RiotApiError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        state.config.riot.game_name = game_name
+        state.config.riot.tag_line = tag_line
+        state.config.riot.platform = platform_id
+        state.config.riot.region = state.config.riot.resolved_region()
+        if role.upper() in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+            state.config.riot.preferred_role = role.upper()  # type: ignore[assignment]
 
         state.current_profile = profile
         await state.ws_manager.broadcast_model("player_profile", profile)
@@ -1855,6 +1889,8 @@ def create_app(
         live_state = await state.lcu_watcher.poll_once(emit=False)
         state.lcu_watcher._last_fingerprint = live_state.draft_fingerprint
         state.current_draft = live_state
+        if live_state.gameflow_phase not in {"ChampSelect", "GameStart", "InProgress", "Reconnect"}:
+            state._clear_last_locked_context()
         is_active_turn = (
             live_state.gameflow_phase == "ChampSelect"
             and live_state.is_my_turn
@@ -2394,23 +2430,11 @@ def create_app(
             e_dive = live.enemy_assassin_dive_count
             e_healers = live.enemy_healer_count
         else:
-            e_tanks = 0
-            e_ranged = 0
-            e_dive = 0
-            e_healers = 0
-            for ename in eff_enemies:
-                eci = state.ddragon.get_by_name(ename)
-                if not eci:
-                    continue
-                et = set(eci.traits)
-                if "frontline" in et:
-                    e_tanks += 1
-                if "poke" in et or "marksman" in et:
-                    e_ranged += 1
-                if "assassin" in et or "engage" in et:
-                    e_dive += 1
-                if "enchanter" in et:
-                    e_healers += 1
+            enemy_counts = count_enemy_comp_traits(eff_enemies, state.ddragon)
+            e_tanks = enemy_counts["tank"]
+            e_ranged = enemy_counts["ranged"]
+            e_dive = enemy_counts["assassin_dive"]
+            e_healers = enemy_counts["healer"]
 
         if req.enemy_tank_count is not None:
             e_tanks = req.enemy_tank_count
