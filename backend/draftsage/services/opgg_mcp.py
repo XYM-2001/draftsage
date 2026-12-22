@@ -1458,6 +1458,15 @@ def parse_opgg_compact_response(text: str) -> Any:
     return _parse_val()
 
 
+@lru_cache(maxsize=8)
+def _ddragon_role_names(role: str) -> frozenset[str]:
+    """Return lower-cased Data Dragon champion names assigned to a given role."""
+    from draftsage.services.ddragon import _CORE_CHAMPIONS
+
+    norm = role.upper()
+    return frozenset(name.lower() for _, _, name, roles, _, _ in _CORE_CHAMPIONS if norm in roles)
+
+
 class OpggMcpClient:
     """Client for OP.GG's official Streamable HTTP MCP server (`https://mcp-api.op.gg/mcp`).
 
@@ -1709,7 +1718,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.8"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.9"},
                 },
             )
 
@@ -1759,15 +1768,15 @@ class OpggMcpClient:
 
     async def _fetch_all_lanes_live(self) -> dict[str, list[ChampionMetaStats]]:
         """Fetch live OP.GG meta stats for all 5 roles in a single MCP round-trip and cache each role."""
-        raw = await self.call_tool(
-            "lol_list_lane_meta_champions",
-            {
-                "lang": "en_US",
-                "position": "all",
-                "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-                "client_app": "DraftSage/0.5.8",
-            },
-        )
+        args: dict[str, Any] = {
+            "lang": "en_US",
+            "position": "all",
+            "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
+            "client_app": "DraftSage/0.5.9",
+        }
+        if self.tier and self.tier != "all":
+            args["tier"] = self.tier
+        raw = await self.call_tool("lol_list_lane_meta_champions", args)
         positions = (raw.get("data") or {}).get("positions") if isinstance(raw, dict) else None
         if not isinstance(positions, dict):
             return {}
@@ -1848,17 +1857,17 @@ class OpggMcpClient:
                     return all_lanes[norm_role]
 
                 # Fallback to single-lane query if `all` did not include the requested lane
-                raw = await self.call_tool(
-                    "lol_list_lane_meta_champions",
-                    {
-                        "lang": "en_US",
-                        "position": opgg_pos,
-                        "desired_output_fields": [
-                            f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
-                        ],
-                        "client_app": "DraftSage/0.5.8",
-                    },
-                )
+                single_args: dict[str, Any] = {
+                    "lang": "en_US",
+                    "position": opgg_pos,
+                    "desired_output_fields": [
+                        f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
+                    ],
+                    "client_app": "DraftSage/0.5.9",
+                }
+                if self.tier and self.tier != "all":
+                    single_args["tier"] = self.tier
+                raw = await self.call_tool("lol_list_lane_meta_champions", single_args)
                 parsed = self._merge_live_lane_meta(norm_role, raw)
                 if parsed:
                     self._mem_lanes[norm_role] = parsed
@@ -2136,7 +2145,7 @@ class OpggMcpClient:
 
         opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role, "mid")
         opgg_champ = _to_opgg_champion_key(champion_name)
-        synergy_lanes = [p for p in ("adc", "jungle", "mid", "support") if p != opgg_pos]
+        synergy_lanes = [p for p in ("top", "jungle", "mid", "adc", "support") if p != opgg_pos]
         desired_fields = [
             "data.summary.average_stats.{ban_rate,kda,pick_rate,play,rank,tier,win_rate}",
             "data.strong_counters",
@@ -2153,7 +2162,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.8",
+            "client_app": "DraftSage/0.5.9",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2240,6 +2249,29 @@ class OpggMcpClient:
 
         return base
 
+    def _lookup_lane_win_rates(self, role: str) -> dict[str, float]:
+        """Look up known baseline lane win rates from memory or SQLite cache (no network)."""
+        norm_role = role.upper()
+        entries = self._mem_lanes.get(norm_role)
+        if entries:
+            return {e.champion_name.lower(): e.win_rate for e in entries}
+        if self.cache:
+            opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role)
+            if opgg_pos:
+                try:
+                    cached = self.cache.get(f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}")
+                    if isinstance(cached, list):
+                        return {
+                            str(item.get("champion_name", "")).lower(): float(item["win_rate"])
+                            for item in cached
+                            if isinstance(item, dict)
+                            and item.get("champion_name")
+                            and item.get("win_rate") is not None
+                        }
+                except Exception:
+                    pass
+        return {}
+
     async def get_champion_synergies(
         self,
         champion_name: str,
@@ -2293,11 +2325,14 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.8",
+                        "client_app": "DraftSage/0.5.9",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
                 if isinstance(rows, list) and rows:
+                    my_wrs = self._lookup_lane_win_rates(norm_my)
+                    target_wrs = self._lookup_lane_win_rates(norm_target)
+                    wr_a = my_wrs.get(champion_name.lower())
                     edges: list[SynergyEdge] = []
                     seen: set[str] = set()
                     for row in rows:
@@ -2306,7 +2341,8 @@ class OpggMcpClient:
                         ally = str(row.get("synergy_champion_name") or "").strip()
                         if not ally or ally.lower() in seen or ally.lower() == champion_name.lower():
                             continue
-                        seen.add(ally.lower())
+                        low_ally = ally.lower()
+                        seen.add(low_ally)
                         play = int(row.get("play") or 0)
                         win = row.get("win")
                         if play > 0 and win is not None:
@@ -2315,28 +2351,38 @@ class OpggMcpClient:
                             s_wr = float(row.get("win_rate", 50.0))
                             if s_wr <= 1.0:
                                 s_wr *= 100.0
-                        # Shrink tiny samples gently toward 50% so 4-game outliers don't hijack duo rankings
-                        if 0 < play < 120:
-                            shrink = play / 120.0
-                            s_wr = 50.0 + (s_wr - 50.0) * shrink
+                        wr_b = target_wrs.get(low_ally)
+                        expected_wr = (
+                            (wr_a + wr_b - 50.0)
+                            if (wr_a is not None and wr_b is not None)
+                            else 50.0
+                        )
+                        shrink = (play / (play + 200.0)) if play > 0 else 1.0
+                        adj_delta = (s_wr - expected_wr) * shrink
                         edges.append(
                             SynergyEdge(
                                 ally=ally,
                                 win_rate=round(s_wr, 1),
-                                synergy_delta=round(s_wr - 50.0, 1),
+                                synergy_delta=round(adj_delta, 1),
                             )
                         )
                     # Supplement with curated iconic duos NOT in OP.GG's top-10 popularity slice (live OP.GG always takes priority)
-                    target_lane_names = {
-                        r["champion_name"].lower() for r in _OFFLINE_META.get(norm_target, [])
-                    }
+                    target_lane_names = _ddragon_role_names(norm_target)
                     for ce in curated_edges:
                         low_a = ce.ally.lower()
                         if low_a not in seen and (not target_lane_names or low_a in target_lane_names):
                             seen.add(low_a)
                             edges.append(ce)
-                    edges.sort(key=lambda e: (e.win_rate, e.synergy_delta), reverse=True)
-                    top_edges = edges[:24]
+                    edges.sort(key=lambda e: (e.synergy_delta, e.win_rate), reverse=True)
+                    top_slice = edges[:16]
+                    bottom_slice = edges[-8:] if len(edges) > 16 else []
+                    seen_out: set[str] = set()
+                    top_edges: list[SynergyEdge] = []
+                    for edge in (*top_slice, *bottom_slice):
+                        low_a = edge.ally.lower()
+                        if low_a not in seen_out:
+                            seen_out.add(low_a)
+                            top_edges.append(edge)
                     if top_edges:
                         self._cache_put(
                             self._mem_synergies,
@@ -2453,7 +2499,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.8",
+                        "client_app": "DraftSage/0.5.9",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2591,7 +2637,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.8",
+                        "client_app": "DraftSage/0.5.9",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2754,11 +2800,13 @@ class OpggMcpClient:
             else summary_root
         )
         # Keep exact lane-meta win_rate/pick_rate when available since average_stats rounds to 2 decimals
+        has_baseline = (fallback is not None) or (avg_stats.get("win_rate") is not None)
         wr = float(avg_stats.get("win_rate", fallback.win_rate if fallback else 50.0))
         if wr <= 1.0:
             wr *= 100.0
         if fallback and fallback.data_source in {"opgg_mcp", "opgg_cached"} and fallback.games > 0:
             wr = fallback.win_rate
+        baseline_wr = wr if has_baseline else 50.0
         pr = float(avg_stats.get("pick_rate", fallback.pick_rate if fallback else 5.0))
         if pr <= 1.0:
             pr *= 100.0
@@ -2787,12 +2835,15 @@ class OpggMcpClient:
                 c_wr = float(entry.get("my_win_rate", entry.get("win_rate", 52.0)))
                 if c_wr <= 1.0:
                     c_wr *= 100.0
-            shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
+            if has_baseline:
+                shrink = (float(play) / (float(play) + 150.0)) if play > 0 else 1.0
+            else:
+                shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
             strong.append(
                 MatchupEdge(
                     opponent=str(opp),
                     win_rate=round(c_wr, 1),
-                    delta=round((c_wr - 50.0) * shrink, 1),
+                    delta=round((c_wr - baseline_wr) * shrink, 1),
                     games=play or 200,
                 )
             )
@@ -2819,12 +2870,15 @@ class OpggMcpClient:
                     my_wr = raw_wr
             else:
                 my_wr = explicit_my_wr if explicit_my_wr is not None else 47.0
-            shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
+            if has_baseline:
+                shrink = (float(play) / (float(play) + 150.0)) if play > 0 else 1.0
+            else:
+                shrink = (float(play) / 120.0) if 0 < play < 120 else 1.0
             weak.append(
                 MatchupEdge(
                     opponent=str(opp),
                     win_rate=round(my_wr, 1),
-                    delta=round((my_wr - 50.0) * shrink, 1),
+                    delta=round((my_wr - baseline_wr) * shrink, 1),
                     games=play or 200,
                 )
             )
@@ -2836,14 +2890,16 @@ class OpggMcpClient:
             opp = entry.get("champion_name")
             if not opp:
                 continue
+            play = int(entry.get("play", 500) or 0)
             c_wr = float(entry.get("win_rate", 50.0))
             if c_wr <= 1.0:
                 c_wr *= 100.0
+            shrink = (float(play) / (float(play) + 150.0)) if (has_baseline and play > 0) else 1.0
             edge = MatchupEdge(
                 opponent=str(opp),
                 win_rate=round(c_wr, 1),
-                delta=round(c_wr - 50.0, 1),
-                games=int(entry.get("play", 500)),
+                delta=round((c_wr - baseline_wr) * shrink, 1),
+                games=play or 500,
             )
             if c_wr >= 50.5:
                 strong.append(edge)
@@ -2882,11 +2938,12 @@ class OpggMcpClient:
                 s_wr = float(entry.get("win_rate", 50.0))
                 if s_wr <= 1.0:
                     s_wr *= 100.0
+            s_shrink = (float(play) / (float(play) + 200.0)) if play > 0 else 1.0
             synergies.append(
                 SynergyEdge(
                     ally=ally_str,
                     win_rate=round(s_wr, 1),
-                    synergy_delta=round(s_wr - 50.0, 1),
+                    synergy_delta=round((s_wr - 50.0) * s_shrink, 1),
                 )
             )
 

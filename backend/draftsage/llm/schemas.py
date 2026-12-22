@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from draftsage.compliance.policy import _FORBIDDEN_OUTPUT_PATTERNS
+
+_WIN_RATE_RE = re.compile(r"\bwin\s*rate\b", re.I)
 
 
 class AramAugmentRecommendation(BaseModel):
@@ -13,9 +18,29 @@ class AramAugmentRecommendation(BaseModel):
 
     id: int = 0
     name: str
+    rarity: str = ""
     tier: int = 3
     grade: str = "S"  # "Prismatic/S+" | "S" | "A"
     description: str = ""
+
+    @field_validator("description", mode="before")
+    @classmethod
+    def _scrub_description(cls, value: Any) -> str:
+        if not value:
+            return ""
+        text = str(value)
+        cleaned = _WIN_RATE_RE.sub("strength", text) if "win" in text.lower() else text
+        low = cleaned.lower()
+        if any(tok in low for tok in ("win", "mmr", "elo", "timer")):
+            for rule_id, pattern in _FORBIDDEN_OUTPUT_PATTERNS:
+                if pattern.search(cleaned):
+                    cleaned = pattern.sub(
+                        "strength" if rule_id == "arena_augment_winrate" else "",
+                        cleaned,
+                    )
+        if cleaned != text:
+            cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+        return cleaned
 
 
 class ChampionRecommendation(BaseModel):

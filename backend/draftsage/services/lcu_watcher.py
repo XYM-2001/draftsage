@@ -582,7 +582,7 @@ def compute_team_comp(
             engage += 1
         if "peel" in traits or "enchanter" in traits or "anti_dive" in traits:
             peel += 1
-        if traits.intersection({"diver", "mobility", "skirmisher", "playmaker", "engage"}):
+        if traits.intersection({"diver", "assassin", "skirmisher"}):
             dive += 1
         if "assassin" in traits:
             assassins += 1
@@ -658,13 +658,22 @@ def compute_team_comp(
             if engage >= 1 and (teamfight_count >= 2 or engage >= 2)
             else 0.0
         )
+        # `peel` already includes enchanters (line 583), so avoid adding `enchanters * 1.4` twice.
         protect_sc = (
-            hypercarries * 1.5 + (enchanters + peel) * 1.4 + (1.0 if tanks >= 1 else 0.0)
+            hypercarries * 1.5
+            + peel * 1.4
+            + (0.4 if enchanters >= 1 else 0.0)
+            + (1.0 if tanks >= 1 else 0.0)
             if hypercarries >= 1 and (enchanters >= 1 or peel >= 2)
             else 0.0
         )
         poke_sc = poke * 1.8 + siege_count * 1.0 + waveclear * 0.3 if poke >= 2 else 0.0
-        dive_sc = (dive + assassins) * 1.3 + pick_count * 0.7 if (dive + assassins) >= 2 else 0.0
+        # `dive` already includes assassins, so add only a small one-time assassin bonus.
+        dive_sc = (
+            dive * 1.3 + (0.6 if assassins >= 1 else 0.0) + pick_count * 0.7
+            if dive >= 2
+            else 0.0
+        )
         split_sc = (
             splitpush * 2.0 + global_count * 0.8
             if (splitpush >= 2 or (splitpush >= 1 and global_count >= 1 and picked_count <= 3))

@@ -23,7 +23,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from draftsage.compliance.policy import _FORBIDDEN_OUTPUT_PATTERNS
+from draftsage.services.ddragon import DataDragonService
+from draftsage.services.live_game import count_enemy_comp_traits
 from draftsage.services.opgg_mcp import AramAugmentInfo
+
+
+@lru_cache(maxsize=1)
+def _get_default_ddragon() -> DataDragonService:
+    return DataDragonService()
 
 RarityType = Literal["auto", "silver", "gold", "prismatic", "all", "unknown"]
 RefreshVerdict = Literal[
@@ -92,6 +100,8 @@ class ChaseTargetAugment(BaseModel):
     tier: int = 0
     grade: str = "S+"
     strength_score: float = 95.0
+    base_strength_score: float = 0.0
+    context_delta: float = 0.0
     percentile: float = 98.0
     icon_url: str = ""
     description: str = ""
@@ -324,34 +334,64 @@ def _infer_active_rarity(
     return "unknown"
 
 
+_TIER_TO_GRADE: dict[int, str] = {
+    0: "S+",
+    1: "S",
+    2: "A",
+    3: "B",
+    4: "C",
+    5: "D",
+}
+
+
 def _scrub_compliance_text(text: str) -> str:
-    if not text or ("win" not in text and "Win" not in text and "WIN" not in text):
+    if not text:
         return text
-    return _WIN_RATE_RE.sub("strength", text)
+    low = text.lower()
+    if not any(tok in low for tok in ("win", "mmr", "elo", "timer")):
+        return text
+    cleaned = _WIN_RATE_RE.sub("strength", text) if "win" in low else text
+    for rule_id, pattern in _FORBIDDEN_OUTPUT_PATTERNS:
+        if pattern.search(cleaned):
+            cleaned = pattern.sub(
+                "strength" if rule_id == "arena_augment_winrate" else "",
+                cleaned,
+            )
+    if cleaned != text:
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
 
 
 def _infer_effective_tier_and_grade(score: float) -> tuple[int, str]:
-    if score >= 88.0:
+    if score >= 90.0:
         return 0, "S+"
-    if score >= 76.0:
+    if score >= 78.0:
         return 1, "S"
-    if score >= 64.0:
+    if score >= 65.0:
         return 2, "A"
-    if score >= 48.0:
+    if score >= 50.0:
         return 3, "B"
     if score >= 34.0:
         return 4, "C"
     return 5, "D"
 
 
+def _adjusted_tier(score: float, tier: int, rarity_step_bonus: float) -> int:
+    """Return comparable tier after applying a positive rarity-step bonus (never demotes)."""
+    if rarity_step_bonus <= 0.0:
+        return tier
+    raw_t, _ = _infer_effective_tier_and_grade(min(99.5, score + rarity_step_bonus))
+    return min(tier, raw_t)
+
+
 def _compute_strength_band(score: float) -> str:
-    if score >= 88.0:
+    if score >= 90.0:
         return "Godlike"
-    if score >= 76.0:
+    if score >= 78.0:
         return "Strong"
-    if score >= 64.0:
+    if score >= 65.0:
         return "Solid"
-    if score >= 48.0:
+    if score >= 50.0:
         return "Average"
     return "Weak"
 
@@ -378,7 +418,8 @@ _AUGMENT_TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("snowball_engage", ("snowball", "dashing", "earthwake", "blade waltz", "dash, blink")),
     ("scaling_stack", ("permanently gain", "stacking", "across takedowns", "phenomenal evil", "tank engine", "tap dancer", "stackosaurus", "heartsteel")),
     ("economy", ("stat anvil", "gold", "prismatic egg")),
-    ("burst_exec", ("executioner", "below 50% health", "back to basics", "jeweled gauntlet", "double tap", "slash nearby", "deals bonus")),
+    ("burst_exec", ("executioner", "below 50% health", "jeweled gauntlet", "double tap", "slash nearby", "deals bonus")),
+    ("anti_heal", ("grievous wounds", "grievous", "anti-heal", "anti heal", "reduce healing", "reduces healing", "healing reduction", "healing received", "morello", "executioner's calling", "mortal reminder", "bramble", "thornmail", "ignite")),
     ("mobility_kite", ("move speed", "tap dancer", "shadow runner", "dash", "blink")),
     ("defensive_survival", ("courage of the colossus", "shrink ray", "frost wraith", "mountain soul", "celestial body", "goliath", "reducing their damage", "untargetable", "root nearby", "immobilize")),
     ("autocast_proc", ("omni soul", "dragon soul", "earthwake", "fire a bolt", "seismic explosions", "autocast")),
@@ -395,6 +436,8 @@ def _classify_augment_tags_cached(name_low: str, desc_low: str) -> frozenset[str
     for tag, keywords in _AUGMENT_TAG_PATTERNS:
         if any(kw in blob for kw in keywords):
             tags.add(tag)
+    if "slow and steady" in name_low:
+        tags.discard("onhit_as")
     return frozenset(tags)
 
 
@@ -439,6 +482,93 @@ _COMBO_PAIR_MAP: dict[frozenset[str], tuple[float, str]] = {
     pair: (bonus, label) for pair, bonus, label in _COMBO_PAIRS
 }
 
+_ANTI_SYNERGY_PAIRS: tuple[tuple[frozenset[str], float, str], ...] = (
+    (frozenset({"slow and steady", "dual wield"}), -5.5, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "tap dancer"}), -5.0, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "deft"}), -4.5, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "critical rhythm"}), -5.0, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "double tap"}), -4.5, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "tickle monster"}), -5.5, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "typhoon"}), -4.5, "-Anti-Synergy: AS Lock"),
+    (frozenset({"slow and steady", "lightning strikes"}), -5.0, "-Anti-Synergy: AS Lock"),
+    (frozenset({"back to basics", "ultimate revolution"}), -6.0, "-Anti-Synergy: R Sealed"),
+    (frozenset({"draw your sword", "skilled sniper"}), -4.0, "-Anti-Synergy: Range Loss"),
+    (frozenset({"celestial body", "glass cannon"}), -4.5, "-Anti-Synergy: Stat Conflict"),
+)
+
+_ANTI_SYNERGY_PAIR_MAP: dict[frozenset[str], tuple[float, str]] = {
+    pair: (penalty, label) for pair, penalty, label in _ANTI_SYNERGY_PAIRS
+}
+
+_MELEE_OR_BRAWLER_TRAITS: frozenset[str] = frozenset(
+    {"bruiser", "tank", "skirmisher", "diver", "assassin", "juggernaut", "frontline"}
+)
+
+# Mechanic-only trap rules: (augment_substring, bad_archetypes, bad_champ_traits, bad_items, penalty, label)
+_TRAP_PENALTIES: tuple[
+    tuple[str, frozenset[str], frozenset[str], tuple[str, ...], float, str], ...
+] = (
+    (
+        "celestial body",
+        frozenset({"ap_caster", "ad_crit", "ad_onhit", "ad_lethality", "hybrid"}),
+        frozenset(),
+        (),
+        -5.0,
+        "-10% Damage Cut",
+    ),
+    (
+        "slow and steady",
+        frozenset({"ad_onhit"}),
+        frozenset(),
+        ("blade of the ruined", "guinsoo", "kraken", "wit's end", "runaan", "terminus", "nashor"),
+        -5.0,
+        "-AS Lock (On-Hit Trap)",
+    ),
+    (
+        "draw your sword",
+        frozenset({"ap_caster", "enchanter"}),
+        frozenset({"artillery", "control_mage", "immobile", "enchanter"}),
+        (),
+        -6.0,
+        "-Melee Lockout",
+    ),
+    (
+        "back to basics",
+        frozenset(),
+        frozenset({"engage", "global", "knockup", "playmaker", "burst_mage"}),
+        ("malignance", "axiom arc", "experimental hexplate", "hexplate"),
+        -4.5,
+        "-Seals Ultimate (R)",
+    ),
+)
+
+
+def _infer_archetype_from_traits(
+    champ_traits: frozenset[str],
+    damage_type: str = "",
+) -> str:
+    if not champ_traits and not damage_type:
+        return ""
+    if "enchanter" in champ_traits:
+        return "enchanter"
+    if "tank" in champ_traits:
+        return "tank_hp"
+    if champ_traits & {"bruiser", "juggernaut", "diver"}:
+        return "bruiser"
+    if damage_type == "AP" or (
+        champ_traits & {"mage", "burst_mage", "control_mage", "artillery", "poke"}
+    ):
+        return "ap_caster"
+    if "marksman" in champ_traits:
+        return "ad_crit"
+    if "assassin" in champ_traits and damage_type == "AD":
+        return "ad_lethality"
+    if damage_type == "MIXED":
+        return "hybrid"
+    if damage_type == "AD":
+        return "bruiser"
+    return ""
+
 
 def _score_augment_context(
     aug_name: str,
@@ -460,6 +590,8 @@ def _score_augment_context(
     enemy_healer_count: int,
     picked_tags_union: frozenset[str] | None = None,
     picked_defense_count: int | None = None,
+    champion_traits: frozenset[str] = frozenset(),
+    champion_damage_type: str = "",
 ) -> tuple[float, float, float, float, float, float, int, str, list[str]]:
     """Compute contextual deltas and effective strength score/grade (zero LLM)."""
     if not has_context:
@@ -469,25 +601,40 @@ def _score_augment_context(
     low_name = aug_name.strip().lower()
     tags = _classify_augment_tags_cached(low_name, aug_desc.lower())
     factors_weighted: list[tuple[float, str]] = []
+    all_picked_tags: frozenset[str] | set[str] = (
+        picked_tags_union
+        if picked_tags_union is not None
+        else (set().union(*picked_tags_list) if picked_tags_list else frozenset())
+    )
 
-    # 1. Picked-Augment Synergy & Anti-Redundancy
+    # 1. Picked-Augment Synergy, Anti-Synergy & Anti-Redundancy
     synergy_delta = 0.0
+    best_combo_delta = 0.0
     best_combo_label = ""
+    worst_anti_delta = 0.0
+    worst_anti_label = ""
     if picked_names_low:
         for p_low in picked_names_low:
             if p_low == low_name:
                 continue
-            combo = _COMBO_PAIR_MAP.get(frozenset((low_name, p_low)))
-            if combo is not None and combo[0] > synergy_delta:
-                synergy_delta, best_combo_label = combo
+            pair = frozenset((low_name, p_low))
+            combo = _COMBO_PAIR_MAP.get(pair)
+            if combo is not None and combo[0] > best_combo_delta:
+                best_combo_delta, best_combo_label = combo
+            anti = _ANTI_SYNERGY_PAIR_MAP.get(pair)
+            if anti is not None and anti[0] < worst_anti_delta:
+                worst_anti_delta, worst_anti_label = anti
+    if not worst_anti_label and "slow and steady" in low_name and "onhit_as" in all_picked_tags:
+        worst_anti_delta, worst_anti_label = (-4.0, "-Anti-Synergy: AS Lock")
+
     if best_combo_label:
-        factors_weighted.append((abs(synergy_delta), best_combo_label))
-    elif picked_tags_list or picked_tags_union:
-        all_picked_tags: frozenset[str] | set[str] = (
-            picked_tags_union
-            if picked_tags_union is not None
-            else set().union(*picked_tags_list)
-        )
+        synergy_delta += best_combo_delta
+        factors_weighted.append((abs(best_combo_delta), best_combo_label))
+    if worst_anti_label:
+        synergy_delta += worst_anti_delta
+        factors_weighted.append((abs(worst_anti_delta), worst_anti_label))
+
+    if not best_combo_label and not worst_anti_label and all_picked_tags:
         if "burn_dot" in tags and ("ability_haste" in all_picked_tags or "ap_scaling" in all_picked_tags):
             synergy_delta += 3.5
             factors_weighted.append((3.5, "+Synergy: Spell/Haste Fit"))
@@ -510,9 +657,9 @@ def _score_augment_context(
             synergy_delta -= 3.5
             factors_weighted.append((3.5, "Redundant Defense"))
 
-    synergy_delta = round(max(-5.0, min(10.0, synergy_delta)), 1)
+    synergy_delta = round(max(-6.5, min(10.0, synergy_delta)), 1)
 
-    # 2. Item & Build Archetype Alignment
+    # 2. Item, Build Archetype & Mechanic Trap Alignment
     build_delta = 0.0
     if "upgrade infinity edge" in low_name and "infinity edge" in items_joined:
         build_delta += 6.0
@@ -524,7 +671,24 @@ def _score_augment_context(
         build_delta += 4.5
         factors_weighted.append((4.5, "+Mana Item Scale"))
 
-    arch = build_archetype.strip().lower()
+    arch = build_archetype.strip().lower() or _infer_archetype_from_traits(
+        champion_traits, champion_damage_type.strip().upper()
+    )
+
+    trap_triggered_substrings: set[str] = set()
+    for trap_key, bad_archs, bad_traits, bad_items, penalty, label in _TRAP_PENALTIES:
+        if trap_key not in low_name or trap_key in trap_triggered_substrings:
+            continue
+        arch_hit = bool(arch and arch in bad_archs)
+        item_hit = bool(bad_items and items_joined and any(kw in items_joined for kw in bad_items))
+        trait_hit = bool(bad_traits and (champion_traits & bad_traits))
+        if trap_key == "draw your sword" and trait_hit and (champion_traits & _MELEE_OR_BRAWLER_TRAITS):
+            trait_hit = False
+        if arch_hit or item_hit or trait_hit:
+            build_delta += penalty
+            factors_weighted.append((abs(penalty), label))
+            trap_triggered_substrings.add(trap_key)
+
     if arch == "ap_caster":
         if tags & {"ap_scaling", "burn_dot", "crit_spell"}:
             build_delta += 4.5
@@ -542,9 +706,9 @@ def _score_augment_context(
         elif tags & {"onhit_as", "burst_exec"}:
             build_delta += 2.5
             factors_weighted.append((2.5, "+AD DPS Fit"))
-        elif "celestial body" in low_name or ((tags & {"ap_scaling"}) and not (tags & {"crit_auto", "ad_scaling"})):
+        elif (tags & {"ap_scaling"}) and not (tags & {"crit_auto", "ad_scaling", "crit_spell"}):
             build_delta -= 5.0
-            factors_weighted.append((5.0, "-Off-Build (AP/Dmg Cut)"))
+            factors_weighted.append((5.0, "-Off-Build (AP Card)"))
     elif arch == "ad_onhit":
         if tags & {"onhit_as", "range", "anti_tank"}:
             build_delta += 5.0
@@ -553,10 +717,10 @@ def _score_augment_context(
             build_delta -= 4.0
             factors_weighted.append((4.0, "-Off-Build Fit"))
     elif arch == "ad_lethality":
-        if tags & {"burst_exec", "snowball_engage", "ability_haste"}:
+        if tags & {"burst_exec", "snowball_engage", "ability_haste", "crit_spell"}:
             build_delta += 4.5
             factors_weighted.append((4.5, "+Burst Assassin Fit"))
-        elif (tags & {"ap_scaling", "shield_heal"}) and not (tags & {"burst_exec"}):
+        elif (tags & {"ap_scaling", "shield_heal"}) and not (tags & {"burst_exec", "crit_spell"}):
             build_delta -= 4.0
             factors_weighted.append((4.0, "-Off-Build Fit"))
     elif arch == "tank_hp":
@@ -588,7 +752,7 @@ def _score_augment_context(
             build_delta += 3.5
             factors_weighted.append((3.5, "+Hybrid Scaling"))
 
-    build_delta = round(max(-5.5, min(7.0, build_delta)), 1)
+    build_delta = round(max(-6.5, min(7.0, build_delta)), 1)
 
     # 3. Anonymized Enemy Team Composition Adaptation
     matchup_delta = 0.0
@@ -624,9 +788,12 @@ def _score_augment_context(
             factors_weighted.append((2.0, "+Counter-Burst"))
 
     if enemy_healer_count >= 2:
-        if tags & {"burst_exec", "burn_dot", "onhit_as"}:
-            matchup_delta += 3.5
-            factors_weighted.append((3.5, f"+Cuts Healing (vs {enemy_healer_count})"))
+        if "anti_heal" in tags:
+            matchup_delta += 4.0
+            factors_weighted.append((4.0, f"+Grievous Anti-Heal (vs {enemy_healer_count})"))
+        elif "burst_exec" in tags:
+            matchup_delta += 2.0
+            factors_weighted.append((2.0, f"+Bursts Healers (vs {enemy_healer_count})"))
 
     matchup_delta = round(max(-4.0, min(7.0, matchup_delta)), 1)
 
@@ -658,7 +825,12 @@ def _score_augment_context(
         eff_tier = base_tier
         eff_grade = ""
     else:
-        eff_tier, eff_grade = _infer_effective_tier_and_grade(effective_score)
+        raw_eff_tier, _ = _infer_effective_tier_and_grade(effective_score)
+        if context_delta < 0:
+            eff_tier = max(base_tier, raw_eff_tier)
+        else:
+            eff_tier = min(base_tier, raw_eff_tier)
+        eff_grade = _TIER_TO_GRADE.get(eff_tier, "B") if eff_tier != base_tier else ""
 
     factors_weighted.sort(key=lambda pair: pair[0], reverse=True)
     top_tags = [lbl for _, lbl in factors_weighted[:3]]
@@ -695,6 +867,7 @@ def evaluate_augment_offer(
     enemy_ranged_count: int | None = 0,
     enemy_assassin_dive_count: int | None = 0,
     enemy_healer_count: int | None = 0,
+    champion_traits: list[str] | tuple[str, ...] | None = None,
 ) -> MayhemAugmentEvaluation:
     """Evaluate 1-3 offered ARAM: Mayhem augments and give an exact non-LLM pick + refresh plan."""
     # Preserve real 0..2 screen slot positions even when a slot is temporarily empty
@@ -729,13 +902,39 @@ def evaluate_augment_offer(
 
     player_level = int(player_level or 0)
     game_time_seconds = float(game_time_seconds or 0.0)
+    clean_picked = [str(p).strip() for p in (picked_augments or []) if str(p or "").strip()]
+    clean_items = [str(i).strip() for i in (items or []) if str(i or "").strip()]
+    clean_enemies = [str(e).strip() for e in (enemy_champions or []) if str(e or "").strip()]
+
+    raw_enemy_counts = (
+        enemy_tank_count,
+        enemy_ranged_count,
+        enemy_assassin_dive_count,
+        enemy_healer_count,
+    )
+    all_enemy_counts_unset = all(not c for c in raw_enemy_counts)
+    any_enemy_count_none = any(c is None for c in raw_enemy_counts)
+    if clean_enemies and (all_enemy_counts_unset or any_enemy_count_none):
+        derived_counts = count_enemy_comp_traits(clean_enemies, _get_default_ddragon())
+        if all_enemy_counts_unset:
+            enemy_tank_count = derived_counts["tank"]
+            enemy_ranged_count = derived_counts["ranged"]
+            enemy_assassin_dive_count = derived_counts["assassin_dive"]
+            enemy_healer_count = derived_counts["healer"]
+        else:
+            if enemy_tank_count is None:
+                enemy_tank_count = derived_counts["tank"]
+            if enemy_ranged_count is None:
+                enemy_ranged_count = derived_counts["ranged"]
+            if enemy_assassin_dive_count is None:
+                enemy_assassin_dive_count = derived_counts["assassin_dive"]
+            if enemy_healer_count is None:
+                enemy_healer_count = derived_counts["healer"]
+
     enemy_tank_count = int(enemy_tank_count or 0)
     enemy_ranged_count = int(enemy_ranged_count or 0)
     enemy_assassin_dive_count = int(enemy_assassin_dive_count or 0)
     enemy_healer_count = int(enemy_healer_count or 0)
-    clean_picked = [str(p).strip() for p in (picked_augments or []) if str(p or "").strip()]
-    clean_items = [str(i).strip() for i in (items or []) if str(i or "").strip()]
-    clean_enemies = [str(e).strip() for e in (enemy_champions or []) if str(e or "").strip()]
     has_context = bool(
         clean_picked
         or player_level > 0
@@ -748,6 +947,18 @@ def evaluate_augment_offer(
         or enemy_assassin_dive_count > 0
         or enemy_healer_count > 0
     )
+
+    champ_traits_set: frozenset[str] = frozenset()
+    champ_damage_type = ""
+    if has_context:
+        champ_info = _get_default_ddragon().get_by_name(champion_name) if champion_name else None
+        merged_traits: set[str] = {
+            str(t).strip().lower() for t in (champion_traits or ()) if str(t or "").strip()
+        }
+        if champ_info is not None:
+            merged_traits.update(t.lower() for t in champ_info.traits)
+            champ_damage_type = champ_info.damage_type
+        champ_traits_set = frozenset(merged_traits)
 
     # Match offered cards against catalog using O(1) cached index
     cat_index = _get_cached_catalog_index(catalog)
@@ -785,18 +996,22 @@ def evaluate_augment_offer(
     elif game_time_seconds > 0:
         mins = int(game_time_seconds // 60)
         context_summary.append(f"{mins}m Game")
+    arch_labels = {
+        "ap_caster": "AP Build",
+        "ad_crit": "Crit Carry",
+        "ad_onhit": "On-Hit DPS",
+        "ad_lethality": "Lethality Burst",
+        "tank_hp": "Tank Frontline",
+        "bruiser": "Bruiser",
+        "enchanter": "Enchanter",
+        "hybrid": "Hybrid Build",
+    }
     if build_archetype:
-        arch_labels = {
-            "ap_caster": "AP Build",
-            "ad_crit": "Crit Carry",
-            "ad_onhit": "On-Hit DPS",
-            "ad_lethality": "Lethality Burst",
-            "tank_hp": "Tank Frontline",
-            "bruiser": "Bruiser",
-            "enchanter": "Enchanter",
-            "hybrid": "Hybrid Build",
-        }
         context_summary.append(arch_labels.get(build_archetype, build_archetype.replace("_", " ").title()))
+    elif has_context:
+        inferred_arch = _infer_archetype_from_traits(champ_traits_set, champ_damage_type)
+        if inferred_arch:
+            context_summary.append(f"{arch_labels.get(inferred_arch, inferred_arch.replace('_', ' ').title())} Profile")
     if enemy_tank_count >= 2:
         context_summary.append(f"vs {enemy_tank_count} Tanks")
     if enemy_ranged_count >= 3:
@@ -892,6 +1107,8 @@ def evaluate_augment_offer(
                 enemy_healer_count=enemy_healer_count,
                 picked_tags_union=picked_tags_union,
                 picked_defense_count=picked_defense_count,
+                champion_traits=champ_traits_set,
+                champion_damage_type=champ_damage_type,
             )
             eff_grade = eff_grade_override or aug.grade
             sample_conf = _compute_sample_confidence(aug.popular, aug.tier)
@@ -1002,6 +1219,8 @@ def evaluate_augment_offer(
                     tier=a.tier,
                     grade=a.grade,
                     strength_score=a.strength_score,
+                    base_strength_score=round(a.strength_score, 1),
+                    context_delta=0.0,
                     percentile=a.percentile,
                     icon_url=a.icon_url,
                     description=_scrub_compliance_text(a.description),
@@ -1018,10 +1237,10 @@ def evaluate_augment_offer(
 
     # Evaluate remaining pool with identical contextual rules
     rarity_step_bonus = 7.0 if (command_line_headliner and refresh_target_rarity != active_rarity) else 0.0
-    remaining_scored: list[tuple[AramAugmentInfo, float, int]] = []
+    remaining_scored: list[tuple[AramAugmentInfo, float, int, str, float]] = []
     for rem_aug in remaining_pool:
         if has_context:
-            r_eff, _, _, _, _, _, r_tier, _, _ = _score_augment_context(
+            r_eff, r_ctx_delta, _, _, _, _, r_tier, r_grade_override, _ = _score_augment_context(
                 rem_aug.name,
                 rem_aug.description,
                 rem_aug.tier,
@@ -1040,28 +1259,41 @@ def evaluate_augment_offer(
                 enemy_healer_count=enemy_healer_count,
                 picked_tags_union=picked_tags_union,
                 picked_defense_count=picked_defense_count,
+                champion_traits=champ_traits_set,
+                champion_damage_type=champ_damage_type,
             )
-            remaining_scored.append((rem_aug, r_eff, r_tier))
+            r_grade = r_grade_override or rem_aug.grade
+            remaining_scored.append((rem_aug, r_eff, r_tier, r_grade, r_ctx_delta))
         else:
-            remaining_scored.append((rem_aug, rem_aug.strength_score, rem_aug.tier))
+            remaining_scored.append((rem_aug, rem_aug.strength_score, rem_aug.tier, rem_aug.grade, 0.0))
 
     better_remaining = [
         a
-        for a, r_score, r_tier in remaining_scored
-        if (r_score + rarity_step_bonus) > (best_score + 1.5)
-        or (r_tier < best_tier)
-        or (rarity_step_bonus > 0 and r_tier <= 1 and best_tier >= 1)
+        for a, r_score, r_tier, _, _ in remaining_scored
+        if (
+            min(99.5, r_score + rarity_step_bonus) > (best_score + 1.5)
+            or _adjusted_tier(r_score, r_tier, rarity_step_bonus) < best_tier
+        )
     ]
-    s_plus_remaining = [a for a, _, r_tier in remaining_scored if r_tier == 0]
-    s_or_better_remaining = [a for a, _, r_tier in remaining_scored if r_tier <= 1]
+    s_plus_remaining = [
+        a
+        for a, r_score, r_tier, _, _ in remaining_scored
+        if _adjusted_tier(r_score, r_tier, rarity_step_bonus) == 0
+    ]
+    s_or_better_remaining = [
+        a
+        for a, r_score, r_tier, _, _ in remaining_scored
+        if _adjusted_tier(r_score, r_tier, rarity_step_bonus) <= 1
+    ]
 
     available_refresh_slots = [o.slot_index for o in ranked if o.refresh_available]
     weak_refresh_slots = [o.slot_index for o in ranked[1:] if o.refresh_available]
 
     single_slot_upgrade_pct = _hypergeom_at_least_one(pool_remaining, len(better_remaining), 1)
-    remaining_effective_scores = [min(99.5, r_score + rarity_step_bonus) for _, r_score, _ in remaining_scored]
+    remaining_effective_scores = [min(99.5, r_score + rarity_step_bonus) for _, r_score, _, _, _ in remaining_scored]
 
     # Decide exact verdict & per-slot actions using ARAM: Mayhem per-slot refresh strategy
+    # Invariant: opt.slot_index in slots_to_refresh <=> opt.slot_action in ("FREE_ROLL", "REFRESH")
     slots_to_refresh: list[int] = []
     verdict: RefreshVerdict
     should_refresh: bool
@@ -1073,21 +1305,34 @@ def evaluate_augment_offer(
         for opt in ranked:
             opt.slot_action = "LOCK_IN" if opt.rank == 1 else "NO_REFRESH_LEFT"
     elif best_tier == 0:
-        verdict = "LOCK_IN"
-        should_refresh = False
-        slots_to_refresh = []
-        for opt in ranked:
-            if opt.rank == 1:
-                opt.slot_action = "LOCK_IN"
-            elif opt.tier == 0:
-                opt.slot_action = "KEEP_BACKUP"
-            elif opt.refresh_available and len(better_remaining) > 0 and best.pool_rank > 3:
-                opt.slot_action = "FREE_ROLL"
-            else:
-                opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
+        t0_free_slots = [o.slot_index for o in ranked[1:] if o.refresh_available and o.tier > 0]
+        t0_upgrade_prob = _hypergeom_at_least_one(pool_remaining, len(better_remaining), len(t0_free_slots))
+        t0_expected_gain = _expected_best_strength_gain(
+            best_score, remaining_effective_scores, len(t0_free_slots)
+        )
+        if t0_free_slots and len(better_remaining) > 0 and t0_upgrade_prob >= 10.0 and t0_expected_gain > 0.0:
+            verdict = "KEEP_OR_FREE_ROLL"
+            should_refresh = True
+            slots_to_refresh = sorted(t0_free_slots)
+            for opt in ranked:
+                if opt.rank == 1 or (opt.tier == 0 and opt.refresh_available):
+                    opt.slot_action = "KEEP_BACKUP"
+                elif opt.slot_index in slots_to_refresh:
+                    opt.slot_action = "FREE_ROLL"
+                else:
+                    opt.slot_action = "NO_REFRESH_LEFT"
+        else:
+            verdict = "LOCK_IN"
+            should_refresh = False
+            slots_to_refresh = []
+            for opt in ranked:
+                if opt.rank == 1:
+                    opt.slot_action = "LOCK_IN"
+                else:
+                    opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
     elif best_tier == 1:
-        s_plus_free_prob = _hypergeom_at_least_one(pool_remaining, len(better_remaining), len(weak_refresh_slots))
-        if weak_refresh_slots and len(better_remaining) > 0 and s_plus_free_prob >= 10.0:
+        s_plus_free_prob = _hypergeom_at_least_one(pool_remaining, len(s_plus_remaining), len(weak_refresh_slots))
+        if weak_refresh_slots and len(s_plus_remaining) > 0 and s_plus_free_prob >= 10.0:
             verdict = "KEEP_OR_FREE_ROLL"
             should_refresh = True
             slots_to_refresh = sorted(weak_refresh_slots)
@@ -1098,12 +1343,37 @@ def evaluate_augment_offer(
                     opt.slot_action = "FREE_ROLL"
                 else:
                     opt.slot_action = "NO_REFRESH_LEFT"
-        elif command_line_headliner and refresh_target_rarity != active_rarity and best.refresh_available:
-            verdict = "KEEP_OR_FREE_ROLL"
-            should_refresh = True
-            slots_to_refresh = sorted(available_refresh_slots)
-            for opt in ranked:
-                opt.slot_action = "KEEP_BACKUP" if opt.rank == 1 else ("FREE_ROLL" if opt.refresh_available else "NO_REFRESH_LEFT")
+        elif command_line_headliner and refresh_target_rarity != active_rarity and len(better_remaining) > 0:
+            headliner_draws = len(weak_refresh_slots) if weak_refresh_slots else 1
+            headliner_expected_gain = _expected_best_strength_gain(
+                best_score, remaining_effective_scores, headliner_draws
+            )
+            if weak_refresh_slots and headliner_expected_gain > 0.0:
+                verdict = "KEEP_OR_FREE_ROLL"
+                should_refresh = True
+                slots_to_refresh = sorted(weak_refresh_slots)
+                for opt in ranked:
+                    if opt.rank == 1:
+                        opt.slot_action = "KEEP_BACKUP"
+                    elif opt.slot_index in slots_to_refresh:
+                        opt.slot_action = "FREE_ROLL"
+                    else:
+                        opt.slot_action = "NO_REFRESH_LEFT"
+            elif best.refresh_available and headliner_expected_gain >= 2.0:
+                verdict = "REFRESH_ALL"
+                should_refresh = True
+                slots_to_refresh = [best.slot_index]
+                for opt in ranked:
+                    opt.slot_action = "REFRESH" if opt.slot_index == best.slot_index else "NO_REFRESH_LEFT"
+            else:
+                verdict = "LOCK_IN"
+                should_refresh = False
+                slots_to_refresh = []
+                for opt in ranked:
+                    if opt.rank == 1:
+                        opt.slot_action = "LOCK_IN"
+                    else:
+                        opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
         else:
             verdict = "LOCK_IN"
             should_refresh = False
@@ -1114,7 +1384,16 @@ def evaluate_augment_offer(
                 else:
                     opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
     elif best_tier == 2:
-        if weak_refresh_slots:
+        if len(better_remaining) == 0:
+            verdict = "LOCK_IN"
+            should_refresh = False
+            slots_to_refresh = []
+            for opt in ranked:
+                if opt.rank == 1:
+                    opt.slot_action = "LOCK_IN"
+                else:
+                    opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
+        elif weak_refresh_slots:
             verdict = "REFRESH_WEAK_SLOTS"
             should_refresh = True
             slots_to_refresh = sorted(weak_refresh_slots)
@@ -1126,7 +1405,7 @@ def evaluate_augment_offer(
                 else:
                     opt.slot_action = "NO_REFRESH_LEFT"
         else:
-            if single_slot_upgrade_pct >= 52.0 or (command_line_headliner and refresh_target_rarity != active_rarity):
+            if single_slot_upgrade_pct >= 52.0:
                 verdict = "REFRESH_ALL"
                 should_refresh = True
                 slots_to_refresh = [best.slot_index]
@@ -1139,23 +1418,31 @@ def evaluate_augment_offer(
                 for opt in ranked:
                     opt.slot_action = "LOCK_IN" if opt.rank == 1 else "NO_REFRESH_LEFT"
     else:
-        if len(better_remaining) == 0 and not (command_line_headliner and refresh_target_rarity != active_rarity):
+        if len(better_remaining) == 0:
             verdict = "LOCK_IN"
             should_refresh = False
             slots_to_refresh = []
             for opt in ranked:
-                opt.slot_action = "LOCK_IN" if opt.rank == 1 else "NO_REFRESH_LEFT"
+                if opt.rank == 1:
+                    opt.slot_action = "LOCK_IN"
+                else:
+                    opt.slot_action = "KEEP_BACKUP" if opt.refresh_available else "NO_REFRESH_LEFT"
         else:
             verdict = "REFRESH_ALL"
             should_refresh = True
-            slots_to_refresh = [o.slot_index for o in reversed(ranked) if o.refresh_available]
-            for opt in ranked:
-                if not opt.refresh_available:
-                    opt.slot_action = "NO_REFRESH_LEFT"
-                elif opt.rank == 1 and len(slots_to_refresh) > 1:
-                    opt.slot_action = "KEEP_BACKUP"
-                else:
-                    opt.slot_action = "REFRESH"
+            if weak_refresh_slots:
+                slots_to_refresh = [o.slot_index for o in reversed(ranked[1:]) if o.refresh_available]
+                for opt in ranked:
+                    if not opt.refresh_available:
+                        opt.slot_action = "NO_REFRESH_LEFT"
+                    elif opt.rank == 1:
+                        opt.slot_action = "KEEP_BACKUP"
+                    else:
+                        opt.slot_action = "REFRESH"
+            else:
+                slots_to_refresh = [best.slot_index]
+                for opt in ranked:
+                    opt.slot_action = "REFRESH" if opt.slot_index == best.slot_index else "NO_REFRESH_LEFT"
 
     eval_draws = len(slots_to_refresh) if slots_to_refresh else len(weak_refresh_slots or available_refresh_slots)
     upgrade_prob_pct = _hypergeom_at_least_one(pool_remaining, len(better_remaining), eval_draws) if eval_draws > 0 else 0.0
@@ -1205,22 +1492,19 @@ def evaluate_augment_offer(
 
     if verdict == "LOCK_IN":
         headline = f"LOCK IN {best.name} ({best.grade})"
-        if best_tier == 0 and any(o.slot_action == "FREE_ROLL" for o in ranked):
-            free_slots = ", ".join(f"Slot {o.slot_index + 1}" for o in ranked if o.slot_action == "FREE_ROLL")
-            detail = (
-                f"{best.name} is an OP.GG S+ carry augment for {champion_name} (#{best.pool_rank}/{best.pool_total} {rarity_label}). "
-                f"Pick it now — or optionally free-roll {free_slots} ({s_plus_hit_pct:.0f}% S+ chance) without risking {best.name}."
-            )
-        else:
-            detail = (
-                f"{best.name} ranks OP.GG {best.grade} ({best.strength_band}, {best_score:.0f}/100 in {rarity_label}) "
-                f"for {champion_name}. No refresh needed."
-            )
+        detail = (
+            f"{best.name} ranks OP.GG {best.grade} ({best.strength_band}, {best_score:.0f}/100 in {rarity_label}) "
+            f"for {champion_name}. No refresh needed."
+        )
     elif verdict == "KEEP_OR_FREE_ROLL":
         headline = f"HOLD {best.name} ({best.grade}) · FREE-ROLL {slot_labels}"
+        if best_tier == 0:
+            odds_clause = f"for a {upgrade_prob_pct:.0f}% chance to upgrade past {best.name}."
+        else:
+            odds_clause = f"for a {upgrade_prob_pct:.0f}% chance to upgrade ({s_plus_hit_pct:.0f}% to hit S+)."
         detail = (
             f"{best.name} is a strong OP.GG {best.grade} pick ({best_score:.0f}/100). Keep Slot {best.slot_index + 1} untouched and spend your "
-            f"per-slot refresh on {slot_labels} for a {upgrade_prob_pct:.0f}% chance to upgrade ({s_plus_hit_pct:.0f}% to hit S+)."
+            f"per-slot refresh on {slot_labels} {odds_clause}"
         )
     elif verdict == "REFRESH_WEAK_SLOTS":
         headline = f"REFRESH {slot_labels} · HOLD {best.name} ({best.grade}) AS BACKUP"
@@ -1258,25 +1542,27 @@ def evaluate_augment_offer(
     if context_summary:
         refresh_factors.append("Live factors: " + " · ".join(context_summary))
 
-    # Top chase targets remaining in the refresh pool (contextually sorted when context active)
+    # Top chase targets remaining in the refresh pool (contextually sorted & scored when context active)
     remaining_sorted = sorted(
         remaining_scored,
         key=lambda item: (item[2], -item[1], -item[0].popular),
     )
-    chase_candidates = [a for a, _, rt in remaining_sorted if rt <= 1] or [a for a, _, _ in remaining_sorted]
+    chase_candidates = [item for item in remaining_sorted if item[2] <= 1] or remaining_sorted
     top_chase = [
         ChaseTargetAugment(
             id=a.id,
             name=a.name,
             rarity=a.rarity,
-            tier=a.tier,
-            grade=a.grade,
-            strength_score=a.strength_score,
+            tier=r_tier,
+            grade=r_grade,
+            strength_score=round(r_eff, 1),
+            base_strength_score=round(a.strength_score, 1),
+            context_delta=r_ctx_delta,
             percentile=a.percentile,
             icon_url=a.icon_url,
             description=_scrub_compliance_text(a.description),
         )
-        for a in chase_candidates[:5]
+        for a, r_eff, r_tier, r_grade, r_ctx_delta in chase_candidates[:5]
     ]
 
     return MayhemAugmentEvaluation(

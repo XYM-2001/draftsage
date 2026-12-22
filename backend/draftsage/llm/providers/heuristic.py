@@ -247,6 +247,28 @@ _GANK_SETUP_LANERS: set[str] = {
 }
 
 
+_RED_FLAG_TAG_PRIORITY: dict[str, int] = {
+    "WARN_4AP": 0,
+    "WARN_4AD": 1,
+    "NO_PEEL_DIVE": 2,
+    "BLIND_RISK": 3,
+    "WEAK_DUO": 4,
+    "COLD_FORM": 5,
+}
+
+
+def prioritize_fit_tags(tags: list[str]) -> list[str]:
+    """Keep critical red-flag warning tags first so downstream slicing never drops them."""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for t in tags:
+        if t and t not in seen:
+            seen.add(t)
+            unique.append(t)
+    unique.sort(key=lambda t: _RED_FLAG_TAG_PRIORITY.get(t, 100))
+    return unique
+
+
 class StatisticalFallbackProvider(LLMProvider):
     provider_id = "statistical_fallback"
     display_name = "Statistical Draft Engine (Zero-Token Fallback)"
@@ -254,6 +276,30 @@ class StatisticalFallbackProvider(LLMProvider):
         "Always available locally with 0 AI tokens — ranks all candidates by holistic 5-pillar scoring: "
         "team comp & AD/AP damage balance, direct/2v2/team counters, Bot/Sup duo synergy, OP.GG win rate, and comfort."
     )
+
+    @staticmethod
+    def _calibrate_confidence(
+        score: float,
+        *,
+        mode: str = "pick",
+        rank: int = 1,
+        top_score: float | None = None,
+    ) -> int:
+        """Map raw composite score onto a smooth, differentiated [58, 96] confidence curve."""
+        s = StatisticalFallbackProvider._finite_float(score, 50.0)
+        if mode == "ban":
+            z = max(-60.0, min(60.0, -(s - 65.0) / 22.0))
+            raw_conf = 56.0 + 38.0 / (1.0 + math.exp(z))
+        else:
+            z = max(-60.0, min(60.0, -(s - 90.0) / 26.0))
+            raw_conf = 56.0 + 38.0 / (1.0 + math.exp(z))
+            if top_score is not None:
+                top_s = StatisticalFallbackProvider._finite_float(top_score, s)
+                gap = max(0.0, top_s - s)
+                raw_conf -= min(10.0, gap * 0.25)
+                if rank > 1 and gap > 0.0:
+                    raw_conf = min(raw_conf, 95.0 - min(4.0, (rank - 1) * 1.0))
+        return int(max(58, min(96, round(raw_conf))))
 
     async def check_availability(self) -> tuple[bool, str]:
         return (True, "Always ready (0 tokens, holistic multi-factor full-draft & ARAM/Mayhem scoring).")
@@ -305,15 +351,23 @@ class StatisticalFallbackProvider(LLMProvider):
 
         threat_scores: dict[str, dict[str, Any]] = {}
         meta_by_low: dict[str, dict[str, Any]] = {}
+        lane_meta_low: set[str] = set()
         for st in meta_stats:
             cname = str(st.get("champion_name", "")).lower()
-            if cname and cname not in meta_by_low:
-                meta_by_low[cname] = st
+            if cname:
+                lane_meta_low.add(cname)
+                if cname not in meta_by_low:
+                    meta_by_low[cname] = st
         for r_stats in all_roles_meta.values():
             for st in r_stats:
                 cname = str(st.get("champion_name", "")).lower()
                 if cname and cname not in meta_by_low:
                     meta_by_low[cname] = st
+        ally_roles_map: dict[str, str] = {
+            str(v).lower(): str(k).upper()
+            for k, v in (context.get("ally_roles") or {}).items()
+            if v
+        }
 
         def _add_tag(entry: dict[str, Any], tag_name: str) -> None:
             if tag_name not in entry["fit_tags"]:
@@ -328,8 +382,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 "win_rate": round(fallback_wr, 1),
                 "win_rate_rank": 0,
                 "tier": 2,
-                "ban_rate": 10.0,
-                "pick_rate": 6.5,
+                "ban_rate": 1.5,
+                "pick_rate": 1.5,
             }
 
         def _ensure_entry(stat: dict[str, Any], same_role: bool) -> dict[str, Any]:
@@ -381,6 +435,8 @@ class StatisticalFallbackProvider(LLMProvider):
                     "hover_bonus": 0.0,
                     "ally_shield_bonus": 0.0,
                     "ally_shield_seen": set(),
+                    "synergy_denial_bonus": 0.0,
+                    "synergy_denial_seen": set(),
                     "counters_hover_seen": False,
                     "delta": 0.0,
                     "presence": round(presence, 1),
@@ -463,12 +519,20 @@ class StatisticalFallbackProvider(LLMProvider):
                             _add_tag(entry, "ALLY_SHIELD")
                 if enemy_champs_low:
                     for syn in stat.get("synergies", []):
-                        if str(syn.get("ally", "")).lower() in enemy_champs_low:
+                        syn_ally = str(syn.get("ally", "") or "")
+                        syn_ally_low = syn_ally.lower()
+                        if syn_ally_low in enemy_champs_low:
                             entry = _ensure_entry(stat, same_role=same_role)
+                            if syn_ally_low in entry["synergy_denial_seen"]:
+                                continue
+                            entry["synergy_denial_seen"].add(syn_ally_low)
                             s_delta = abs(float(syn.get("synergy_delta", 2.0)))
-                            entry["score"] += s_delta * 4.8
+                            add_pts = min(18.0 - entry["synergy_denial_bonus"], s_delta * 4.8)
+                            if add_pts > 0:
+                                entry["score"] += add_pts
+                                entry["synergy_denial_bonus"] += add_pts
                             entry["synergy_denial"].append(
-                                f"Denies {syn['ally']}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
+                                f"Denies {syn_ally}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
                             )
                             _add_tag(entry, "COMBO_DENY")
 
@@ -478,6 +542,7 @@ class StatisticalFallbackProvider(LLMProvider):
             ally_n_low = str(ally_name or "").lower()
             if not ally_n_low or ally_n_low == self_intent_low:
                 continue
+            ally_role = ally_roles_map.get(ally_n_low, "")
             for w in w_list or []:
                 opp = str(w.get("opponent", "") or "")
                 opp_low = opp.lower()
@@ -489,7 +554,14 @@ class StatisticalFallbackProvider(LLMProvider):
                 opp_stat = _find_meta_stat(opp_low, 100.0 - ally_wr)
                 if opp_stat.get("champion_name", "").lower() == opp_low:
                     opp_stat = {**opp_stat, "champion_name": opp}
-                entry = _ensure_entry(opp_stat, same_role=True)
+                opp_role = str(opp_stat.get("role") or "").upper()
+                if ally_role:
+                    is_same_role = ally_role == role
+                elif opp_role:
+                    is_same_role = opp_role == role
+                else:
+                    is_same_role = opp_low in lane_meta_low
+                entry = _ensure_entry(opp_stat, same_role=is_same_role)
                 if ally_n_low in entry["ally_shield_seen"]:
                     continue
                 entry["ally_shield_seen"].add(ally_n_low)
@@ -522,16 +594,18 @@ class StatisticalFallbackProvider(LLMProvider):
 
         ban_anti_ad = pure_ad_c >= 3 or (ad_c >= 2 and ap_c == 0)
         ban_anti_ap = pure_ap_c >= 3 or (ap_c >= 2 and ad_c == 0)
+        min_comp_ban_pr = max(min_pick_rate, 2.0)
         if ban_anti_ad or ban_anti_ap or (has_immobile_ally_carry and not ally_has_peel):
             for entry in threat_scores.values():
                 cname_low = entry["stat"]["champion_name"].lower()
                 c_traits = set(champ_traits.get(cname_low, {}).get("traits", []))
-                pr = float(entry["stat"].get("pick_rate", 5.0))
-                if ban_anti_ad and "anti_ad" in c_traits:
+                raw_pr = entry["stat"].get("pick_rate")
+                pr = 5.0 if raw_pr is None else float(raw_pr)
+                if ban_anti_ad and "anti_ad" in c_traits and pr >= min_comp_ban_pr:
                     entry["score"] += 11.5
                     entry["comp_denial"].append("Hard-punishes your AD-heavy draft with armor stacking")
                     _add_tag(entry, "COMP_PUNISHER")
-                elif ban_anti_ap and "anti_ap" in c_traits:
+                elif ban_anti_ap and "anti_ap" in c_traits and pr >= min_comp_ban_pr:
                     entry["score"] += 10.5
                     entry["comp_denial"].append("Hard-punishes your AP-heavy draft with MR scaling")
                     _add_tag(entry, "COMP_PUNISHER")
@@ -679,7 +753,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"and {stat.get('pick_rate', 8.0)}% pick rate."
                 )
 
-            conf = int(max(64, min(97, round(54 + item["score"] * 0.42))))
+            conf = self._calibrate_confidence(item["score"], mode="ban", rank=idx)
             protected_names = list(
                 dict.fromkeys(([self_intent] if self_intent else []) + ally_all + comfort_pool)
             )[:3]
@@ -865,6 +939,7 @@ class StatisticalFallbackProvider(LLMProvider):
         ally_arch = str(context.get("ally_comp_archetype") or comp_needs.get("comp_archetype") or "")
         enemy_arch = str(context.get("enemy_comp_archetype") or enemy_comp.get("comp_archetype") or "")
         enemy_melee = int(enemy_comp.get("melee_count", 0) or 0)
+        enemy_ranged = int(enemy_comp.get("range_count", 0) or 0)
         channel_threat_names = [str(e) for e in enemy_champs if e.lower() in _CHANNEL_RESET_THREATS]
         channel_reset_cnt = len(channel_threat_names)
         high_dash_cnt = sum(1 for e in enemy_champs_low if e in _HIGH_MOBILITY_DASH_THREATS)
@@ -996,10 +1071,12 @@ class StatisticalFallbackProvider(LLMProvider):
             # Evaluate LIVE enemy OP.GG matchup tables FIRST so fresh 35-60+ matchup data beats stale snapshots!
             counter_delta = 0.0
             weighted_counter_pts = 0.0
+            matched_enemy_weight = 0.0
             counter_notes: list[str] = []
             vs_pos_entries: list[tuple[int, float, str]] = []
             vs_neg_entries: list[tuple[int, float, str]] = []
             seen_enemy_edges: set[str] = set()
+            seen_pred_edges: set[str] = set()
 
             for enemy_name, e_low, w in enemy_weak_by_cand.get(low, ()):
                 if e_low in seen_enemy_edges:
@@ -1013,6 +1090,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 w_mult, w_label, prio = _enemy_weight(e_low)
                 counter_delta += d
                 weighted_counter_pts += d * w_mult
+                matched_enemy_weight += 1.0
                 seen_enemy_edges.add(e_low)
                 lbl = f" ({w_label})" if w_label else ""
                 counter_notes.append(
@@ -1032,6 +1110,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 w_mult, w_label, prio = _enemy_weight(e_low)
                 counter_delta += d
                 weighted_counter_pts += d * w_mult
+                matched_enemy_weight += 1.0
                 seen_enemy_edges.add(e_low)
                 lbl = f" ({w_label})" if w_label else ""
                 counter_notes.append(
@@ -1052,6 +1131,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     w_mult, w_label, prio = _enemy_weight(opp_low)
                     counter_delta += d
                     weighted_counter_pts += d * w_mult
+                    matched_enemy_weight += 1.0
                     lbl = f" ({w_label})" if w_label else ""
                     counter_notes.append(
                         f"Counters {edge['opponent']}{lbl} ({cand_wr:.1f}% WR, +{d:.1f}%)"
@@ -1069,6 +1149,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     w_mult, w_label, prio = _enemy_weight(opp_low)
                     counter_delta += d
                     weighted_counter_pts += d * w_mult
+                    matched_enemy_weight += 1.0
                     lbl = f" ({w_label})" if w_label else ""
                     counter_notes.append(
                         f"Caution vs {edge['opponent']}{lbl} ({cand_wr:.1f}% WR, {d:.1f}%)"
@@ -1077,7 +1158,6 @@ class StatisticalFallbackProvider(LLMProvider):
 
             # 1B. Counter evaluation vs PREDICTED (guessed) enemy lane opponent when unrevealed
             if not direct_enemy_low and predicted_weights:
-                seen_pred_edges: set[str] = set()
                 for pname, p_low, w in pred_weak_by_cand.get(low, ()):
                     if p_low in seen_pred_edges or p_low in seen_enemy_edges:
                         continue
@@ -1090,6 +1170,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
                     counter_delta += round(d * pw, 2)
                     weighted_counter_pts += d * pw
+                    matched_enemy_weight += pw
                     seen_pred_edges.add(p_low)
                     counter_notes.append(
                         f"Counters guessed enemy {role} {pname} ({cand_wr:.1f}% WR, +{d:.1f}%)"
@@ -1108,6 +1189,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
                     counter_delta += round(d * pw, 2)
                     weighted_counter_pts += d * pw
+                    matched_enemy_weight += pw
                     seen_pred_edges.add(p_low)
                     counter_notes.append(
                         f"Risk vs guessed enemy {role} {pname} ({cand_wr:.1f}% WR, {d:.1f}%)"
@@ -1124,6 +1206,7 @@ class StatisticalFallbackProvider(LLMProvider):
                         d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
                         counter_delta += round(d * pw, 2)
                         weighted_counter_pts += d * pw
+                        matched_enemy_weight += pw
                         counter_notes.append(
                             f"Counters guessed enemy {role} {edge['opponent']} ({cand_wr:.1f}% WR, +{d:.1f}%)"
                         )
@@ -1139,11 +1222,18 @@ class StatisticalFallbackProvider(LLMProvider):
                         d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
                         counter_delta += round(d * pw, 2)
                         weighted_counter_pts += d * pw
+                        matched_enemy_weight += pw
                         counter_notes.append(
                             f"Risk vs guessed enemy {role} {edge['opponent']} ({cand_wr:.1f}% WR, {d:.1f}%)"
                         )
                         vs_neg_entries.append((2, abs(d * pw), f"~{edge['opponent']}({cand_wr:.0f}%)"))
 
+            matchup_delta_mean = (
+                round(counter_delta / matched_enemy_weight, 1)
+                if matched_enemy_weight > 0.0
+                else 0.0
+            )
+            matched_enemy_count = len(seen_enemy_edges) + len(seen_pred_edges)
             # Shrink tiny-pickrate off-meta cheese counters (e.g., 0.2% PR Vel'Koz Bot)
             weighted_counter_pts *= counter_conf_mult
 
@@ -1282,6 +1372,33 @@ class StatisticalFallbackProvider(LLMProvider):
             bot_2v2_bonus = 0.0
             comp_reasons: list[str] = []
             comp_penalty_warn = ""
+            anti_dive_bucket = 0.0
+            anti_ad_bucket = 0.0
+            wombo_bucket = 0.0
+
+            def _take_anti_ad(pts: float) -> float:
+                nonlocal anti_ad_bucket
+                delta = min(15.0 - anti_ad_bucket, pts)
+                if delta > 0.0:
+                    anti_ad_bucket += delta
+                    return delta
+                return 0.0
+
+            def _take_anti_dive(pts: float) -> float:
+                nonlocal anti_dive_bucket
+                delta = min(12.0 - anti_dive_bucket, pts)
+                if delta > 0.0:
+                    anti_dive_bucket += delta
+                    return delta
+                return 0.0
+
+            def _take_wombo(pts: float) -> float:
+                nonlocal wombo_bucket
+                delta = min(12.0 - wombo_bucket, pts)
+                if delta > 0.0:
+                    wombo_bucket += delta
+                    return delta
+                return 0.0
 
             # 3A. Damage Profile Balance (HARD draft lever — never stack 4+ AP or 4+ AD!)
             if needed_dmg == "AD":
@@ -1414,12 +1531,12 @@ class StatisticalFallbackProvider(LLMProvider):
             # 3C. Enemy Comp Threat Counters (Full Enemy 5-Man Read)
             if "Heavy AD" in enemy_threats:
                 if "anti_ad" in traits:
-                    comp_bonus += 13.0
+                    comp_bonus += _take_anti_ad(13.0)
                     _add_fit_tag("ANTI_AD")
                     counter_notes.append("Hard-counters enemy Heavy AD comp with armor scaling")
                     comp_reasons.append("hard-counters enemy Heavy AD")
                 elif "tank" in traits and role in {"TOP", "JUNGLE", "UTILITY"}:
-                    comp_bonus += 9.0
+                    comp_bonus += _take_anti_ad(9.0)
                     _add_fit_tag("ANTI_AD")
                     counter_notes.append("Punishes enemy Heavy AD comp with armor itemization")
             if "Heavy AP" in enemy_threats and "anti_ap" in traits:
@@ -1449,7 +1566,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     counter_notes.append("Caution: reload-gated DPS struggles to shred Multi-Tank frontline")
             if has_dive_or_assassin:
                 if traits.intersection({"anti_dash", "anti_dive", "anti_assassin", "peel"}):
-                    comp_bonus += 10.5
+                    comp_bonus += _take_anti_dive(10.5)
                     _add_fit_tag("ANTI_DIVE")
                     counter_notes.append("Shuts down enemy dive/assassin threats across all lanes")
                     comp_reasons.append("shuts down enemy dive/assassins")
@@ -1462,7 +1579,7 @@ class StatisticalFallbackProvider(LLMProvider):
                                 "Comp risk: immobile carry with 0 allied peel/frontline into enemy dive"
                             )
                         elif traits.intersection({"anti_dive", "mobility"}):
-                            comp_bonus += 9.0
+                            comp_bonus += _take_anti_dive(9.0)
                             _add_fit_tag("ANTI_DIVE")
                             synergy_notes.append("Self-peel/mobility survives enemy dive without heavy peel")
                         elif "marksman" in traits:
@@ -1502,7 +1619,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 elif role == "BOTTOM" and "immobile" in traits and not traits.intersection({"anti_cc", "mobility"}) and not ally_partner_traits.intersection({"anti_cc", "peel"}):
                     comp_bonus -= 3.5
             if "Heavy AA" in enemy_threats and (low in _ANTI_AA_CHAMPS or "anti_ad" in traits):
-                comp_bonus += 6.5
+                comp_bonus += _take_anti_ad(6.5)
                 _add_fit_tag("ANTI_AD")
                 counter_notes.append("Disrupts enemy auto-attackers with attack-speed slow / dodge / armor")
             if has_enemy_sylas and low in _SYLAS_PRIME_ULTS:
@@ -1555,7 +1672,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 comp_bonus += 8.0
                 synergy_notes.append("Peels & amplifies your allied hypercarry in teamfights")
             if has_ally_yasuo and "knockup" in traits:
-                comp_bonus += 9.0
+                comp_bonus += _take_wombo(9.0)
                 _add_fit_tag("YASUO_WOMBO")
                 synergy_notes.append("Reliable knockup enables allied Yasuo Last Breath wombo")
             if needs_waveclear and "waveclear" in traits:
@@ -1583,11 +1700,11 @@ class StatisticalFallbackProvider(LLMProvider):
             if has_ally_orianna and (
                 low in _ORIANNA_BALL_DELIVERY or (traits.intersection({"diver", "engage"}) and "mobility" in traits)
             ):
-                comp_bonus += 6.5
+                comp_bonus += _take_wombo(6.5)
                 _add_fit_tag("WOMBO")
                 synergy_notes.append("High-reliability Ball delivery target for allied Orianna Shockwave")
             elif low == "orianna" and any(a in _ORIANNA_BALL_DELIVERY for a in ally_names_low):
-                comp_bonus += 6.5
+                comp_bonus += _take_wombo(6.5)
                 _add_fit_tag("WOMBO")
                 synergy_notes.append("Allied dive/engage reliably delivers Command: Shockwave")
 
@@ -1669,7 +1786,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     pts = 4.0 if high_dash_cnt >= 3 else 3.0
                 else:
                     pts = 6.5 if high_dash_cnt >= 3 else 4.5
-                mech_bonus += pts
+                mech_bonus += _take_anti_dive(pts)
                 _add_fit_tag("ANTI_DIVE")
                 counter_notes.append(f"Anti-mobility lockdown neutralizes {high_dash_cnt} high-dash enemies")
                 comp_reasons.append("locks down high-mobility dashes")
@@ -1688,7 +1805,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 )
                 comp_reasons.append("punishes heavy melee clump")
             if (stealth_cnt >= 2 or (stealth_cnt >= 1 and allies_hypercarries >= 1)) and low in _ANTI_STEALTH_PEEL_CHAMPS:
-                mech_bonus += 5.0
+                mech_bonus += _take_anti_dive(5.0)
                 _add_fit_tag("ANTI_DIVE")
                 counter_notes.append("Anti-stealth reveal/instant peel guards carries vs flankers")
             if "Splitpush Threat" in enemy_threats or has_enemy_splitpusher:
@@ -1706,7 +1823,7 @@ class StatisticalFallbackProvider(LLMProvider):
             arch_bonus = 0.0
             if ally_arch == "Teamfight / Wombo":
                 if traits.intersection({"engage", "teamfight", "knockup"}):
-                    arch_bonus += 5.5
+                    arch_bonus += _take_wombo(5.5)
                     _add_fit_tag("WINCON_FIT")
                     synergy_notes.append("Amplifies allied Teamfight / Wombo win condition")
                 elif "splitpush" in traits and not traits.intersection({"teamfight", "engage"}):
@@ -1751,7 +1868,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 _add_fit_tag("COMP_CTR")
                 counter_notes.append("Closes gap or sustains against enemy Poke / Siege")
             elif enemy_arch == "Pick / Dive" and traits.intersection({"peel", "anti_dive", "tank", "frontline"}):
-                arch_bonus += 3.5
+                arch_bonus += _take_anti_dive(3.5)
                 _add_fit_tag("COMP_CTR")
                 counter_notes.append("Stabilizes teamfights against enemy Pick / Dive execution")
             elif enemy_arch == "Splitpush" and (low in _SIDELANE_SPLIT_MATCHERS or "engage" in traits):
@@ -1759,6 +1876,18 @@ class StatisticalFallbackProvider(LLMProvider):
                 _add_fit_tag("COMP_CTR")
                 counter_notes.append("Neutralizes enemy Splitpush sidelane map pressure")
             comp_bonus += max(-6.0, min(11.0, arch_bonus))
+
+            # Melee-vs-4+-ranged kiting penalty for immobile bruisers/juggernauts lacking gap-close/hard-engage
+            if (
+                enemy_ranged >= 4
+                and traits.intersection({"bruiser", "juggernaut"})
+                and not traits.intersection({"mobility", "engage", "diver", "global"})
+                and low not in {"urgot", "swain", "jax"}
+            ):
+                comp_bonus -= 4.5
+                counter_notes.append(
+                    f"Caution: immobile melee bruiser easily kited by {enemy_ranged} ranged enemies"
+                )
 
             # Solo-Lane Gank Safety (TOP/MID) & Jungle Gank-Setup Synergy
             gank_warn = False
@@ -1905,7 +2034,7 @@ class StatisticalFallbackProvider(LLMProvider):
             # Assign primary strategic archetype tag (Comp Fix -> Counter -> Top Win Rate -> Synergy -> Comfort)
             if comp_bonus >= 15.0:
                 tag = "Comp Fix"
-            elif counter_delta >= 2.0 and meta_wr >= 50.5 and comp_bonus >= -5.0:
+            elif weighted_counter_pts >= 2.0 and not is_low_sample and meta_wr >= 50.5 and comp_bonus >= -5.0:
                 tag = "Hard Counter"
             elif wr_rank in {1, 2, 3} and meta_wr >= 52.3 and comp_bonus >= -5.0:
                 tag = "Top Win Rate"
@@ -1919,7 +2048,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 tag = "Comfort + Meta"
             elif weighted_synergy_pts >= 2.5 or comp_bonus >= 8.0:
                 tag = "Team Synergy"
-            elif counter_delta >= 1.2 and comp_bonus >= -5.0:
+            elif weighted_counter_pts >= 1.5 and not is_low_sample and comp_bonus >= -5.0:
                 tag = "Hard Counter"
             elif (
                 comfort_score >= 3.5
@@ -1951,7 +2080,10 @@ class StatisticalFallbackProvider(LLMProvider):
                     "comp_reasons": comp_reasons,
                     "comp_penalty_warn": comp_penalty_warn,
                     "counter_delta": round(counter_delta, 1),
+                    "matchup_delta_mean": matchup_delta_mean,
+                    "matched_enemy_count": matched_enemy_count,
                     "weighted_counter_pts": round(weighted_counter_pts, 2),
+                    "is_low_sample": is_low_sample,
                     "synergy_delta": round(synergy_delta, 1),
                     "weighted_synergy_pts": round(weighted_synergy_pts, 2),
                     "personal_wr": personal_wr,
@@ -1973,7 +2105,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     "vs_neg": [x[2] for x in vs_neg_entries[:2]],
                     "syn_pos": [x[2] for x in syn_pos_entries[:2]],
                     "syn_neg": [x[2] for x in syn_neg_entries[:2]],
-                    "fit_tags": fit_tags[:3],
+                    "fit_tags": prioritize_fit_tags(fit_tags)[:3],
                     "traits": traits,
                     "gank_warn": gank_warn,
                     "sylas_warn": bool(has_enemy_sylas and low in _SYLAS_PRIME_ULTS),
@@ -2011,7 +2143,10 @@ class StatisticalFallbackProvider(LLMProvider):
                             "comp_reasons": [],
                             "comp_penalty_warn": "",
                             "counter_delta": 0.0,
+                            "matchup_delta_mean": 0.0,
+                            "matched_enemy_count": 0,
                             "weighted_counter_pts": 0.0,
+                            "is_low_sample": False,
                             "synergy_delta": 0.0,
                             "weighted_synergy_pts": 0.0,
                             "personal_wr": None,
@@ -2517,6 +2652,8 @@ class StatisticalFallbackProvider(LLMProvider):
         item: dict[str, Any],
         rank: int,
         context: dict[str, Any],
+        *,
+        top_score: float | None = None,
     ) -> ChampionRecommendation:
         """Build a standardized ChampionRecommendation card from a scored pick dict."""
         role = str(context.get("role", "MIDDLE") or "MIDDLE").upper()
@@ -2533,6 +2670,7 @@ class StatisticalFallbackProvider(LLMProvider):
             enemy_threats.intersection({"Heavy Dive/Mobility", "Assassin Threat", "Double Assassin"})
         )
 
+        m_delta = float(item.get("matchup_delta_mean", item["counter_delta"]))
         parts: list[str] = []
         wr_label = f"{item['meta_wr']:.1f}% OP.GG {role} WR" + (
             f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
@@ -2540,13 +2678,13 @@ class StatisticalFallbackProvider(LLMProvider):
         parts.append(wr_label)
         if item["comp_reasons"]:
             parts.append(item["comp_reasons"][0])
-        if item["counter_delta"] > 0:
+        if m_delta > 0:
             if direct_enemy_opp and direct_enemy_status == "predicted":
-                parts.append(f"+{item['counter_delta']}% counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
+                parts.append(f"+{m_delta}% avg counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
             elif direct_enemy_opp:
-                parts.append(f"+{item['counter_delta']}% counter edge vs {direct_enemy_opp} & enemy team")
+                parts.append(f"+{m_delta}% avg counter edge vs {direct_enemy_opp} & enemy team")
             else:
-                parts.append(f"+{item['counter_delta']}% aggregate counter edge vs enemy picks")
+                parts.append(f"+{m_delta}% avg counter edge vs enemy picks")
         if item["synergy_delta"] > 0:
             if ally_lane_partner and is_bot_duo:
                 parts.append(f"+{item['synergy_delta']}% duo/team synergy with {ally_lane_partner} & squad")
@@ -2605,11 +2743,16 @@ class StatisticalFallbackProvider(LLMProvider):
             rank=rank,
             champion_name=item["name"],
             tag=item["tag"],
-            confidence_score=int(max(62, min(98, round(item["score"])))),
+            confidence_score=StatisticalFallbackProvider._calibrate_confidence(
+                item["score"],
+                mode="pick",
+                rank=rank,
+                top_score=top_score,
+            ),
             meta_win_rate=item["meta_wr"],
             win_rate_rank=item["wr_rank"],
             opgg_tier=item["tier"],
-            matchup_delta=item["counter_delta"],
+            matchup_delta=m_delta,
             personal_win_rate=item["personal_wr"],
             personal_games=item["personal_games"],
             mastery_points=item["mastery_pts"],
@@ -2690,7 +2833,11 @@ class StatisticalFallbackProvider(LLMProvider):
                     pick_item["tag"] = "Top Win Rate"
                 elif pick_item["synergy_delta"] >= 1.5 and "Team Synergy" not in used_tags:
                     pick_item["tag"] = "Team Synergy"
-                elif pick_item["counter_delta"] >= 1.2 and "Hard Counter" not in used_tags:
+                elif (
+                    float(pick_item.get("weighted_counter_pts", 0.0) or 0.0) >= 1.5
+                    and not pick_item.get("is_low_sample")
+                    and "Hard Counter" not in used_tags
+                ):
                     pick_item["tag"] = "Hard Counter"
                 elif (
                     (pick_item.get("is_hot_streak") or pick_item.get("is_proven_main"))
@@ -2705,8 +2852,9 @@ class StatisticalFallbackProvider(LLMProvider):
             used_tags.add(pick_item["tag"])
             remaining = [c for c in remaining if c is not orig_item]
 
+        top_score = float(chosen[0]["score"]) if chosen else None
         recs = [
-            self.build_pick_recommendation(item, rank=idx, context=context)
+            self.build_pick_recommendation(item, rank=idx, context=context, top_score=top_score)
             for idx, item in enumerate(chosen[:4], start=1)
         ]
 
@@ -2745,19 +2893,18 @@ class StatisticalFallbackProvider(LLMProvider):
             recommendations=recs,
         )
 
-    def _recommend_aram_picks(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+    @classmethod
+    def score_aram_candidates(cls, context: dict[str, Any]) -> list[dict[str, Any]]:
         """Score available Howling Abyss ARAM / ARAM: Mayhem pool (current roll + shared bench)."""
         game_mode = context.get("game_mode", "aram")
         is_mayhem = game_mode == "aram_mayhem"
-        mode_label = "ARAM: Mayhem" if is_mayhem else "ARAM"
 
         meta_stats: list[dict[str, Any]] = context.get("lane_meta", [])
         unavailable: set[str] = {c.lower() for c in context.get("unavailable_champions", [])}
         pool_status_map: dict[str, str] = context.get("pool_status_map", {})
-        current_champ = str(context.get("current_champion", "") or "")
         ally_champs: list[str] = context.get("ally_champions", [])
-        bench_champs: list[str] = context.get("bench_champions", [])
         comp_needs: dict[str, Any] = context.get("team_comp_needs", {})
+        enemy_comp: dict[str, Any] = context.get("enemy_comp_threats") or {}
         champ_traits: dict[str, dict[str, Any]] = context.get("champion_traits", {})
         recent_map: dict[str, dict[str, Any]] = {
             c["champion_name"].lower(): c for c in context.get("recent_champions", [])
@@ -2766,13 +2913,35 @@ class StatisticalFallbackProvider(LLMProvider):
             c["champion_name"].lower(): c for c in context.get("masteries", [])
         }
 
-        allies_ad = int(comp_needs.get("ad_count", 0))
-        allies_ap = int(comp_needs.get("ap_count", 0))
-        allies_tanks = int(comp_needs.get("tank_count", 0))
-        allies_engage = int(comp_needs.get("engage_count", 0))
-        allies_poke = int(comp_needs.get("poke_count", 0))
-        allies_picked = int(comp_needs.get("picked_count", 0))
+        allies_ad = int(comp_needs.get("ad_count", 0) or 0)
+        allies_pure_ad = int(comp_needs.get("pure_ad_count", allies_ad) or 0)
+        allies_ap = int(comp_needs.get("ap_count", 0) or 0)
+        allies_pure_ap = int(comp_needs.get("pure_ap_count", allies_ap) or 0)
+        allies_tanks = int(comp_needs.get("tank_count", 0) or 0)
+        allies_engage = int(comp_needs.get("engage_count", 0) or 0)
+        allies_poke = int(comp_needs.get("poke_count", 0) or 0)
+        allies_picked = int(comp_needs.get("picked_count", 0) or 0)
         needed_dmg = comp_needs.get("needed_damage_type", "")
+
+        def _ally_trait_count(comp_key: str, trait_names: set[str]) -> int:
+            if comp_key in comp_needs and comp_needs[comp_key] is not None:
+                return int(comp_needs[comp_key] or 0)
+            return sum(
+                1
+                for a in ally_champs
+                if trait_names.intersection(champ_traits.get(a.lower(), {}).get("traits", []))
+            )
+
+        allies_waveclear = _ally_trait_count("waveclear_count", {"waveclear"})
+        allies_healing = _ally_trait_count("healing_count", {"healing", "sustain"})
+        allies_hard_cc = _ally_trait_count("hard_cc_count", {"hard_cc"})
+        allies_assassins = _ally_trait_count("assassin_count", {"assassin"})
+
+        enemy_threats = set(enemy_comp.get("threat_tags", []))
+        enemy_tanks = int(enemy_comp.get("tank_count", 0) or 0)
+        enemy_healing = int(enemy_comp.get("healing_count", 0) or 0)
+        has_enemy_multi_tank = "Multi-Tank" in enemy_threats or enemy_tanks >= 2
+        has_enemy_sustain = "Heavy Sustain/Healing" in enemy_threats or enemy_healing >= 2
 
         has_ally_hypercarry = any(
             {"hypercarry", "marksman"}.intersection(champ_traits.get(a.lower(), {}).get("traits", []))
@@ -2812,37 +2981,76 @@ class StatisticalFallbackProvider(LLMProvider):
             comp_bonus = 0.0
             synergy_notes: list[str] = []
             bridge_notes: list[str] = []
+            fit_tags: list[str] = []
 
-            if needed_dmg == "AD" or allies_ap >= 3:
+            def _add_aram_tag(tag_name: str) -> None:
+                if tag_name not in fit_tags:
+                    fit_tags.append(tag_name)
+
+            if needed_dmg == "AD" or allies_pure_ap >= 3:
                 if dmg == "AD":
-                    comp_bonus += 15.0 if allies_ap >= 3 else 10.5
+                    comp_bonus += 15.0 if allies_pure_ap >= 3 else 10.5
+                    _add_aram_tag("FIX_AD")
                     synergy_notes.append("Fixes heavy-AP skew with crucial AD physical DPS")
                 elif dmg == "MIXED":
                     comp_bonus += 9.5
+                    _add_aram_tag("FIX_AD")
                     synergy_notes.append("Fixes heavy-AP skew with mixed AD/DPS threat")
-                elif dmg == "AP" and allies_ap >= 3:
+                elif dmg == "AP" and allies_pure_ap >= 3:
                     comp_bonus -= 18.0
+                    _add_aram_tag("WARN_4AP")
                     bridge_notes.append("Comp risk: stacks 4+ AP — enemies easily stack MR")
-            elif needed_dmg == "AP" or allies_ad >= 3:
+            elif needed_dmg == "AP" or allies_pure_ad >= 3:
                 if dmg == "AP":
-                    comp_bonus += 15.0 if allies_ad >= 3 else 10.5
+                    comp_bonus += 15.0 if allies_pure_ad >= 3 else 10.5
+                    _add_aram_tag("FIX_AP")
                     synergy_notes.append("Fixes heavy-AD skew with essential AP magic damage")
                 elif dmg == "MIXED":
                     comp_bonus += 8.0
+                    _add_aram_tag("FIX_AP")
                     synergy_notes.append("Adds mixed magic threat against enemy armor")
-                elif dmg == "AD" and allies_ad >= 3:
+                elif dmg == "AD" and allies_pure_ad >= 3:
                     comp_bonus -= 18.0
+                    _add_aram_tag("WARN_4AD")
                     bridge_notes.append("Comp risk: stacks 4+ AD — enemies easily stack armor")
 
             if allies_picked >= 2 and allies_tanks == 0 and traits.intersection({"tank", "frontline"}):
                 comp_bonus += 10.5
+                _add_aram_tag("FRONTLINE")
                 synergy_notes.append("Anchors frontline your squishy ARAM squad lacks")
             if allies_picked >= 2 and allies_engage == 0 and "engage" in traits:
                 comp_bonus += 7.0
+                _add_aram_tag("ENGAGE")
                 synergy_notes.append("Adds reliable 5v5 engage down the bridge")
+            if allies_picked >= 2 and allies_waveclear == 0 and "waveclear" in traits:
+                comp_bonus += 5.5
+                _add_aram_tag("WAVECLEAR")
+                synergy_notes.append("Adds vital ARAM waveclear to stall sieges")
+            if allies_picked >= 2 and allies_healing == 0 and traits.intersection({"sustain", "healing", "enchanter"}):
+                comp_bonus += 4.0
+                _add_aram_tag("SUSTAIN")
+                synergy_notes.append("Adds team sustain/healing across drawn-out bridge pokes")
+            if allies_picked >= 2 and allies_hard_cc == 0 and "hard_cc" in traits:
+                comp_bonus += 6.0
+                _add_aram_tag("HARD_CC")
+                synergy_notes.append("Provides reliable hard CC missing from your ARAM comp")
+            if has_enemy_multi_tank and traits.intersection({"anti_tank", "hypercarry"}):
+                comp_bonus += 6.0 if "anti_tank" in traits else 4.0
+                _add_aram_tag("ANTI_TANK")
+                bridge_notes.append("Shreds enemy multi-tank frontline in 5v5 bridge fights")
+            if has_enemy_sustain and ("anti_heal" in traits or low in _ANTI_HEAL_DPS_CHAMPS):
+                comp_bonus += 5.0
+                _add_aram_tag("ANTI_HEAL")
+                bridge_notes.append("Applies Grievous Wounds/anti-heal pressure vs enemy sustain")
             if allies_picked >= 1 and allies_poke == 0 and traits.intersection({"poke", "artillery", "siege"}):
                 comp_bonus += 4.5
                 bridge_notes.append("Adds long-range poke & waveclear pressure")
+            if allies_picked >= 3 and allies_poke >= 3 and traits.intersection({"poke", "artillery", "siege"}):
+                comp_bonus -= 3.5
+                bridge_notes.append("Comp risk: 4+ poke champs struggle once enemies close distance")
+            elif allies_picked >= 3 and allies_assassins >= 3 and "assassin" in traits:
+                comp_bonus -= 3.5
+                bridge_notes.append("Comp risk: 4+ assassins lack frontline/DPS in 5v5 teamfights")
             if has_ally_hypercarry and traits.intersection({"enchanter", "peel"}):
                 comp_bonus += 6.5
                 synergy_notes.append("Amplifies & peels your allied hypercarry in 5v5 fights")
@@ -2875,14 +3083,16 @@ class StatisticalFallbackProvider(LLMProvider):
                 s_plus_count = sum(1 for a in rec_augments if a.grade == "S+")
                 s_count = sum(1 for a in rec_augments if a.grade == "S")
                 mayhem_bonus = min(6.5, s_plus_count * 2.5 + s_count * 1.4)
-                # Melee champions get bonus HP/resistances in ARAM: Mayhem
-                if traits.intersection({"tank", "frontline", "bruiser", "juggernaut"}):
+                # Gate melee Mayhem durability bonus on real high-tier (S+/S) live augments
+                has_real_strong_aug = any(a.name.strip() and a.tier <= 1 for a in rec_augments)
+                if has_real_strong_aug and traits.intersection({"tank", "frontline", "bruiser", "juggernaut"}):
                     mayhem_bonus += 2.0
-                top_aug_names = ", ".join(a.name for a in rec_augments[:3])
-                bridge_notes.append(f"Top Mayhem augments to hunt: {top_aug_names}")
+                top_aug_names = ", ".join(a.name for a in rec_augments[:3] if a.name)
+                if top_aug_names:
+                    bridge_notes.append(f"Top Mayhem augments to hunt: {top_aug_names}")
 
             # 4. Personal Readiness (Empirical Bayes WR edge, recency decay, KDA/streak; role-agnostic for ARAM)
-            readiness = self.compute_personal_readiness(
+            readiness = cls.compute_personal_readiness(
                 mastery_pts=mastery_pts,
                 mastery_level=mastery_level,
                 last_play_time_ms=last_play_time,
@@ -2900,6 +3110,8 @@ class StatisticalFallbackProvider(LLMProvider):
             comfort_score = max(-4.5, min(6.5, float(readiness["comfort_score"]) * 0.8))
             is_rusty = bool(readiness["is_rusty"])
             is_cold_form = bool(readiness["is_cold_form"])
+            if is_cold_form:
+                _add_aram_tag("COLD_FORM")
 
             # Penalize trade_target slightly so real current + bench picks always rank first
             pool_priority = -8.0 if pool_status == "trade_target" else 0.0
@@ -2934,6 +3146,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     "wr_rank": wr_rank,
                     "tier": tier,
                     "comp_bonus": round(comp_bonus, 1),
+                    "fit_tags": prioritize_fit_tags(fit_tags)[:3],
                     "personal_wr": personal_wr,
                     "personal_games": personal_games,
                     "mastery_pts": mastery_pts,
@@ -2947,6 +3160,23 @@ class StatisticalFallbackProvider(LLMProvider):
             )
 
         scored.sort(key=lambda x: (x["score"], x["meta_wr"]), reverse=True)
+        return scored
+
+    def _recommend_aram_picks(self, context: dict[str, Any]) -> DraftRecommendationPayload:
+        """Build ranked Howling Abyss ARAM / ARAM: Mayhem recommendation cards from score_aram_candidates."""
+        game_mode = context.get("game_mode", "aram")
+        is_mayhem = game_mode == "aram_mayhem"
+        mode_label = "ARAM: Mayhem" if is_mayhem else "ARAM"
+        current_champ = str(context.get("current_champion", "") or "")
+        ally_champs: list[str] = context.get("ally_champions", [])
+        bench_champs: list[str] = context.get("bench_champions", [])
+
+        scored = self.score_aram_candidates(context)
+        top_score = float(scored[0]["score"]) if scored else None
+        current_entry = next(
+            (it for it in scored if current_champ and it["name"].lower() == current_champ.lower()),
+            None,
+        )
 
         recs: list[ChampionRecommendation] = []
         for idx, item in enumerate(scored[:5], start=1):
@@ -2974,7 +3204,7 @@ class StatisticalFallbackProvider(LLMProvider):
             elif not item.get("is_cold_form") and not item.get("is_rusty") and item["mastery_pts"] >= 15_000:
                 parts.append(f"{item['mastery_pts']:,} mastery comfort")
 
-            tradeoff = (
+            base_tradeoff = (
                 "Cold recent form — rely on teammates or swap if a stronger bridge option is open."
                 if item.get("is_cold_form")
                 else (
@@ -2987,6 +3217,15 @@ class StatisticalFallbackProvider(LLMProvider):
                     )
                 )
             )
+            if (
+                item["pool_status"] == "bench"
+                and current_entry is not None
+                and item["name"].lower() != current_champ.lower()
+            ):
+                swap_delta = round(float(item["score"]) - float(current_entry["score"]), 1)
+                tradeoff = f"{swap_delta:+.1f} vs keeping {current_champ}. {base_tradeoff}"
+            else:
+                tradeoff = base_tradeoff
 
             recs.append(
                 ChampionRecommendation(
@@ -2994,7 +3233,12 @@ class StatisticalFallbackProvider(LLMProvider):
                     champion_name=item["name"],
                     tag=item["tag"],
                     pool_status=item["pool_status"],
-                    confidence_score=int(max(60, min(98, round(item["score"])))),
+                    confidence_score=self._calibrate_confidence(
+                        item["score"],
+                        mode="aram",
+                        rank=idx,
+                        top_score=top_score,
+                    ),
                     meta_win_rate=item["meta_wr"],
                     win_rate_rank=item["wr_rank"],
                     opgg_tier=item["tier"],
