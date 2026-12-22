@@ -99,6 +99,7 @@ export interface DraftState {
 export interface AramAugmentRecommendation {
   id: number;
   name: string;
+  rarity?: string;
   tier: number;
   grade: string;
   description: string;
@@ -578,6 +579,8 @@ export interface ChaseTargetAugment {
   tier: number;
   grade: string;
   strength_score: number;
+  base_strength_score?: number;
+  context_delta?: number;
   percentile: number;
   icon_url: string;
   description: string;
@@ -633,6 +636,7 @@ export interface MayhemOverlayState {
   detection_confidence: number;
   last_scan_latency_ms: number;
   last_scan_error: string;
+  last_ocr_scan_at?: number;
   evaluation: MayhemAugmentEvaluation | null;
   auto_show_on_augment: boolean;
   auto_hide_after_pick: boolean;

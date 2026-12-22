@@ -4,7 +4,7 @@
 ; optional Launch at Windows startup, and clean Apps & Features uninstaller.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.9"
+  #define MyAppVersion "0.5.10"
 #endif
 
 #define MyAppName "DraftSage"

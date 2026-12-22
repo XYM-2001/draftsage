@@ -22,6 +22,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from draftsage.services.ddragon import ChampionInfo, DataDragonService
+from draftsage.services.lcu_watcher import _RANGED_CHAMPIONS
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +257,14 @@ def _resolve_champion_info(
     return fallback_name, fallback_key, 0, "", None
 
 
+_RANGED_TRAITS: frozenset[str] = frozenset(
+    {"marksman", "poke", "artillery", "control_mage", "burst_mage", "enchanter"}
+)
+_MELEE_MAGE_EXCLUSIONS: frozenset[str] = frozenset(
+    {"melee", "tank", "fighter", "bruiser", "frontline", "assassin", "diver", "skirmisher"}
+)
+
+
 def count_enemy_comp_traits(
     champion_names: list[str],
     ddragon: DataDragonService | None = None,
@@ -281,7 +290,15 @@ def count_enemy_comp_traits(
         traits = {t.lower() for t in (c_info.traits if c_info else ())}
         if traits & {"tank", "juggernaut", "vanguard", "bruiser", "frontline"}:
             counts["tank"] += 1
-        if (traits & {"marksman", "poke", "artillery", "mage", "enchanter"}) and "melee" not in traits:
+        is_ranged = (
+            (
+                bool(traits & _RANGED_TRAITS)
+                or ("mage" in traits and not (traits & _MELEE_MAGE_EXCLUSIONS))
+                or low in _RANGED_CHAMPIONS
+            )
+            and "melee" not in traits
+        )
+        if is_ranged:
             counts["ranged"] += 1
         if traits & {"assassin", "diver", "skirmisher", "burst"}:
             counts["assassin_dive"] += 1

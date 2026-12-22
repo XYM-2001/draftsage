@@ -82,7 +82,10 @@ def _trim_board_synergies(
     """Preserve BOTH top positive duos and bottom negative anti-synergies (deduped)."""
     sorted_entries = sorted(
         entries,
-        key=lambda x: (float(x.get("win_rate", 50.0)), float(x.get("synergy_delta", 0.0))),
+        key=lambda x: (
+            float(x["synergy_delta"]) if x.get("synergy_delta") is not None else 0.0,
+            float(x["win_rate"]) if x.get("win_rate") is not None else 50.0,
+        ),
         reverse=True,
     )
     ranked: list[dict[str, Any]] = []
@@ -214,10 +217,15 @@ class DraftAdvisorAgent:
                 )
             )
 
+        def _trait_lookup(cname: str) -> tuple[list[str], str]:
+            ci = self.ddragon.get_by_name(cname)
+            return (list(ci.traits), ci.damage_type) if ci else ([], "")
+
         aram_meta_all = await self.opgg.get_aram_meta(
             mayhem=is_mayhem,
             extra_champions=extra_tuples,
             fetch_live=enrich_live_matchups,
+            trait_lookup=_trait_lookup,
         )
         aram_lookup = {m.champion_name.lower(): m for m in aram_meta_all}
         opgg_source = next(
@@ -1755,6 +1763,14 @@ class DraftAdvisorAgent:
                     and len(rec.signal_badges) < 3
                 ):
                     rec.signal_badges.append("Proven Main")
+            if (
+                rec.matchup_delta == 0.0
+                and game_mode == "draft"
+                and turn_type == "pick"
+                and sc_item is not None
+                and "matchup_delta_mean" in sc_item
+            ):
+                rec.matchup_delta = round(float(sc_item["matchup_delta_mean"]), 1)
             if low in meta_lookup:
                 ms = meta_lookup[low]
                 if rec.meta_win_rate == 50.0:
@@ -1763,7 +1779,12 @@ class DraftAdvisorAgent:
                     rec.win_rate_rank = ms.win_rate_rank
                 if rec.opgg_tier == 0:
                     rec.opgg_tier = ms.tier
-                if rec.matchup_delta == 0.0 and game_mode == "draft" and all_target_enemies_low:
+                if (
+                    rec.matchup_delta == 0.0
+                    and game_mode == "draft"
+                    and all_target_enemies_low
+                    and not (turn_type == "pick" and sc_item is not None and "matchup_delta_mean" in sc_item)
+                ):
                     per_enemy: dict[str, float] = dict(enemy_delta_by_champ.get(low, {}))
                     for edge in ms.strong_against:
                         e_low = edge.opponent.lower()
@@ -1782,18 +1803,25 @@ class DraftAdvisorAgent:
                 and scored_ban_delta_by_low.get(low, 0.0) > 0.0
             ):
                 rec.matchup_delta = scored_ban_delta_by_low[low]
-            if game_mode == "aram_mayhem" and not rec.recommended_augments:
+            if game_mode == "aram_mayhem":
                 augs = augment_lookup.get(low, [])
-                rec.recommended_augments = [
-                    AramAugmentRecommendation(
-                        id=a.id,
-                        name=a.name,
-                        tier=a.tier,
-                        grade=a.grade,
-                        description=a.description,
-                    )
-                    for a in augs[:4]
-                ]
+                if not rec.recommended_augments:
+                    rec.recommended_augments = [
+                        AramAugmentRecommendation(
+                            id=a.id,
+                            name=a.name,
+                            rarity=a.rarity,
+                            tier=a.tier,
+                            grade=a.grade,
+                            description=a.description,
+                        )
+                        for a in augs[:4]
+                    ]
+                elif augs:
+                    rarity_by_name = {a.name.lower(): a.rarity for a in augs if a.rarity}
+                    for rec_aug in rec.recommended_augments:
+                        if not rec_aug.rarity:
+                            rec_aug.rarity = rarity_by_name.get(rec_aug.name.lower(), "")
 
         final_violations = validate_recommendation_bundle(
             recommendations=[r.model_dump() for r in payload.recommendations],

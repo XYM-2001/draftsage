@@ -280,6 +280,9 @@ function sameOverlaySnapshot(prev: MayhemOverlayState | null, next: MayhemOverla
     prev.source === next.source &&
     prev.champion_name === next.champion_name &&
     prev.rarity === next.rarity &&
+    prev.compact_mode === next.compact_mode &&
+    prev.opacity === next.opacity &&
+    prev.position === next.position &&
     prev.offered.join("|") === next.offered.join("|") &&
     prev.picked_augments.join("|") === next.picked_augments.join("|") &&
     prev.refreshes_available.join(",") === next.refreshes_available.join(",") &&
@@ -287,6 +290,7 @@ function sameOverlaySnapshot(prev: MayhemOverlayState | null, next: MayhemOverla
     prev.command_line_headliner === next.command_line_headliner &&
     prev.detection_confidence === next.detection_confidence &&
     prev.last_scan_error === next.last_scan_error &&
+    prev.last_ocr_scan_at === next.last_ocr_scan_at &&
     prev.evaluation?.headline === next.evaluation?.headline &&
     prev.evaluation?.verdict === next.evaluation?.verdict &&
     prev.evaluation?.recommended_pick === next.evaluation?.recommended_pick
@@ -322,6 +326,7 @@ export default function App() {
   // OP.GG Win-Rate Meta Leaderboard & Champion Catalog (for Mayhem Champion Selector)
   const [opggMeta, setOpggMeta] = useState<OpggMetaResponse | null>(null);
   const [loadingOpggMeta, setLoadingOpggMeta] = useState(false);
+  const [opggMetaError, setOpggMetaError] = useState<string>("");
   const [championCatalog, setChampionCatalog] = useState<ChampionCatalogItem[]>([]);
   const [ddragonPatch, setDdragonPatch] = useState<string>("");
 
@@ -360,6 +365,7 @@ export default function App() {
 
   const soundRef = useRef(soundEnabled);
   const desktopNotifsRef = useRef(desktopNotifsEnabled);
+  const latestRecRef = useRef<DraftRecommendationResponse | null>(null);
   const lastChimeKeyRef = useRef<string>("");
   const lastTurnIdRef = useRef<string>("");
   const lastAiNotifiedAtRef = useRef<number>(0);
@@ -374,6 +380,11 @@ export default function App() {
   const opggMetaReqRef = useRef<number>(0);
   const prevChampSelectRef = useRef<boolean>(false);
   const prevMyTurnRef = useRef<boolean>(false);
+
+  const commitRecommendation = useCallback((next: DraftRecommendationResponse | null) => {
+    latestRecRef.current = next;
+    setRecommendation(next);
+  }, []);
 
   useEffect(() => {
     soundRef.current = soundEnabled;
@@ -503,6 +514,30 @@ export default function App() {
         setProviders(data.providers);
         setProfile(data.player_profile);
         setDraft(data.draft_state);
+        if (Array.isArray(data.simulator_scenarios) && data.simulator_scenarios.length > 0) {
+          setScenarios(data.simulator_scenarios);
+          if (data.draft_state.source === "simulator") {
+            const matched = data.simulator_scenarios.find(
+              (s) =>
+                Boolean(data.draft_state.scenario_name) &&
+                data.draft_state.scenario_name.startsWith(s.title)
+            );
+            if (matched) setActiveScenarioId(matched.scenario_id);
+          }
+        }
+        if (data.draft_state.source === "simulator") {
+          void api
+            .listSimulatorScenarios()
+            .then((meta) => {
+              if (!mounted) return;
+              if (meta.scenarios.length > 0) setScenarios(meta.scenarios);
+              if (meta.active_scenario_id) setActiveScenarioId(meta.active_scenario_id);
+              setScenarioStepIndex(meta.step_index ?? 0);
+            })
+            .catch(() => {
+              // Scenarios were already populated from bootstrap payload
+            });
+        }
         const initLiveCS =
           data.draft_state.source === "lcu" && data.draft_state.gameflow_phase === "ChampSelect";
         prevChampSelectRef.current = initLiveCS;
@@ -533,7 +568,7 @@ export default function App() {
           if (isAgenticRecommendation(data.latest_recommendation)) {
             lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
           }
-          setRecommendation(data.latest_recommendation);
+          commitRecommendation(data.latest_recommendation);
           setRefiningAi(Boolean(data.latest_recommendation.is_preliminary));
         } else if (
           data.draft_state.is_my_turn &&
@@ -541,10 +576,25 @@ export default function App() {
         ) {
           setLoadingRec(true);
           try {
-            const rec = await api.recommend();
+            const rec = await api.recommend(
+              data.draft_state.source === "simulator"
+                ? data.draft_state.turn_action_type
+                : undefined
+            );
             if (mounted) {
-              setRecommendation(rec);
-              setRefiningAi(Boolean(rec.is_preliminary));
+              const prev = latestRecRef.current;
+              const isStale =
+                Boolean(prev && prev.generated_at > rec.generated_at) ||
+                Boolean(
+                  prev &&
+                    !prev.is_preliminary &&
+                    rec.is_preliminary &&
+                    prev.generated_at >= rec.generated_at
+                );
+              if (!isStale) {
+                commitRecommendation(rec);
+                setRefiningAi(Boolean(rec.is_preliminary));
+              }
             }
           } finally {
             if (mounted) setLoadingRec(false);
@@ -559,7 +609,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [commitRecommendation]);
 
   // Lazily fetch the full champion catalog when Mayhem In-Game view or Practice Sandbox is opened
   const isPracticeActive = draft?.source === "simulator";
@@ -604,11 +654,13 @@ export default function App() {
       if (!forceRefresh) {
         const hit = opggMetaCacheRef.current.get(cacheKey);
         if (hit && Date.now() < hit.expiresAt) {
+          setOpggMetaError("");
           setOpggMeta(hit.data);
           setLoadingOpggMeta(false);
           return;
         }
       }
+      setOpggMetaError("");
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(role, forceRefresh, gameMode);
@@ -620,10 +672,13 @@ export default function App() {
         }
         cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
         if (reqId !== opggMetaReqRef.current) return;
+        setOpggMetaError("");
         setOpggMeta(res);
       } catch (err) {
         if (reqId !== opggMetaReqRef.current) return;
-        pushToast(err instanceof Error ? err.message : "Could not load OP.GG meta", "warn");
+        const msg = err instanceof Error ? err.message : "Could not load OP.GG meta";
+        setOpggMetaError(msg);
+        pushToast(msg, "warn");
       } finally {
         if (reqId === opggMetaReqRef.current) {
           setLoadingOpggMeta(false);
@@ -652,6 +707,7 @@ export default function App() {
     if (hit && Date.now() < hit.expiresAt) {
       const t = window.setTimeout(() => {
         if (reqId !== opggMetaReqRef.current) return;
+        setOpggMetaError("");
         setOpggMeta(hit.data);
         setLoadingOpggMeta(false);
       }, 0);
@@ -659,7 +715,7 @@ export default function App() {
     }
     let cancelled = false;
     (async () => {
-      setOpggMeta(null);
+      setOpggMetaError("");
       setLoadingOpggMeta(true);
       try {
         const res = await api.getOpggMeta(activeMetaRole, false, activeMetaGameMode);
@@ -671,10 +727,15 @@ export default function App() {
         }
         cache.set(cacheKey, { expiresAt: Date.now() + 90_000, data: res });
         if (!cancelled && reqId === opggMetaReqRef.current) {
+          setOpggMetaError("");
           setOpggMeta(res);
         }
-      } catch {
-        // ignore transient fetch failure on tab switch
+      } catch (err) {
+        if (!cancelled && reqId === opggMetaReqRef.current) {
+          setOpggMetaError(
+            err instanceof Error ? err.message : "Could not load OP.GG win-rate leaderboard."
+          );
+        }
       } finally {
         if (!cancelled && reqId === opggMetaReqRef.current) setLoadingOpggMeta(false);
       }
@@ -764,16 +825,20 @@ export default function App() {
                   lastTurnIdRef.current = "";
                   lastChimeKeyRef.current = "";
                 }
-                setRecommendation(null);
+                commitRecommendation(null);
                 setLoadingRec(false);
                 setRefiningAi(false);
                 clearAiPushNotice();
               } else {
-                setRecommendation((prev) =>
-                  prev && prev.game_mode && nextDraft.game_mode && prev.game_mode !== nextDraft.game_mode
-                    ? null
-                    : prev
-                );
+                const curRec = latestRecRef.current;
+                if (
+                  curRec &&
+                  curRec.game_mode &&
+                  nextDraft.game_mode &&
+                  curRec.game_mode !== nextDraft.game_mode
+                ) {
+                  commitRecommendation(null);
+                }
               }
               break;
             }
@@ -817,14 +882,13 @@ export default function App() {
             }
             case "recommendation_loading":
               setRefiningAi(true);
-              setRecommendation((prev) => {
-                if (!prev) setLoadingRec(true);
-                return prev;
-              });
+              if (!latestRecRef.current) {
+                setLoadingRec(true);
+              }
               break;
             case "recommendation_cleared":
               lastTurnIdRef.current = "";
-              setRecommendation(null);
+              commitRecommendation(null);
               setLoadingRec(false);
               setRefiningAi(false);
               setExpandedCards({});
@@ -853,12 +917,21 @@ export default function App() {
             }
             case "recommendation_pushed": {
               const rec = msg.payload as DraftRecommendationResponse;
+              const prev = latestRecRef.current;
+              if (
+                prev &&
+                !prev.is_preliminary &&
+                rec.is_preliminary &&
+                prev.generated_at >= rec.generated_at
+              ) {
+                break;
+              }
               const isPrelim = Boolean(rec.is_preliminary);
               const isAgenticAi = isAgenticRecommendation(rec);
               const turnKey = `${rec.game_mode}:${rec.turn_type}:${rec.role}`;
               const isSameTurn = lastTurnIdRef.current === turnKey;
               lastTurnIdRef.current = turnKey;
-              setRecommendation(rec);
+              commitRecommendation(rec);
               setLoadingRec(false);
               setRefiningAi(isPrelim);
               setErrorMsg("");
@@ -941,17 +1014,30 @@ export default function App() {
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
     };
-  }, [clearAiPushNotice, pushToast, triggerAgenticAiNotice]);
+  }, [clearAiPushNotice, commitRecommendation, pushToast, triggerAgenticAiNotice]);
 
   const applyRestRecommendation = useCallback(
     (rec: DraftRecommendationResponse | null) => {
       if (!rec) {
         lastTurnIdRef.current = "";
         clearAiPushNotice();
-        setRecommendation(null);
+        commitRecommendation(null);
         setRefiningAi(false);
         setExpandedCards({});
         setRecFilter("all");
+        return;
+      }
+      const prev = latestRecRef.current;
+      if (prev && prev.generated_at > rec.generated_at) {
+        return;
+      }
+      // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
+      if (
+        prev &&
+        !prev.is_preliminary &&
+        rec.is_preliminary &&
+        prev.generated_at >= rec.generated_at
+      ) {
         return;
       }
       const turnKey = `${rec.game_mode}:${rec.turn_type}:${rec.role}`;
@@ -966,33 +1052,26 @@ export default function App() {
         lastAiNotifiedAtRef.current = rec.generated_at;
         triggerAgenticAiNotice(rec);
       }
-      setRecommendation((prev) => {
-        if (prev && prev.generated_at > rec.generated_at) {
-          return prev;
-        }
-        // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
-        if (
-          prev &&
-          !prev.is_preliminary &&
-          rec.is_preliminary &&
-          prev.generated_at >= rec.generated_at
-        ) {
-          return prev;
-        }
-        setRefiningAi(Boolean(rec.is_preliminary));
-        return rec;
-      });
+      commitRecommendation(rec);
+      setRefiningAi(Boolean(rec.is_preliminary));
     },
-    [clearAiPushNotice, triggerAgenticAiNotice]
+    [clearAiPushNotice, commitRecommendation, triggerAgenticAiNotice]
   );
+
+  const simulatorTurnType =
+    draft?.source === "simulator" &&
+    (draft.turn_action_type === "ban" || draft.turn_action_type === "pick")
+      ? draft.turn_action_type
+      : undefined;
 
   const handleRefreshAdvice = useCallback(
     async (turnOverride?: "ban" | "pick") => {
       const reqId = ++navReqIdRef.current;
+      const effectiveTurnType = turnOverride ?? simulatorTurnType;
       setLoadingRec(true);
       setErrorMsg("");
       try {
-        const rec = await api.recommend(turnOverride);
+        const rec = await api.recommend(effectiveTurnType);
         if (reqId !== navReqIdRef.current) return;
         applyRestRecommendation(rec);
       } catch (err) {
@@ -1004,7 +1083,7 @@ export default function App() {
         if (reqId === navReqIdRef.current) setLoadingRec(false);
       }
     },
-    [applyRestRecommendation, pushToast]
+    [applyRestRecommendation, pushToast, simulatorTurnType]
   );
 
   const handleInlineRoleSwitch = useCallback(
@@ -2299,6 +2378,7 @@ export default function App() {
               <OpggMetaView
                 meta={opggMeta}
                 loading={loadingOpggMeta}
+                error={opggMetaError}
                 unavailableNames={unavailableNames}
                 hidePersonalForm={!hasLinkedRiotProfile}
                 onRefresh={handleRefreshExplorerMeta}
@@ -2978,6 +3058,7 @@ export default function App() {
                   <OpggMetaView
                     meta={opggMeta}
                     loading={loadingOpggMeta}
+                    error={opggMetaError}
                     unavailableNames={unavailableNames}
                     hidePersonalForm={!hasLinkedRiotProfile}
                     onRefresh={handleRefreshDraftMeta}
@@ -3202,7 +3283,7 @@ export default function App() {
                     </div>
                   ) : recommendation ? (
                     <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
-                      {filteredRecommendations.map((rec) => {
+                      {filteredRecommendations.map((rec, idx) => {
                         const isBan = recommendation.turn_type === "ban";
                         const isCompFix = rec.tag.toLowerCase().includes("comp");
                         const isComfort =
@@ -3254,6 +3335,9 @@ export default function App() {
                                     )}
                                     {poolStatus === "bench" && (
                                       <span className="pool-badge pool-badge--bench">SWAP FROM BENCH</span>
+                                    )}
+                                    {poolStatus === "trade_target" && (
+                                      <span className="pool-badge pool-badge--trade">TRADE TARGET</span>
                                     )}
                                     <span className={tagCls}>{rec.tag}</span>
                                     {rec.win_rate_rank > 0 && (
@@ -3342,7 +3426,11 @@ export default function App() {
                                   className="btn btn--ghost"
                                   style={{ padding: "5px 9px", fontSize: 11.5 }}
                                   onClick={() => copyChampionName(rec.champion_name)}
-                                  title={`Copy "${rec.champion_name}" to paste in League Client (Shortcut: ${rec.rank})`}
+                                  title={
+                                    idx < 4
+                                      ? `Copy "${rec.champion_name}" to paste in League Client (Shortcut: ${idx + 1})`
+                                      : `Copy "${rec.champion_name}" to paste in League Client`
+                                  }
                                 >
                                   {copiedChamp === rec.champion_name ? (
                                     <>
@@ -3424,13 +3512,33 @@ export default function App() {
                                       : aug.grade === "S"
                                       ? "augment-grade--s"
                                       : "augment-grade--a";
+                                  const rarityNorm = (aug.rarity || "").trim().toLowerCase();
+                                  const hasKnownRarity =
+                                    rarityNorm === "prismatic" ||
+                                    rarityNorm === "gold" ||
+                                    rarityNorm === "silver";
+                                  const rarityLabel = hasKnownRarity
+                                    ? `${rarityNorm[0].toUpperCase()}${rarityNorm.slice(1)}`
+                                    : "";
                                   return (
                                     <span
                                       key={`${rec.champion_name}-${aug.name}`}
-                                      className="augment-chip"
-                                      title={aug.description || `${aug.name} (${aug.grade} tier Mayhem augment)`}
+                                      className={`augment-chip ${
+                                        hasKnownRarity ? `augment-chip--${rarityNorm}` : ""
+                                      }`}
+                                      title={
+                                        aug.description
+                                          ? `${aug.name}${rarityLabel ? ` [${rarityLabel}]` : ""} — ${aug.description}`
+                                          : `${aug.name} (${aug.grade}${rarityLabel ? ` · ${rarityLabel}` : ""} Mayhem augment)`
+                                      }
                                     >
                                       <span className={`augment-grade ${gradeCls}`}>{aug.grade}</span>
+                                      {hasKnownRarity && (
+                                        <span
+                                          className={`augment-rarity-dot augment-rarity-dot--${rarityNorm}`}
+                                          aria-hidden="true"
+                                        />
+                                      )}
                                       <span>{aug.name}</span>
                                     </span>
                                   );

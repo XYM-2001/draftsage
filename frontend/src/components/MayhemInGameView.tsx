@@ -349,19 +349,52 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const liveEnemiesKey = sameLiveChampion ? (liveGame?.enemy_champions ?? []).join(",") : "";
 
   const lastOcrSigRef = useRef<string>("");
+  const lastOcrScanAtRef = useRef<number>(0);
+  const localSubmittedOfferKeysRef = useRef<Set<string>>(new Set());
+  const lastSyncedCacheKeyRef = useRef<string>("");
+  const overlayStateRef = useRef<MayhemOverlayState | null | undefined>(overlayState);
   const liveGameRef = useRef<LiveGameState | null>(liveGame);
   useEffect(() => {
     liveGameRef.current = liveGame;
   }, [liveGame]);
+  useEffect(() => {
+    overlayStateRef.current = overlayState;
+  }, [overlayState]);
+
+  const makeOfferKey = useCallback((champ: string, offered: readonly string[]) => {
+    const normalized = [0, 1, 2].map((i) => (offered[i] || "").trim().toLowerCase()).join("|");
+    return `${champ.trim().toLowerCase()}|${normalized}`;
+  }, []);
+
+  const recordLocalOfferKey = useCallback(
+    (champ: string, offered: readonly string[]) => {
+      const key = makeOfferKey(champ, offered);
+      const set = localSubmittedOfferKeysRef.current;
+      if (set.has(key)) set.delete(key);
+      else if (set.size >= 24) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined) set.delete(oldest);
+      }
+      set.add(key);
+    },
+    [makeOfferKey]
+  );
 
   useEffect(() => {
     if (!overlayState) return;
     const isOcr = overlayState.source === "auto_ocr" && overlayState.offered.some((s) => s.trim());
-    const sig = isOcr
-      ? `${overlayState.champion_name}|${overlayState.rarity}|${overlayState.offered.join("|")}|${overlayState.refreshes_available.join(",")}`
-      : "";
-    if (!isOcr || sig === lastOcrSigRef.current) return;
+    if (!isOcr) return;
+    const scanAt = typeof overlayState.last_ocr_scan_at === "number" ? overlayState.last_ocr_scan_at : 0;
+    const hasNewScanTimestamp = scanAt > 0 && scanAt > lastOcrScanAtRef.current;
+    const offerKey = makeOfferKey(overlayState.champion_name, overlayState.offered);
+    const sig = `${offerKey}|${scanAt}`;
+    // Ignore stale echoed overlayState updates (e.g. from refresh_slot or manual evaluate round-trips)
+    if (sig === lastOcrSigRef.current) return;
+    if (!hasNewScanTimestamp && localSubmittedOfferKeysRef.current.has(offerKey)) return;
     lastOcrSigRef.current = sig;
+    if (scanAt > 0) {
+      lastOcrScanAtRef.current = scanAt;
+    }
     const t = window.setTimeout(() => {
       const nextSlots: [string, string, string] = [
         overlayState.offered[0] || "",
@@ -387,7 +420,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       }
     }, 0);
     return () => window.clearTimeout(t);
-  }, [overlayState]);
+  }, [overlayState, makeOfferKey]);
 
   // Reflect augments picked inside the standalone HUD overlay back into local history
   useEffect(() => {
@@ -445,10 +478,90 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       effDive,
       effHealers,
     ]);
+
+    const curOverlay = overlayStateRef.current;
+    const hasManualCtxOverride =
+      ctxLevel !== null ||
+      Boolean(ctxBuild) ||
+      ctxThreats.tanks ||
+      ctxThreats.poke ||
+      ctxThreats.dive ||
+      ctxThreats.healers;
+    const overlaySeenSet = new Set(
+      [...(curOverlay?.picked_augments || []), ...(curOverlay?.already_seen || [])].map((s) =>
+        s.trim().toLowerCase()
+      )
+    );
+    const overlayMatchesCurrentOffer = Boolean(
+      curOverlay &&
+        curOverlay.evaluation &&
+        !hasManualCtxOverride &&
+        curOverlay.champion_name.toLowerCase() === championName.toLowerCase() &&
+        curOverlay.rarity === rarity &&
+        curOverlay.command_line_headliner === commandLineHeadliner &&
+        [0, 1, 2].every(
+          (i) =>
+            (curOverlay.offered[i] || "").trim().toLowerCase() ===
+              slotQueries[i].trim().toLowerCase() &&
+            Boolean(curOverlay.refreshes_available?.[i] ?? true) === slotRefreshes[i]
+        ) &&
+        combinedSeen.every((s) => overlaySeenSet.has(s.toLowerCase())) &&
+        overlaySeenSet.size === combinedSeen.length
+    );
+
+    const buildEvalPayload = () => {
+      const curLive = liveGameRef.current;
+      return {
+        champion_name: championName,
+        offered: [...slotQueries],
+        rarity,
+        refreshes_available: [...slotRefreshes],
+        already_seen: combinedSeen,
+        command_line_headliner: commandLineHeadliner,
+        picked_augments: pickedAugments,
+        player_level: effLevel,
+        game_time_seconds: sameLiveChampion ? curLive?.game_time_seconds ?? null : null,
+        items: sameLiveChampion ? curLive?.items ?? [] : [],
+        build_archetype: effBuild,
+        enemy_champions: sameLiveChampion ? curLive?.enemy_champions ?? [] : [],
+        enemy_tank_count: effTanks,
+        enemy_ranged_count: effPoke,
+        enemy_assassin_dive_count: effDive,
+        enemy_healer_count: effHealers,
+      };
+    };
+
     const cachedHit = evalCacheRef.current.get(cacheKey);
     if (cachedHit) {
       evalReqRef.current += 1;
       setRawEvaluation(cachedHit);
+      setEvaluating(false);
+      if (lastSyncedCacheKeyRef.current === cacheKey || overlayMatchesCurrentOffer) {
+        lastSyncedCacheKeyRef.current = cacheKey;
+        return;
+      }
+      // Keep the backend HUD overlay synchronized on cache hits without triggering OCR echo
+      const syncReqId = evalReqRef.current;
+      const syncTimer = window.setTimeout(async () => {
+        try {
+          recordLocalOfferKey(championName, slotQueries);
+          const res = await api.evaluateMayhemAugments(buildEvalPayload());
+          if (syncReqId !== evalReqRef.current) return;
+          lastSyncedCacheKeyRef.current = cacheKey;
+          evalCacheRef.current.set(cacheKey, res);
+          setRawEvaluation(res);
+        } catch {
+          // Keep instant cached result on transient HUD sync failure
+        }
+      }, 60);
+      return () => window.clearTimeout(syncTimer);
+    }
+
+    if (overlayMatchesCurrentOffer && curOverlay?.evaluation) {
+      evalReqRef.current += 1;
+      evalCacheRef.current.set(cacheKey, curOverlay.evaluation);
+      lastSyncedCacheKeyRef.current = cacheKey;
+      setRawEvaluation(curOverlay.evaluation);
       setEvaluating(false);
       return;
     }
@@ -457,25 +570,8 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     const timer = window.setTimeout(async () => {
       setEvaluating(true);
       try {
-        const curLive = liveGameRef.current;
-        const res = await api.evaluateMayhemAugments({
-          champion_name: championName,
-          offered: [...slotQueries],
-          rarity,
-          refreshes_available: [...slotRefreshes],
-          already_seen: combinedSeen,
-          command_line_headliner: commandLineHeadliner,
-          picked_augments: pickedAugments,
-          player_level: effLevel,
-          game_time_seconds: sameLiveChampion ? curLive?.game_time_seconds ?? null : null,
-          items: sameLiveChampion ? curLive?.items ?? [] : [],
-          build_archetype: effBuild,
-          enemy_champions: sameLiveChampion ? curLive?.enemy_champions ?? [] : [],
-          enemy_tank_count: effTanks,
-          enemy_ranged_count: effPoke,
-          enemy_assassin_dive_count: effDive,
-          enemy_healer_count: effHealers,
-        });
+        recordLocalOfferKey(championName, slotQueries);
+        const res = await api.evaluateMayhemAugments(buildEvalPayload());
         if (reqId !== evalReqRef.current) return;
         const map = evalCacheRef.current;
         if (map.size >= 32) {
@@ -483,6 +579,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           if (oldestKey !== undefined) map.delete(oldestKey);
         }
         map.set(cacheKey, res);
+        lastSyncedCacheKeyRef.current = cacheKey;
         setRawEvaluation(res);
       } catch {
         // Keep previous evaluation on transient error
@@ -512,9 +609,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     ctxLevel,
     ctxBuild,
     ctxThreats,
+    recordLocalOfferKey,
   ]);
 
   const handleClearSlots = useCallback(() => {
+    lastSyncedCacheKeyRef.current = "";
+    localSubmittedOfferKeysRef.current.clear();
     setSlotQueries(["", "", ""]);
     setSlotRefreshes([true, true, true]);
     setRawEvaluation(null);
@@ -572,6 +672,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
 
   const handleSelectChampion = useCallback(
     (name: string) => {
+      lastSyncedCacheKeyRef.current = "";
+      lastOcrSigRef.current = "";
+      localSubmittedOfferKeysRef.current.clear();
       setManualSel({ champ: name, liveKey: liveChampKey });
       setChampSearchOpen(false);
       setChampQuery("");
@@ -621,6 +724,8 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const handleSlotRerolledInGame = useCallback(
     (slotIdx: number) => {
       const oldName = slotQueries[slotIdx].trim();
+      lastSyncedCacheKeyRef.current = "";
+      recordLocalOfferKey(championName, slotQueries);
       if (oldName) {
         updateCurrentHistory((prev) => ({
           ...prev,
@@ -648,13 +753,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         onToast(`Marked "${oldName}" seen & Slot ${slotIdx + 1} refresh used — enter new card`, "info");
       }
     },
-    [slotQueries, updateCurrentHistory, onOverlayStateChange, onToast]
+    [championName, slotQueries, recordLocalOfferKey, updateCurrentHistory, onOverlayStateChange, onToast]
   );
 
   const handleCommitPicked = useCallback(
     (pickedName: string) => {
       const cleanPicked = pickedName.trim();
       if (!cleanPicked) return;
+      lastSyncedCacheKeyRef.current = "";
+      localSubmittedOfferKeysRef.current.clear();
       const others = slotQueries
         .map((q) => q.trim())
         .filter((q) => q && q.toLowerCase() !== cleanPicked.toLowerCase());
@@ -703,6 +810,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   }, []);
 
   const handleResetMatch = useCallback(() => {
+    lastSyncedCacheKeyRef.current = "";
+    lastOcrSigRef.current = "";
+    localSubmittedOfferKeysRef.current.clear();
     updateCurrentHistory(() => ({ picked: [], seen: [] }));
     setSlotQueries(["", "", ""]);
     setSlotRefreshes([true, true, true]);
@@ -794,6 +904,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     setScanningOverlay(true);
     try {
       const next = await api.scanOverlayScreen();
+      if (next.source === "auto_ocr" && next.offered.some((s) => s.trim())) {
+        // Explicit user scan always applies detected cards even if previously seen/submitted
+        lastOcrSigRef.current = "";
+        localSubmittedOfferKeysRef.current.clear();
+        lastSyncedCacheKeyRef.current = "";
+      }
       onOverlayStateChange?.(next);
       if (next.source === "auto_ocr" && next.offered.some((s) => s.trim())) {
         onToast(
@@ -1020,9 +1136,17 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         value={champQuery}
                         onChange={(e) => setChampQuery(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && filteredChampions.length > 0) {
-                            e.preventDefault();
-                            handleSelectChampion(filteredChampions[0].name);
+                          if (e.key === "Enter") {
+                            const q = e.currentTarget.value.trim().toLowerCase();
+                            const firstMatch = !q
+                              ? championCatalog[0]
+                              : indexedChampions.find(
+                                  (entry) => entry.nameLow.includes(q) || entry.keyLow.includes(q)
+                                )?.item;
+                            if (firstMatch) {
+                              e.preventDefault();
+                              handleSelectChampion(firstMatch.name);
+                            }
                           } else if (e.key === "Escape") {
                             setChampSearchOpen(false);
                           }
@@ -1454,24 +1578,44 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   Top Unseen Chase Targets:
                 </span>
                 <div className="mayhem-chase-chips">
-                  {evaluation.top_chase_targets.map((t) => (
-                    <button
-                      key={t.name}
-                      type="button"
-                      className="mayhem-chase-chip"
-                      onClick={() => {
-                        const found = activeCatalog?.augments.find(
-                          (a) => a.name.toLowerCase() === t.name.toLowerCase()
-                        );
-                        if (found) handleAddFromTierList(found);
-                      }}
-                      title={`${t.name} (${t.grade} · Strength ${t.strength_score}/100) — click to add to an offer slot`}
-                    >
-                      <AugmentIcon name={t.name} iconUrl={t.icon_url} size={18} />
-                      <span className={gradeClass(t.grade)}>{t.grade}</span>
-                      <span>{t.name}</span>
-                    </button>
-                  ))}
+                  {evaluation.top_chase_targets.map((t) => {
+                    const delta = t.context_delta ?? 0;
+                    const showDelta = Math.abs(delta) >= 1;
+                    const deltaLabel = delta > 0 ? `+${Math.round(delta)}` : `${Math.round(delta)}`;
+                    return (
+                      <button
+                        key={t.name}
+                        type="button"
+                        className="mayhem-chase-chip"
+                        onClick={() => {
+                          const found = activeCatalog?.augments.find(
+                            (a) => a.name.toLowerCase() === t.name.toLowerCase()
+                          );
+                          if (found) handleAddFromTierList(found);
+                        }}
+                        title={`${t.name} (${t.grade} · Strength ${t.strength_score}/100${
+                          showDelta
+                            ? ` · Context ${delta > 0 ? "+" : ""}${delta.toFixed(1)} vs base ${(
+                                t.base_strength_score ?? t.strength_score
+                              ).toFixed(0)}`
+                            : ""
+                        }) — click to add to an offer slot`}
+                      >
+                        <AugmentIcon name={t.name} iconUrl={t.icon_url} size={18} />
+                        <span className={gradeClass(t.grade)}>{t.grade}</span>
+                        <span>{t.name}</span>
+                        {showDelta && (
+                          <span
+                            className={`mayhem-delta-chip mayhem-delta-chip--compact ${
+                              delta > 0 ? "mayhem-delta-chip--pos" : "mayhem-delta-chip--neg"
+                            }`}
+                          >
+                            {deltaLabel}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1498,6 +1642,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             const refreshReady = slotRefreshes[slotIdx];
             const ev = evalBySlot.get(slotIdx);
             const isBest = Boolean(ev?.matched && ev.rank === 1);
+            const menuVisible =
+              focusedSlot === slotIdx &&
+              slotSuggestions.length > 0 &&
+              !(
+                slotSuggestions.length === 1 &&
+                slotSuggestions[0].name.toLowerCase() === val.trim().toLowerCase()
+              );
             const actionClass = ev
               ? ev.slot_action === "LOCK_IN"
                 ? "mayhem-slot-card--lock"
@@ -1577,7 +1728,11 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     }}
                     onChange={(e) => handleSlotChange(slotIdx, e.target.value)}
                     onKeyDown={(e) => {
-                      if (focusedSlot !== slotIdx || slotSuggestions.length === 0) return;
+                      if (e.key === "Escape") {
+                        setFocusedSlot(null);
+                        return;
+                      }
+                      if (!menuVisible) return;
                       if (e.key === "ArrowDown") {
                         e.preventDefault();
                         setHighlightIdx((i) => (i + 1) % slotSuggestions.length);
@@ -1586,26 +1741,22 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         setHighlightIdx(
                           (i) => (i - 1 + slotSuggestions.length) % slotSuggestions.length
                         );
-                      } else if (e.key === "Enter" || (e.key === "Tab" && val.trim().length > 0)) {
+                      } else if (
+                        e.key === "Enter" ||
+                        (e.key === "Tab" && !e.shiftKey && val.trim().length > 0)
+                      ) {
                         const pick = slotSuggestions[clampedHighlightIdx] || slotSuggestions[0];
                         if (pick) {
                           e.preventDefault();
                           handlePickSuggestion(slotIdx, pick);
                         }
-                      } else if (e.key === "Escape") {
-                        setFocusedSlot(null);
                       }
                     }}
                     placeholder={`Type Slot ${slotIdx + 1} augment...`}
                     autoComplete="off"
                   />
 
-                  {focusedSlot === slotIdx &&
-                    slotSuggestions.length > 0 &&
-                    !(
-                      slotSuggestions.length === 1 &&
-                      slotSuggestions[0].name.toLowerCase() === val.trim().toLowerCase()
-                    ) && (
+                  {menuVisible && (
                     <div className="mayhem-autocomplete-menu" role="listbox">
                       {slotSuggestions.map((sug, sIdx) => (
                         <button

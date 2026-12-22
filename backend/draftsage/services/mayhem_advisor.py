@@ -863,10 +863,10 @@ def evaluate_augment_offer(
     items: list[str] | None = None,
     build_archetype: str = "",
     enemy_champions: list[str] | None = None,
-    enemy_tank_count: int | None = 0,
-    enemy_ranged_count: int | None = 0,
-    enemy_assassin_dive_count: int | None = 0,
-    enemy_healer_count: int | None = 0,
+    enemy_tank_count: int | None = None,
+    enemy_ranged_count: int | None = None,
+    enemy_assassin_dive_count: int | None = None,
+    enemy_healer_count: int | None = None,
     champion_traits: list[str] | tuple[str, ...] | None = None,
 ) -> MayhemAugmentEvaluation:
     """Evaluate 1-3 offered ARAM: Mayhem augments and give an exact non-LLM pick + refresh plan."""
@@ -906,30 +906,24 @@ def evaluate_augment_offer(
     clean_items = [str(i).strip() for i in (items or []) if str(i or "").strip()]
     clean_enemies = [str(e).strip() for e in (enemy_champions or []) if str(e or "").strip()]
 
-    raw_enemy_counts = (
-        enemy_tank_count,
-        enemy_ranged_count,
-        enemy_assassin_dive_count,
-        enemy_healer_count,
-    )
-    all_enemy_counts_unset = all(not c for c in raw_enemy_counts)
-    any_enemy_count_none = any(c is None for c in raw_enemy_counts)
-    if clean_enemies and (all_enemy_counts_unset or any_enemy_count_none):
+    if clean_enemies and any(
+        c is None
+        for c in (
+            enemy_tank_count,
+            enemy_ranged_count,
+            enemy_assassin_dive_count,
+            enemy_healer_count,
+        )
+    ):
         derived_counts = count_enemy_comp_traits(clean_enemies, _get_default_ddragon())
-        if all_enemy_counts_unset:
+        if enemy_tank_count is None:
             enemy_tank_count = derived_counts["tank"]
+        if enemy_ranged_count is None:
             enemy_ranged_count = derived_counts["ranged"]
+        if enemy_assassin_dive_count is None:
             enemy_assassin_dive_count = derived_counts["assassin_dive"]
+        if enemy_healer_count is None:
             enemy_healer_count = derived_counts["healer"]
-        else:
-            if enemy_tank_count is None:
-                enemy_tank_count = derived_counts["tank"]
-            if enemy_ranged_count is None:
-                enemy_ranged_count = derived_counts["ranged"]
-            if enemy_assassin_dive_count is None:
-                enemy_assassin_dive_count = derived_counts["assassin_dive"]
-            if enemy_healer_count is None:
-                enemy_healer_count = derived_counts["healer"]
 
     enemy_tank_count = int(enemy_tank_count or 0)
     enemy_ranged_count = int(enemy_ranged_count or 0)

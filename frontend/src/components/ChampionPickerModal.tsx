@@ -101,9 +101,19 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && filtered.length > 0) {
-                  e.preventDefault();
-                  onSelect(filtered[0].name);
+                if (e.key === "Enter") {
+                  const q = e.currentTarget.value.trim().toLowerCase();
+                  const firstMatch = indexedChampions.find((entry) => {
+                    if (roleFilter !== "ALL" && !entry.rolesUpper.has(roleFilter)) {
+                      return false;
+                    }
+                    if (!q) return true;
+                    return entry.nameLow.includes(q) || entry.keyLow.includes(q);
+                  });
+                  if (firstMatch) {
+                    e.preventDefault();
+                    onSelect(firstMatch.item.name);
+                  }
                 } else if (e.key === "Escape") {
                   e.stopPropagation();
                   onClose();

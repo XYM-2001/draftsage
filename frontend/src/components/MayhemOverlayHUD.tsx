@@ -169,6 +169,9 @@ export function MayhemOverlayHUD() {
     try {
       const next = await api.hideOverlay();
       setOverlay(next);
+      if (!next.native_overlay_supported && !next.visible) {
+        window.close();
+      }
     } catch {
       window.close();
     } finally {

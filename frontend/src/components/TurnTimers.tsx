@@ -6,7 +6,9 @@ function useCountdownSeconds(
   timeLeftMs: number,
   draftFingerprint: string
 ): number {
-  const [secondsLeft, setSecondsLeft] = useState<number>(0);
+  const [secondsLeft, setSecondsLeft] = useState<number>(() =>
+    isMyTurn && timeLeftMs > 0 ? Math.max(0, Math.ceil(timeLeftMs / 1000)) : 0
+  );
 
   useEffect(() => {
     const targetMs = isMyTurn && timeLeftMs > 0 ? timeLeftMs : 0;
@@ -74,13 +76,19 @@ export const TurnTimerProgressBar = memo(function TurnTimerProgressBar({
 }: TurnTimerProgressBarProps) {
   const secondsLeft = useCountdownSeconds(isMyTurn, timeLeftMs, draftFingerprint);
   if (!isMyTurn) return null;
-  const isUrgent = secondsLeft > 0 && secondsLeft <= 10;
+  const isTimedTurn = timeLeftMs > 0;
+  const isUrgent = isTimedTurn && secondsLeft <= 10;
   const timerPct =
     secondsLeft > 0
       ? Math.min(100, Math.max(4, (secondsLeft / (isAramMode ? 60 : 30)) * 100))
+      : isTimedTurn
+      ? 0
       : 100;
   return (
-    <div className="timer-track" title={`Phase timer: ${secondsLeft}s remaining`}>
+    <div
+      className="timer-track"
+      title={isTimedTurn ? `Phase timer: ${secondsLeft}s remaining` : "Active turn"}
+    >
       <div
         className={`timer-fill ${isBanTurn || isUrgent ? "timer-fill--ban" : ""}`}
         style={{ width: `${timerPct}%` }}

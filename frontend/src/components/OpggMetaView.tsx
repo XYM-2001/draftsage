@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -18,6 +19,7 @@ type MetaRowData = OpggMetaResponse["champions"][number];
 interface OpggMetaViewProps {
   meta: OpggMetaResponse | null;
   loading: boolean;
+  error?: string;
   unavailableNames: Set<string>;
   hidePersonalForm?: boolean;
   onRefresh: () => void;
@@ -299,6 +301,7 @@ const OpggMetaRow = memo(function OpggMetaRow({
 export const OpggMetaView = memo(function OpggMetaView({
   meta,
   loading,
+  error = "",
   unavailableNames,
   hidePersonalForm = false,
   onRefresh,
@@ -391,11 +394,28 @@ export const OpggMetaView = memo(function OpggMetaView({
     return list;
   }, [indexedRows, deferredSearchQuery, dmgFilter, hideTaken, unavailableNames, sortKey, sortDir]);
 
-  if (loading || !meta) {
+  if (!meta) {
+    if (loading) {
+      return (
+        <div className="loading-state">
+          <div className="spinner" />
+          <span>Loading OP.GG win-rate meta leaderboard...</span>
+        </div>
+      );
+    }
     return (
-      <div className="loading-state">
-        <div className="spinner" />
-        <span>Loading OP.GG win-rate meta leaderboard...</span>
+      <div className="empty-state" role="alert">
+        <AlertTriangle size={18} color="#fca5a5" />
+        <p>{error || "Could not load OP.GG win-rate meta leaderboard."}</p>
+        <button
+          id="opgg-meta-retry-btn"
+          type="button"
+          className="btn btn--primary"
+          style={{ padding: "5px 12px", fontSize: 12 }}
+          onClick={onRefresh}
+        >
+          <RefreshCw size={12} /> Retry
+        </button>
       </div>
     );
   }
@@ -451,10 +471,36 @@ export const OpggMetaView = memo(function OpggMetaView({
           {!isAramMode && <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>}
           <span className="field-hint">Click any row to inspect matchups &amp; synergies</span>
         </div>
-        <button type="button" className="btn btn--ghost" style={{ padding: "5px 10px", fontSize: 12 }} onClick={onRefresh}>
-          <RefreshCw size={12} /> Refresh OP.GG
+        <button
+          type="button"
+          className="btn btn--ghost"
+          style={{ padding: "5px 10px", fontSize: 12 }}
+          onClick={onRefresh}
+          disabled={loading}
+          aria-busy={loading || undefined}
+        >
+          <RefreshCw size={12} className={loading ? "spin" : ""} />{" "}
+          {loading ? "Refreshing..." : "Refresh OP.GG"}
         </button>
       </div>
+
+      {error && (
+        <div className="meta-error-banner" role="alert">
+          <div className="meta-error-banner-text">
+            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn--ghost"
+            style={{ padding: "3px 9px", fontSize: 11.5 }}
+            onClick={onRefresh}
+            disabled={loading}
+          >
+            <RefreshCw size={11} className={loading ? "spin" : ""} /> Retry
+          </button>
+        </div>
+      )}
 
       {/* Fast Search + Damage Profile & Availability Filter Bar */}
       <div className="meta-search-row">
@@ -505,7 +551,7 @@ export const OpggMetaView = memo(function OpggMetaView({
         </div>
       </div>
 
-      <div className="meta-table-wrap">
+      <div className={`meta-table-wrap ${loading ? "meta-table-wrap--refreshing" : ""}`}>
         {filteredChampions.length === 0 ? (
           <div className="empty-state" style={{ padding: "28px 16px", display: "grid", gap: 8, justifyItems: "center" }}>
             <p style={{ margin: 0 }}>No champions match your current search or filter.</p>

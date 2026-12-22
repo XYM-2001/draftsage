@@ -862,25 +862,39 @@ class _MacOsVisionOcrWorker:
         self._compiled_bin: Path | None = None
         self._compile_attempted = False
         self._lock = asyncio.Lock()
-        self._tmp_dir = Path(tempfile.mkdtemp(prefix="draftsage_ocr_"))
-        self._swift_script = self._tmp_dir / "vision_ocr.swift"
-        self._swift_script.write_text(_MACOS_VISION_SWIFT_SCRIPT, encoding="utf-8")
+        self._tmp_dir: Path | None = None
+        self._swift_script: Path | None = None
+        self._ensure_workspace()
+
+    def _ensure_workspace(self) -> tuple[Path, Path]:
+        """Ensure temp directory and vision_ocr.swift exist (recreating after aclose/cleanup)."""
+        if self._tmp_dir is None or not self._tmp_dir.exists():
+            self._tmp_dir = Path(tempfile.mkdtemp(prefix="draftsage_ocr_"))
+            self._swift_script = self._tmp_dir / "vision_ocr.swift"
+            self._compiled_bin = None
+            self._compile_attempted = False
+        if self._swift_script is None:
+            self._swift_script = self._tmp_dir / "vision_ocr.swift"
+        if not self._swift_script.is_file():
+            self._swift_script.write_text(_MACOS_VISION_SWIFT_SCRIPT, encoding="utf-8")
+        return self._tmp_dir, self._swift_script
 
     def reset_frame_cache(self) -> None:
         pass
 
     async def _ensure_binary(self) -> Path | None:
+        tmp_dir, swift_script = self._ensure_workspace()
         if self._compile_attempted:
             return self._compiled_bin if (self._compiled_bin and self._compiled_bin.is_file()) else None
         self._compile_attempted = True
         if not self._swiftc_bin:
             return None
-        out_bin = self._tmp_dir / "vision_ocr"
+        out_bin = tmp_dir / "vision_ocr"
         try:
             proc = await asyncio.create_subprocess_exec(
                 self._swiftc_bin,
                 "-O",
-                str(self._swift_script),
+                str(swift_script),
                 "-o",
                 str(out_bin),
                 stdout=asyncio.subprocess.DEVNULL,
@@ -896,7 +910,8 @@ class _MacOsVisionOcrWorker:
 
     async def capture_and_ocr(self) -> tuple[list[OcrLine], list[str] | None]:
         async with self._lock:
-            img_path = self._tmp_dir / "frame.png"
+            tmp_dir, swift_script = self._ensure_workspace()
+            img_path = tmp_dir / "frame.png"
             try:
                 cap = await asyncio.create_subprocess_exec(
                     self._screencapture_bin,
@@ -913,7 +928,7 @@ class _MacOsVisionOcrWorker:
                 if compiled is not None:
                     cmd = [str(compiled), str(img_path)]
                 else:
-                    cmd = [self._swift_bin, str(self._swift_script), str(img_path)]
+                    cmd = [self._swift_bin, str(swift_script), str(img_path)]
 
                 ocr_proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -943,10 +958,17 @@ class _MacOsVisionOcrWorker:
                     pass
 
     async def aclose(self) -> None:
-        try:
-            shutil.rmtree(self._tmp_dir, ignore_errors=True)
-        except Exception:
-            pass
+        async with self._lock:
+            tmp_dir = self._tmp_dir
+            self._tmp_dir = None
+            self._swift_script = None
+            self._compiled_bin = None
+            self._compile_attempted = False
+            if tmp_dir is not None:
+                try:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
 
 class AugmentScreenScanner:

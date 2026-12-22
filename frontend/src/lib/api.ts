@@ -46,7 +46,28 @@ async function request<T>(
     let detail = `HTTP ${res.status}`;
     try {
       const body = await res.json();
-      if (body?.detail) detail = body.detail;
+      if (typeof body?.detail === "string" && body.detail.trim()) {
+        detail = body.detail;
+      } else if (Array.isArray(body?.detail)) {
+        const joined = body.detail
+          .map((d: unknown) => {
+            if (typeof d === "string") return d;
+            if (
+              d &&
+              typeof d === "object" &&
+              "msg" in d &&
+              typeof (d as { msg?: unknown }).msg === "string"
+            ) {
+              return (d as { msg: string }).msg;
+            }
+            return JSON.stringify(d);
+          })
+          .filter(Boolean)
+          .join("; ");
+        if (joined) detail = joined;
+      } else if (body?.detail && typeof body.detail === "object") {
+        detail = JSON.stringify(body.detail);
+      }
     } catch {
       // ignore non-json error body
     }

@@ -53,8 +53,9 @@ function formatAttackSpeed(value: number | undefined): string {
 
 function formatCrit(value: number | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
-  const pct = Math.max(0, Math.min(100, value));
-  return `${Math.round(pct)}%`;
+  if (value <= 0) return "0%";
+  const pct = value <= 1 ? value * 100 : value;
+  return `${Math.round(Math.min(100, pct))}%`;
 }
 
 export const LiveStatsView = memo(function LiveStatsView({

@@ -288,17 +288,23 @@ class StatisticalFallbackProvider(LLMProvider):
         """Map raw composite score onto a smooth, differentiated [58, 96] confidence curve."""
         s = StatisticalFallbackProvider._finite_float(score, 50.0)
         if mode == "ban":
-            z = max(-60.0, min(60.0, -(s - 65.0) / 22.0))
-            raw_conf = 56.0 + 38.0 / (1.0 + math.exp(z))
+            center, scale = 65.0, 22.0
         else:
-            z = max(-60.0, min(60.0, -(s - 90.0) / 26.0))
-            raw_conf = 56.0 + 38.0 / (1.0 + math.exp(z))
-            if top_score is not None:
-                top_s = StatisticalFallbackProvider._finite_float(top_score, s)
-                gap = max(0.0, top_s - s)
-                raw_conf -= min(10.0, gap * 0.25)
-                if rank > 1 and gap > 0.0:
-                    raw_conf = min(raw_conf, 95.0 - min(4.0, (rank - 1) * 1.0))
+            center, scale = 90.0, 26.0
+
+        def _sigmoid(val: float) -> float:
+            z = max(-60.0, min(60.0, -(val - center) / scale))
+            return 56.0 + 40.0 / (1.0 + math.exp(z))
+
+        raw_conf = _sigmoid(s)
+        if top_score is not None:
+            top_s = StatisticalFallbackProvider._finite_float(top_score, s)
+            gap = max(0.0, top_s - s)
+            raw_conf -= min(10.0, gap * 0.25)
+            if rank > 1 and gap >= 0.5:
+                top_conf = int(max(58, min(96, round(_sigmoid(top_s)))))
+                cap = max(58, top_conf - min(4, rank - 1))
+                raw_conf = min(raw_conf, float(cap))
         return int(max(58, min(96, round(raw_conf))))
 
     async def check_availability(self) -> tuple[bool, str]:
@@ -416,7 +422,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     + sample_pen
                 )
                 if not same_role:
-                    base *= 0.72
+                    base = base * 0.72 if base > 0 else base - 4.0
                 fit_tags: list[str] = []
                 if wr >= 52.3 and pr >= min_pick_rate:
                     fit_tags.append("TOP_WR_BAN")
@@ -522,17 +528,25 @@ class StatisticalFallbackProvider(LLMProvider):
                         syn_ally = str(syn.get("ally", "") or "")
                         syn_ally_low = syn_ally.lower()
                         if syn_ally_low in enemy_champs_low:
+                            raw_sd = syn.get("synergy_delta")
+                            if raw_sd is not None:
+                                s_delta = cls._finite_float(raw_sd, 0.0)
+                            else:
+                                syn_wr = cls._finite_float(syn.get("win_rate"), 50.0)
+                                s_delta = syn_wr - 50.0
+                            if s_delta <= 0.0:
+                                continue
                             entry = _ensure_entry(stat, same_role=same_role)
                             if syn_ally_low in entry["synergy_denial_seen"]:
                                 continue
                             entry["synergy_denial_seen"].add(syn_ally_low)
-                            s_delta = abs(float(syn.get("synergy_delta", 2.0)))
                             add_pts = min(18.0 - entry["synergy_denial_bonus"], s_delta * 4.8)
                             if add_pts > 0:
                                 entry["score"] += add_pts
                                 entry["synergy_denial_bonus"] += add_pts
+                            syn_wr_disp = cls._finite_float(syn.get("win_rate"), 50.0 + s_delta)
                             entry["synergy_denial"].append(
-                                f"Denies {syn_ally}+{stat['champion_name']} combo ({syn['win_rate']}% WR)"
+                                f"Denies {syn_ally}+{stat['champion_name']} combo ({syn_wr_disp}% WR)"
                             )
                             _add_tag(entry, "COMBO_DENY")
 
@@ -681,6 +695,7 @@ class StatisticalFallbackProvider(LLMProvider):
         self_intent = str(context.get("self_intent_champion", "") or "")
         ranked = precomputed_scored if precomputed_scored is not None else self.score_ban_candidates(context)
 
+        top_score = float(ranked[0]["score"]) if ranked else None
         recs: list[ChampionRecommendation] = []
         for idx, item in enumerate(ranked[:4], start=1):
             stat = item["stat"]
@@ -753,7 +768,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     f"and {stat.get('pick_rate', 8.0)}% pick rate."
                 )
 
-            conf = self._calibrate_confidence(item["score"], mode="ban", rank=idx)
+            conf = self._calibrate_confidence(item["score"], mode="ban", rank=idx, top_score=top_score)
             protected_names = list(
                 dict.fromkeys(([self_intent] if self_intent else []) + ally_all + comfort_pool)
             )[:3]
@@ -2034,7 +2049,13 @@ class StatisticalFallbackProvider(LLMProvider):
             # Assign primary strategic archetype tag (Comp Fix -> Counter -> Top Win Rate -> Synergy -> Comfort)
             if comp_bonus >= 15.0:
                 tag = "Comp Fix"
-            elif weighted_counter_pts >= 2.0 and not is_low_sample and meta_wr >= 50.5 and comp_bonus >= -5.0:
+            elif (
+                weighted_counter_pts >= 2.0
+                and matchup_delta_mean > 0.0
+                and not is_low_sample
+                and meta_wr >= 50.5
+                and comp_bonus >= -5.0
+            ):
                 tag = "Hard Counter"
             elif wr_rank in {1, 2, 3} and meta_wr >= 52.3 and comp_bonus >= -5.0:
                 tag = "Top Win Rate"
@@ -2048,7 +2069,12 @@ class StatisticalFallbackProvider(LLMProvider):
                 tag = "Comfort + Meta"
             elif weighted_synergy_pts >= 2.5 or comp_bonus >= 8.0:
                 tag = "Team Synergy"
-            elif weighted_counter_pts >= 1.5 and not is_low_sample and comp_bonus >= -5.0:
+            elif (
+                weighted_counter_pts >= 1.5
+                and matchup_delta_mean > 0.0
+                and not is_low_sample
+                and comp_bonus >= -5.0
+            ):
                 tag = "Hard Counter"
             elif (
                 comfort_score >= 3.5
@@ -2835,6 +2861,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     pick_item["tag"] = "Team Synergy"
                 elif (
                     float(pick_item.get("weighted_counter_pts", 0.0) or 0.0) >= 1.5
+                    and float(pick_item.get("matchup_delta_mean", 0.0) or 0.0) > 0.0
                     and not pick_item.get("is_low_sample")
                     and "Hard Counter" not in used_tags
                 ):
@@ -3075,6 +3102,7 @@ class StatisticalFallbackProvider(LLMProvider):
                         AramAugmentRecommendation(
                             id=int(aug.get("id", 0) or 0),
                             name=str(aug.get("name", "")),
+                            rarity=str(aug.get("rarity", "") or ""),
                             tier=a_tier,
                             grade=grade,
                             description=str(aug.get("description", "")),

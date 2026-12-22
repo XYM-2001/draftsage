@@ -801,6 +801,7 @@ class AppStateContainer:
             enemy_ranged_count=live.enemy_ranged_count if same_live_champ else 0,
             enemy_assassin_dive_count=live.enemy_assassin_dive_count if same_live_champ else 0,
             enemy_healer_count=live.enemy_healer_count if same_live_champ else 0,
+            champion_traits=list(info.traits),
         )
         self.overlay_state.evaluation = evaluation
 
@@ -1050,6 +1051,7 @@ class AppStateContainer:
                         self.overlay_state.already_seen.append(s.strip())
                         seen_lower.add(s.strip().lower())
                 self.overlay_state.offered = ["", "", ""]
+                self.overlay_state.rarity = "auto"
                 self.overlay_state.refreshes_available = [True, True, True]
                 self.overlay_state.evaluation = None
                 self.overlay_state.source = "picked"
@@ -1068,6 +1070,7 @@ class AppStateContainer:
                         self.overlay_state.refreshes_available = list(req.refreshes_available)
                     else:
                         self.overlay_state.refreshes_available[idx] = False
+                    self.overlay_state.source = "manual"
                     await self._recompute_overlay_evaluation()
             elif action == "set_slots":
                 if req.offered is not None:
@@ -1079,18 +1082,19 @@ class AppStateContainer:
                     self.overlay_state.refreshes_available = list(req.refreshes_available)
                 if req.picked_augments is not None:
                     self.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
-                if self.overlay_state.source in {"idle", "picked"}:
-                    self.overlay_state.source = "manual"
+                self.overlay_state.source = "manual"
                 await self._recompute_overlay_evaluation()
             elif action == "set_picked":
                 if req.picked_augments is not None:
                     self.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
+                self.overlay_state.source = "manual"
                 await self._recompute_overlay_evaluation()
             elif action == "clear_offer":
                 self.overlay_state.offered = ["", "", ""]
+                self.overlay_state.rarity = "auto"
                 self.overlay_state.refreshes_available = [True, True, True]
                 self.overlay_state.evaluation = None
-                self.overlay_state.source = "idle"
+                self.overlay_state.source = "manual"
             elif action == "reset_match":
                 await self.reset_overlay_for_new_match()
                 return self.overlay_state
@@ -2464,6 +2468,7 @@ def create_app(
             enemy_ranged_count=e_ranged,
             enemy_assassin_dive_count=e_dive,
             enemy_healer_count=e_healers,
+            champion_traits=list(info.traits),
         )
 
         # Keep live overlay HUD in sync whenever user evaluates manually
@@ -2479,8 +2484,7 @@ def create_app(
             if req.already_seen:
                 state.overlay_state.already_seen = [x.strip() for x in req.already_seen if x.strip()]
             state.overlay_state.command_line_headliner = req.command_line_headliner
-            if state.overlay_state.source in {"idle", "picked"}:
-                state.overlay_state.source = "manual"
+            state.overlay_state.source = "manual"
             state.overlay_state.evaluation = evaluation
             await state._broadcast_overlay_state()
 
