@@ -4,20 +4,12 @@ import {
   ChevronDown,
   ChevronUp,
   Dices,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  Flame,
-  Keyboard,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
-  Scan,
   Search,
-  Settings,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
@@ -46,8 +38,6 @@ interface MayhemInGameViewProps {
   onOpenSettings?: () => void;
 }
 
-type RarityFilter = "auto" | "silver" | "gold" | "prismatic";
-type ListRarityFilter = "all" | "silver" | "gold" | "prismatic";
 type ListGradeFilter = "all" | "S+" | "S" | "A" | "low";
 
 interface MatchHistoryStore {
@@ -111,13 +101,6 @@ function rarityClass(rarity: string): string {
   }
 }
 
-function formatGameClock(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${mins}:${String(rem).padStart(2, "0")}`;
-}
-
 function AugmentIcon({ name, iconUrl, size = 28 }: { name: string; iconUrl?: string; size?: number }) {
   const [failedUrl, setFailedUrl] = useState<string>("");
   const failed = Boolean(iconUrl && failedUrl === iconUrl);
@@ -161,7 +144,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   onToast,
   overlayState,
   onOverlayStateChange,
-  onOpenSettings,
 }: MayhemInGameViewProps) {
   const liveChampKey =
     liveGame?.in_game && liveGame.champion_name ? liveGame.champion_name.toLowerCase() : "";
@@ -176,7 +158,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const [champSearchOpen, setChampSearchOpen] = useState(false);
   const [champQuery, setChampQuery] = useState("");
   const deferredChampQuery = useDeferredValue(champQuery);
-  const [scanningOverlay, setScanningOverlay] = useState(false);
   const [togglingOverlay, setTogglingOverlay] = useState(false);
 
   const [catalog, setCatalog] = useState<MayhemAugmentsCatalogResponse | null>(null);
@@ -189,18 +170,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const [focusedSlot, setFocusedSlot] = useState<number | null>(null);
   const [highlightIdx, setHighlightIdx] = useState<number>(0);
 
-  // Offer configuration & persisted per-champion match history (no-duplicate rule)
-  const [rarity, setRarity] = useState<RarityFilter>("auto");
-  const [commandLineHeadliner, setCommandLineHeadliner] = useState(false);
-  const [contextOpen, setContextOpen] = useState(false);
-  const [ctxLevel, setCtxLevel] = useState<number | null>(null);
-  const [ctxBuild, setCtxBuild] = useState<string>("");
-  const [ctxThreats, setCtxThreats] = useState<{
-    tanks: boolean;
-    poke: boolean;
-    dive: boolean;
-    healers: boolean;
-  }>({ tanks: false, poke: false, dive: false, healers: false });
+  // Persisted per-champion match history (no-duplicate rule)
   const [historyByChamp, setHistoryByChamp] = useState<Record<string, MatchHistoryStore>>(() => ({
     [championName.toLowerCase()]: loadMatchHistory(championName),
   }));
@@ -232,7 +202,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   // Full OP.GG Tier List filters
   const [listSearch, setListSearch] = useState("");
   const deferredListSearch = useDeferredValue(listSearch);
-  const [listRarity, setListRarity] = useState<ListRarityFilter>("all");
   const [listGrade, setListGrade] = useState<ListGradeFilter>("all");
   const [showAllTierRows, setShowAllTierRows] = useState(false);
 
@@ -398,14 +367,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         Boolean(overlayState.refreshes_available?.[1] ?? true),
         Boolean(overlayState.refreshes_available?.[2] ?? true),
       ]);
-      if (
-        overlayState.rarity === "silver" ||
-        overlayState.rarity === "gold" ||
-        overlayState.rarity === "prismatic" ||
-        overlayState.rarity === "auto"
-      ) {
-        setRarity(overlayState.rarity);
-      }
       if (overlayState.evaluation) {
         setRawEvaluation(overlayState.evaluation);
       }
@@ -444,40 +405,25 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     if (!championName || activeOffered.length === 0) {
       return;
     }
-    const effLevel = ctxLevel ?? (sameLiveChampion ? liveLevelForEval || null : null);
-    const effBuild = ctxBuild || liveBuildArch;
-    const effTanks = ctxThreats.tanks ? 2 : null;
-    const effPoke = ctxThreats.poke ? 3 : null;
-    const effDive = ctxThreats.dive ? 2 : null;
-    const effHealers = ctxThreats.healers ? 2 : null;
+    const effLevel = sameLiveChampion ? liveLevelForEval || null : null;
+    const effBuild = liveBuildArch;
 
     const cacheKey = JSON.stringify([
       championName.toLowerCase(),
       slotQueries,
-      rarity,
+      "auto",
       slotRefreshes,
       combinedSeen,
       pickedAugments,
-      commandLineHeadliner,
+      false,
       effLevel,
       liveTimeForEval,
       liveItemsKey,
       effBuild,
       liveEnemiesKey,
-      effTanks,
-      effPoke,
-      effDive,
-      effHealers,
     ]);
 
     const curOverlay = overlayStateRef.current;
-    const hasManualCtxOverride =
-      ctxLevel !== null ||
-      Boolean(ctxBuild) ||
-      ctxThreats.tanks ||
-      ctxThreats.poke ||
-      ctxThreats.dive ||
-      ctxThreats.healers;
     const overlaySeenSet = new Set(
       [...(curOverlay?.picked_augments || []), ...(curOverlay?.already_seen || [])].map((s) =>
         s.trim().toLowerCase()
@@ -486,10 +432,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     const overlayMatchesCurrentOffer = Boolean(
       curOverlay &&
         curOverlay.evaluation &&
-        !hasManualCtxOverride &&
         curOverlay.champion_name.toLowerCase() === championName.toLowerCase() &&
-        curOverlay.rarity === rarity &&
-        curOverlay.command_line_headliner === commandLineHeadliner &&
+        curOverlay.rarity === "auto" &&
+        !curOverlay.command_line_headliner &&
         [0, 1, 2].every(
           (i) =>
             (curOverlay.offered[i] || "").trim().toLowerCase() ===
@@ -505,20 +450,20 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       return {
         champion_name: championName,
         offered: [...slotQueries],
-        rarity,
+        rarity: "auto" as const,
         refreshes_available: [...slotRefreshes],
         already_seen: combinedSeen,
-        command_line_headliner: commandLineHeadliner,
+        command_line_headliner: false,
         picked_augments: pickedAugments,
         player_level: effLevel,
         game_time_seconds: sameLiveChampion ? curLive?.game_time_seconds ?? null : null,
         items: sameLiveChampion ? curLive?.items ?? [] : [],
         build_archetype: effBuild,
         enemy_champions: sameLiveChampion ? curLive?.enemy_champions ?? [] : [],
-        enemy_tank_count: effTanks,
-        enemy_ranged_count: effPoke,
-        enemy_assassin_dive_count: effDive,
-        enemy_healer_count: effHealers,
+        enemy_tank_count: sameLiveChampion ? curLive?.enemy_tank_count ?? null : null,
+        enemy_ranged_count: sameLiveChampion ? curLive?.enemy_ranged_count ?? null : null,
+        enemy_assassin_dive_count: sameLiveChampion ? curLive?.enemy_assassin_dive_count ?? null : null,
+        enemy_healer_count: sameLiveChampion ? curLive?.enemy_healer_count ?? null : null,
       };
     };
 
@@ -587,19 +532,14 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     activeOffered.length,
     slotQueries,
     slotRefreshes,
-    rarity,
     combinedSeen,
     pickedAugments,
-    commandLineHeadliner,
     sameLiveChampion,
     liveLevelForEval,
     liveTimeForEval,
     liveItemsKey,
     liveBuildArch,
     liveEnemiesKey,
-    ctxLevel,
-    ctxBuild,
-    ctxThreats,
     recordLocalOfferKey,
   ]);
 
@@ -702,14 +642,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         slotInputRefs.current[nextEmpty]?.focus();
       }
     }, 20);
-  }, []);
-
-  const handleToggleSlotRefresh = useCallback((slotIdx: number) => {
-    setSlotRefreshes((prev) => {
-      const next: [boolean, boolean, boolean] = [...prev];
-      next[slotIdx] = !next[slotIdx];
-      return next;
-    });
   }, []);
 
   const handleSlotRerolledInGame = useCallback(
@@ -823,17 +755,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     const seenLower = new Set(combinedSeen.map((s) => s.toLowerCase()));
     const available = activeCatalog.augments.filter((a) => !seenLower.has(a.name.toLowerCase()));
 
-    let targetRarity: string = rarity;
-    if (targetRarity === "auto") {
-      const viableRarities = (["silver", "gold", "prismatic"] as const).filter(
-        (r) => available.filter((a) => a.rarity === r).length >= 3
-      );
-      if (viableRarities.length > 0) {
-        targetRarity = viableRarities[Math.floor(Math.random() * viableRarities.length)];
-      } else {
-        targetRarity = "all";
-      }
-    }
+    const viableRarities = (["silver", "gold", "prismatic"] as const).filter(
+      (r) => available.filter((a) => a.rarity === r).length >= 3
+    );
+    const targetRarity =
+      viableRarities.length > 0
+        ? viableRarities[Math.floor(Math.random() * viableRarities.length)]
+        : "all";
 
     let pool =
       targetRarity !== "all"
@@ -858,15 +786,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         ? `${targetRarity[0].toUpperCase()}${targetRarity.slice(1)} `
         : "";
     onToast(`Dealt 3 random ${label}augments for ${championName} — check your verdict!`, "info");
-  }, [activeCatalog, combinedSeen, rarity, championName, onToast]);
-
-  const handlePreviewPopupHud = useCallback(() => {
-    window.open(
-      "/?mode=overlay",
-      "draftsage_augment_hud",
-      "width=860,height=320,menubar=no,toolbar=no,location=no,status=no"
-    );
-  }, []);
+  }, [activeCatalog, combinedSeen, championName, onToast]);
 
   const handleToggleHudOverlay = useCallback(async () => {
     setTogglingOverlay(true);
@@ -874,7 +794,11 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       const next = await api.toggleOverlay();
       onOverlayStateChange?.(next);
       if (next.visible && !next.native_overlay_supported) {
-        handlePreviewPopupHud();
+        window.open(
+          "/?mode=overlay",
+          "draftsage_augment_hud",
+          "width=860,height=320,menubar=no,toolbar=no,location=no,status=no"
+        );
       }
       onToast(
         next.visible
@@ -889,44 +813,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     } finally {
       setTogglingOverlay(false);
     }
-  }, [onOverlayStateChange, handlePreviewPopupHud, onToast]);
-
-  const handleScanOverlayScreen = useCallback(async () => {
-    setScanningOverlay(true);
-    try {
-      const next = await api.scanOverlayScreen();
-      if (next.source === "auto_ocr" && next.offered.some((s) => s.trim())) {
-        // Explicit user scan always applies detected cards even if previously seen/submitted
-        lastOcrSigRef.current = "";
-        localSubmittedOfferKeysRef.current.clear();
-        lastSyncedCacheKeyRef.current = "";
-      }
-      onOverlayStateChange?.(next);
-      if (next.source === "auto_ocr" && next.offered.some((s) => s.trim())) {
-        onToast(
-          `Detected ${next.offered.filter((s) => s.trim()).length} augment cards (${Math.round(
-            next.detection_confidence * 100
-          )}% conf · ${next.last_scan_latency_ms}ms)`,
-          "success"
-        );
-      } else if (next.last_scan_error) {
-        onToast(`OCR scan issue: ${next.last_scan_error}`, "warn");
-      } else if (next.ocr_backend === "unavailable") {
-        onToast(
-          "OS screen OCR is available on Windows desktop / macOS — type slots below or use Live Client mode.",
-          "info"
-        );
-      } else {
-        onToast(
-          "No augment selection cards detected on primary monitor yet.",
-          "info"
-        );
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Screen scan failed.", "warn");
-    } finally {
-      setScanningOverlay(false);
-    }
   }, [onOverlayStateChange, onToast]);
 
   // Direct 0..2 screen slot map (sparse-slot safe!)
@@ -939,9 +825,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     return map;
   }, [evaluation]);
 
-  // Infer sibling slot rarity in Auto mode so Slot 2 & 3 autocomplete prioritizes the same rarity!
+  // Infer sibling slot rarity automatically so Slot 2 & 3 autocomplete prioritizes the same rarity
   const inferredSiblingRarity = useMemo(() => {
-    if (rarity !== "auto" || !activeCatalog) return "";
+    if (!activeCatalog) return "";
     for (let i = 0; i < 3; i++) {
       if (i === focusedSlot) continue;
       const q = slotQueries[i].trim().toLowerCase();
@@ -952,7 +838,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       }
     }
     return "";
-  }, [rarity, activeCatalog, slotQueries, focusedSlot]);
+  }, [activeCatalog, slotQueries, focusedSlot]);
 
   // Autocomplete candidates for the currently focused slot
   const slotSuggestions = useMemo(() => {
@@ -967,7 +853,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     const seenLower = new Set(combinedSeen.map((s) => s.toLowerCase()));
 
     const pool = activeCatalog.augments.filter((a) => {
-      if (rarity !== "auto" && a.rarity !== rarity) return false;
       if (otherSlots.has(a.name.toLowerCase())) return false;
       if (seenLower.has(a.name.toLowerCase())) return false;
       if (!q) return true;
@@ -978,7 +863,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       );
     });
     pool.sort((a, b) => {
-      // Prioritize same rarity as sibling slots when Offer Rarity is Auto
+      // Prioritize same rarity as sibling slots automatically
       if (inferredSiblingRarity) {
         const ar = a.rarity === inferredSiblingRarity ? 0 : 1;
         const br = b.rarity === inferredSiblingRarity ? 0 : 1;
@@ -992,7 +877,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       return a.tier - b.tier || b.strength_score - a.strength_score;
     });
     return pool.slice(0, 8);
-  }, [focusedSlot, activeCatalog, slotQueries, rarity, combinedSeen, inferredSiblingRarity]);
+  }, [focusedSlot, activeCatalog, slotQueries, combinedSeen, inferredSiblingRarity]);
 
   const clampedHighlightIdx =
     slotSuggestions.length > 0 ? Math.min(highlightIdx, slotSuggestions.length - 1) : 0;
@@ -1011,7 +896,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     const q = deferredListSearch.trim().toLowerCase();
     return indexedAugments
       .filter(({ item: a, nameLow, descLow }) => {
-        if (listRarity !== "all" && a.rarity !== listRarity) return false;
         if (listGrade === "S+" && a.grade !== "S+") return false;
         if (listGrade === "S" && a.grade !== "S") return false;
         if (listGrade === "A" && a.grade !== "A") return false;
@@ -1022,7 +906,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         return true;
       })
       .map((entry) => entry.item);
-  }, [indexedAugments, deferredListSearch, listRarity, listGrade]);
+  }, [indexedAugments, deferredListSearch, listGrade]);
 
   const visibleTierList = showAllTierRows ? filteredTierList : filteredTierList.slice(0, 60);
   const slotQuerySet = useMemo(
@@ -1180,10 +1064,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
               >
                 <Radio size={11} />
                 {liveGame?.in_game ? (
-                  <span>
-                    Live · Lv {liveGame.level} · {formatGameClock(liveGame.game_time_seconds)}
-                    {liveGame.can_select_augment_now ? " · Pick!" : ""}
-                  </span>
+                  <span>Live · Lv {liveGame.level}</span>
                 ) : (
                   <span>Standby</span>
                 )}
@@ -1220,89 +1101,31 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             disabled={togglingOverlay}
             title="Keep League in Borderless Windowed so the always-on-top augment HUD appears automatically above augment cards without alt-tabbing."
           >
-            {overlayState?.visible ? <EyeOff size={12} /> : <Eye size={12} />}
             {overlayState?.visible ? "HUD On" : "Overlay HUD"}
-          </button>
-          <button
-            id="mayhem-scan-screen-btn"
-            type="button"
-            className="btn btn--ghost"
-            onClick={() => void handleScanOverlayScreen()}
-            disabled={scanningOverlay || overlayState?.ocr_scanning}
-            title="Capture primary screen & detect 3 augment cards via OS OCR"
-          >
-            <Scan size={12} className={scanningOverlay ? "spin" : ""} />
-            {scanningOverlay || overlayState?.ocr_scanning ? "Scanning..." : "Scan"}
-          </button>
-          <button
-            id="mayhem-preview-hud-btn"
-            type="button"
-            className="btn btn--ghost"
-            onClick={handlePreviewPopupHud}
-            title="Open compact standalone Augment HUD popup (?mode=overlay)"
-          >
-            <ExternalLink size={12} /> Preview
           </button>
           <button
             id="mayhem-sync-live-btn"
             type="button"
             className="btn btn--ghost"
-            onClick={handleSyncLiveGame}
-            disabled={syncingLive}
-            title="Read-only check of official Riot Live Client Data API (127.0.0.1:2999)"
+            onClick={() => {
+              void handleSyncLiveGame();
+              void loadCatalog(championName, true);
+            }}
+            disabled={syncingLive || loadingCatalog}
+            title="Sync live Riot Client match state and refresh OP.GG augment rankings"
           >
-            <RefreshCw size={12} className={syncingLive ? "spin" : ""} />
-            {syncingLive ? "Checking..." : "Sync"}
+            <RefreshCw size={12} className={syncingLive || loadingCatalog ? "spin" : ""} />
+            {syncingLive || loadingCatalog ? "Syncing..." : "Sync"}
           </button>
-          <button
-            id="mayhem-refresh-opgg-btn"
-            type="button"
-            className="btn btn--ghost btn--icon"
-            onClick={() => void loadCatalog(championName, true)}
-            disabled={loadingCatalog}
-            title="Refresh live OP.GG augment rankings"
-            aria-label="Refresh OP.GG"
-          >
-            <Sparkles size={13} className={loadingCatalog ? "spin" : ""} />
-          </button>
-          {onOpenSettings && (
-            <button
-              id="mayhem-overlay-settings-btn"
-              type="button"
-              className="btn btn--ghost btn--icon"
-              onClick={onOpenSettings}
-              title="Configure Overlay position, opacity & auto-OCR"
-              aria-label="Overlay settings"
-            >
-              <Settings size={13} />
-            </button>
-          )}
         </div>
       </div>
 
       {/* Main Split: Offer Evaluator + Full OP.GG Tier List */}
       <div className="panel mayhem-evaluator-panel">
         <div className="mayhem-offer-toolbar">
-          <div className="mayhem-rarity-group" role="group" aria-label="Augment Rarity Filter">
-            <span className="kpi-label">Offer Rarity:</span>
-            {(["auto", "silver", "gold", "prismatic"] as const).map((r) => (
-              <button
-                key={r}
-                id={`mayhem-rarity-${r}`}
-                type="button"
-                className={`pill-btn ${
-                  rarity === r ? `pill-btn--gold mayhem-rarity-pill--${r}` : ""
-                }`}
-                onClick={() => setRarity(r)}
-              >
-                {r === "auto"
-                  ? inferredSiblingRarity
-                    ? `Auto (${inferredSiblingRarity[0].toUpperCase()}${inferredSiblingRarity.slice(1)})`
-                    : "Auto"
-                  : `${r[0].toUpperCase()}${r.slice(1)}`}
-              </button>
-            ))}
-          </div>
+          <span className="field-hint" style={{ margin: 0 }}>
+            {!evaluation ? "Enter 3 offered augments or pick below" : "Augment Offer"}
+          </span>
 
           <div className="mayhem-offer-actions">
             <button
@@ -1316,137 +1139,23 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             >
               <Dices size={12} /> Random 3
             </button>
-            {(() => {
-              const activeCount =
-                (ctxLevel !== null ? 1 : 0) +
-                (ctxBuild ? 1 : 0) +
-                Object.values(ctxThreats).filter(Boolean).length;
-              return (
-                <button
-                  id="mayhem-context-toggle-btn"
-                  type="button"
-                  className={`pill-btn ${contextOpen || activeCount > 0 ? "pill-btn--gold" : ""}`}
-                  onClick={() => setContextOpen((v) => !v)}
-                  title="Manually tune level, build archetype, and enemy threats for instant augment re-scoring"
-                >
-                  <Settings size={11} /> Context{activeCount > 0 ? ` (${activeCount})` : ""}
-                </button>
-              );
-            })()}
-            <button
-              id="mayhem-command-line-toggle"
-              type="button"
-              className={`pill-btn ${commandLineHeadliner ? "pill-btn--gold" : ""}`}
-              aria-pressed={commandLineHeadliner}
-              onClick={() => setCommandLineHeadliner((v) => !v)}
-              title="Enable if Command Line Headliner is active (refreshes upgrade rarity Silver -> Gold -> Prismatic)"
-            >
-              <Flame size={12} /> Cmd Line
-            </button>
-            <button
-              id="mayhem-clear-slots-btn"
-              type="button"
-              className="btn btn--ghost"
-              style={{ padding: "5px 10px", fontSize: 12 }}
-              onClick={handleClearSlots}
-              disabled={activeOffered.length === 0}
-              title="Clear all 3 offer slots (Shortcut: C)"
-            >
-              <RotateCcw size={12} /> Clear
-            </button>
+            {activeOffered.length > 0 && (
+              <button
+                id="mayhem-clear-slots-btn"
+                type="button"
+                className="btn btn--ghost"
+                style={{ padding: "5px 10px", fontSize: 12 }}
+                onClick={handleClearSlots}
+                title="Clear all 3 offer slots (Shortcut: C)"
+              >
+                <RotateCcw size={12} /> Clear
+              </button>
+            )}
           </div>
         </div>
 
-        {contextOpen && (
-          <div id="mayhem-context-bar" className="mayhem-context-panel" aria-label="Match Context Tuning">
-            <div className="mayhem-context-row">
-              <span className="kpi-label">Round / Level</span>
-              <div className="filter-pills">
-                {([null, 3, 7, 11, 15] as const).map((lvl) => (
-                  <button
-                    key={lvl === null ? "auto" : `lvl-${lvl}`}
-                    id={`mayhem-ctx-lvl-${lvl === null ? "auto" : lvl}`}
-                    type="button"
-                    className={`pill-btn ${ctxLevel === lvl ? "pill-btn--gold" : ""}`}
-                    onClick={() => setCtxLevel(lvl)}
-                  >
-                    {lvl === null ? "Auto" : `Lvl ${lvl}`}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="mayhem-context-row">
-              <span className="kpi-label">Your Build</span>
-              <div className="filter-pills">
-                {(
-                  [
-                    ["", "Auto"],
-                    ["ap_caster", "AP"],
-                    ["ad_crit", "Crit"],
-                    ["ad_onhit", "On-Hit"],
-                    ["ad_lethality", "Lethality"],
-                    ["tank_hp", "Tank"],
-                    ["bruiser", "Bruiser"],
-                    ["enchanter", "Enchanter"],
-                  ] as const
-                ).map(([val, lbl]) => (
-                  <button
-                    key={val || "auto"}
-                    id={`mayhem-ctx-build-${val || "auto"}`}
-                    type="button"
-                    className={`pill-btn ${ctxBuild === val ? "pill-btn--gold" : ""}`}
-                    onClick={() => setCtxBuild(val)}
-                  >
-                    {lbl}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="mayhem-context-row">
-              <span className="kpi-label">Enemy Threats</span>
-              <div className="filter-pills">
-                {(
-                  [
-                    ["tanks", "2+ Tanks"],
-                    ["poke", "3+ Poke"],
-                    ["dive", "2+ Dive"],
-                    ["healers", "2+ Healers"],
-                  ] as const
-                ).map(([key, lbl]) => (
-                  <button
-                    key={key}
-                    id={`mayhem-ctx-threat-${key}`}
-                    type="button"
-                    className={`pill-btn ${ctxThreats[key] ? "pill-btn--active" : ""}`}
-                    onClick={() =>
-                      setCtxThreats((prev) => ({ ...prev, [key]: !prev[key] }))
-                    }
-                  >
-                    {lbl}
-                  </button>
-                ))}
-                <button
-                  id="mayhem-ctx-reset-btn"
-                  type="button"
-                  className="btn btn--ghost"
-                  style={{ padding: "3px 9px", fontSize: 11 }}
-                  onClick={() => {
-                    setCtxLevel(null);
-                    setCtxBuild("");
-                    setCtxThreats({ tanks: false, poke: false, dive: false, healers: false });
-                  }}
-                >
-                  Reset
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Instant Decision & Refresh Recommendation Hero Banner */}
-        {evaluation ? (
+        {evaluation && (
           <div
             id="mayhem-verdict-banner"
             className={`mayhem-verdict-banner ${verdictToneClass}`}
@@ -1466,64 +1175,36 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   {evaluation.active_rarity !== "unknown"
                     ? `${evaluation.active_rarity.toUpperCase()} POOL`
                     : "CHAMPION POOL"}
-                  {evaluation.command_line_headliner &&
-                  evaluation.refresh_target_rarity !== evaluation.active_rarity
-                    ? ` → ${evaluation.refresh_target_rarity.toUpperCase()}`
-                    : ""}
                 </span>
               </div>
               <h2 id="mayhem-verdict-headline" className="mayhem-verdict-headline">
                 {evaluation.headline}
               </h2>
               <p className="mayhem-verdict-detail">{evaluation.detail}</p>
-              {(() => {
-                const verdictTags = [
-                  ...(evaluation.context_summary || []).map((ctx) => ({
-                    key: `ctx-${ctx}`,
-                    label: ctx,
-                    cls: "mayhem-factor-tag mayhem-factor-tag--ctx",
-                  })),
-                  ...(evaluation.refresh_factors || []).map((rf) => ({
-                    key: `rf-${rf}`,
-                    label: rf,
-                    cls: "mayhem-factor-tag mayhem-factor-tag--rf",
-                  })),
-                ].slice(0, 3);
-                if (verdictTags.length === 0) return null;
-                return (
-                  <div className="mayhem-context-strip">
-                    {verdictTags.map((tag) => (
-                      <span key={tag.key} className={tag.cls}>
-                        {tag.label}
-                      </span>
-                    ))}
-                  </div>
-                );
-              })()}
             </div>
 
             <div className="mayhem-verdict-kpis">
               <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Upgrade Chance</span>
+                <span className="mayhem-kpi-label">Upgrade %</span>
                 <span id="mayhem-kpi-upgrade" className="mayhem-kpi-val">
                   {evaluation.upgrade_probability_pct.toFixed(0)}%
                 </span>
               </div>
               <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Hit S+ / S</span>
+                <span className="mayhem-kpi-label">S+/S %</span>
                 <span className="mayhem-kpi-val">{evaluation.top_tier_hit_pct.toFixed(0)}%</span>
               </div>
               <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Hit S+</span>
+                <span className="mayhem-kpi-label">S+ %</span>
                 <span className="mayhem-kpi-val">{evaluation.s_plus_hit_pct.toFixed(0)}%</span>
               </div>
               <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Unseen Pool</span>
+                <span className="mayhem-kpi-label">Unseen</span>
                 <span className="mayhem-kpi-val">
-                  {evaluation.pool_remaining} left
+                  {evaluation.pool_remaining}
                   {evaluation.expected_strength_gain > 0 && (
                     <span className="mayhem-kpi-sub">
-                      +{evaluation.expected_strength_gain.toFixed(1)} avg gain
+                      +{evaluation.expected_strength_gain.toFixed(1)} avg
                     </span>
                   )}
                 </span>
@@ -1578,10 +1259,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
               </div>
             )}
           </div>
-        ) : (
-          <div className="mayhem-empty-verdict">
-            Type your 3 offered augments below or click any card in the tier list.
-          </div>
         )}
 
         {/* 3 In-Game Offer Slots */}
@@ -1626,22 +1303,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     )}
                   </span>
                   <div className="mayhem-slot-head-actions">
-                    <button
-                      id={`mayhem-slot-refresh-toggle-${slotIdx}`}
-                      type="button"
-                      className={`mayhem-refresh-pill ${
-                        refreshReady ? "mayhem-refresh-pill--ready" : "mayhem-refresh-pill--used"
-                      }`}
-                      onClick={() => handleToggleSlotRefresh(slotIdx)}
-                      title={
-                        refreshReady
-                          ? "Per-slot refresh is still available (click to mark used)"
-                          : "Per-slot refresh already spent (click to restore)"
-                      }
-                    >
-                      <RefreshCw size={11} />
-                      {refreshReady ? "Ready" : "Used"}
-                    </button>
                     {val && (
                       <button
                         type="button"
@@ -1759,65 +1420,41 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                           const effScore = ev.effective_strength_score ?? ev.strength_score;
                           const delta = ev.context_delta ?? 0;
                           return (
-                            <>
-                              <div className="mayhem-slot-meter-wrap">
-                                <div className="mayhem-strength-meter">
-                                  <div
-                                    className={`mayhem-strength-fill ${
-                                      effScore >= 78
-                                        ? "mayhem-strength-fill--high"
-                                        : effScore >= 52
-                                        ? "mayhem-strength-fill--mid"
-                                        : "mayhem-strength-fill--low"
-                                    }`}
-                                    style={{ width: `${Math.max(4, Math.min(100, effScore))}%` }}
-                                  />
-                                </div>
-                                <span className="mono" style={{ fontSize: 11.5, fontWeight: 700 }}>
-                                  {effScore.toFixed(0)}/100
+                            <div className="mayhem-slot-meter-wrap">
+                              <div className="mayhem-strength-meter">
+                                <div
+                                  className={`mayhem-strength-fill ${
+                                    effScore >= 78
+                                      ? "mayhem-strength-fill--high"
+                                      : effScore >= 52
+                                      ? "mayhem-strength-fill--mid"
+                                      : "mayhem-strength-fill--low"
+                                  }`}
+                                  style={{ width: `${Math.max(4, Math.min(100, effScore))}%` }}
+                                />
+                              </div>
+                              <span className="mono" style={{ fontSize: 11.5, fontWeight: 700 }}>
+                                {effScore.toFixed(0)}/100
+                              </span>
+                              {Math.abs(delta) >= 0.8 && (
+                                <span
+                                  className={`mayhem-delta-chip ${
+                                    delta > 0 ? "mayhem-delta-chip--pos" : "mayhem-delta-chip--neg"
+                                  }`}
+                                  title={`Context adjustment (${delta > 0 ? "+" : ""}${delta.toFixed(
+                                    1
+                                  )}) over baseline OP.GG score ${(
+                                    ev.base_strength_score ?? ev.strength_score
+                                  ).toFixed(0)}`}
+                                >
+                                  {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
                                 </span>
-                                {Math.abs(delta) >= 0.8 && (
-                                  <span
-                                    className={`mayhem-delta-chip ${
-                                      delta > 0 ? "mayhem-delta-chip--pos" : "mayhem-delta-chip--neg"
-                                    }`}
-                                    title={`Context adjustment (${delta > 0 ? "+" : ""}${delta.toFixed(
-                                      1
-                                    )}) over baseline OP.GG score ${(
-                                      ev.base_strength_score ?? ev.strength_score
-                                    ).toFixed(0)}`}
-                                  >
-                                    {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="mayhem-slot-metrics">
-                                {ev.strength_band && <span>{ev.strength_band}</span>}
-                                {ev.pool_rank > 0 && (
-                                  <span>
-                                    · #{ev.pool_rank}/{ev.pool_total}
-                                  </span>
-                                )}
-                                <span>· Top {Math.max(1, Math.round(100 - ev.percentile))}%</span>
-                                {ev.sample_confidence === "low" && (
-                                  <span className="hud-low-sample">Low Sample</span>
-                                )}
-                              </div>
-                            </>
+                              )}
+                            </div>
                           );
                         })()}
                       </div>
                     </div>
-
-                    {ev.factor_tags && ev.factor_tags.length > 0 && (
-                      <div className="mayhem-slot-factor-row">
-                        {ev.factor_tags.slice(0, 2).map((tag) => (
-                          <span key={tag} className="mayhem-factor-tag">
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    )}
 
                     {ev.matched && (() => {
                       const isLockedOutranked =
@@ -1866,7 +1503,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                       );
                     })()}
 
-                    {ev.description && <p className="mayhem-slot-desc">{ev.description}</p>}
                     <p className="mayhem-slot-reason">{ev.reason}</p>
 
                     <div className="mayhem-slot-footer-btns">
@@ -1955,14 +1591,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             </button>
           </div>
         )}
-
-        <div className="mayhem-shortcut-strip">
-          <Keyboard size={12} />
-          <span>
-            Quick Keys: <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> focus slot · <kbd>Tab</kbd> /{" "}
-            <kbd>Enter</kbd> pick suggestion · <kbd>C</kbd> clear slots · <kbd>Esc</kbd> close menu
-          </span>
-        </div>
       </div>
 
       {/* Full Searchable Live OP.GG Champion Augment Tier List */}
@@ -1982,19 +1610,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                 onChange={(e) => setListSearch(e.target.value)}
                 placeholder="Filter augments..."
               />
-            </div>
-
-            <div className="filter-pills">
-              {(["all", "prismatic", "gold", "silver"] as const).map((r) => (
-                <button
-                  key={r}
-                  type="button"
-                  className={`pill-btn ${listRarity === r ? "pill-btn--gold" : ""}`}
-                  onClick={() => setListRarity(r)}
-                >
-                  {r === "all" ? "All" : r[0].toUpperCase() + r.slice(1)}
-                </button>
-              ))}
             </div>
 
             <div className="filter-pills">

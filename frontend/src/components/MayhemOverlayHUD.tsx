@@ -1,14 +1,9 @@
 import {
   Check,
-  EyeOff,
   Flame,
-  Maximize2,
-  Minimize2,
   RefreshCw,
-  RotateCcw,
   Scan,
   Sparkles,
-  Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, buildWsUrl } from "../lib/api";
@@ -32,19 +27,6 @@ function gradeClass(grade: string): string {
       return "aug-grade aug-grade--c";
     default:
       return "aug-grade aug-grade--d";
-  }
-}
-
-function rarityClass(rarity: string): string {
-  switch (rarity) {
-    case "prismatic":
-      return "aug-rarity aug-rarity--prismatic";
-    case "gold":
-      return "aug-rarity aug-rarity--gold";
-    case "silver":
-      return "aug-rarity aug-rarity--silver";
-    default:
-      return "aug-rarity";
   }
 }
 
@@ -179,18 +161,6 @@ export function MayhemOverlayHUD() {
     }
   }, []);
 
-  const handleToggleCompact = useCallback(async () => {
-    setBusyAction("compact");
-    try {
-      const next = await api.overlayAction({ action: "toggle_compact" });
-      setOverlay(next);
-    } catch {
-      // ignore transient error
-    } finally {
-      setBusyAction("");
-    }
-  }, []);
-
   const handlePickSlot = useCallback(async (slotIndex: number, augName: string) => {
     if (!augName) return;
     setBusyAction(`pick:${slotIndex}`);
@@ -215,18 +185,6 @@ export function MayhemOverlayHUD() {
         action: "refresh_slot",
         slot_index: slotIndex,
       });
-      setOverlay(next);
-    } catch {
-      // ignore transient error
-    } finally {
-      setBusyAction("");
-    }
-  }, []);
-
-  const handleResetMatch = useCallback(async () => {
-    setBusyAction("reset");
-    try {
-      const next = await api.overlayAction({ action: "reset_match" });
       setOverlay(next);
     } catch {
       // ignore transient error
@@ -319,15 +277,6 @@ export function MayhemOverlayHUD() {
                 : "READY"}
             </span>
           </div>
-          {evaluation?.context_summary && evaluation.context_summary.length > 0 && (
-            <div className="hud-context-chips">
-              {evaluation.context_summary.slice(0, 3).map((chip) => (
-                <span key={chip} className="hud-context-chip">
-                  {chip}
-                </span>
-              ))}
-            </div>
-          )}
         </div>
 
         <div className="hud-controls">
@@ -343,35 +292,14 @@ export function MayhemOverlayHUD() {
             <span>{overlay?.ocr_scanning ? "Scanning" : "Scan"}</span>
           </button>
           <button
-            id="hud-compact-btn"
-            type="button"
-            className="hud-icon-btn"
-            onClick={() => void handleToggleCompact()}
-            disabled={busyAction === "compact"}
-            title={compact ? "Expand full 3-card HUD" : "Compact top bar mode"}
-          >
-            {compact ? <Maximize2 size={12} /> : <Minimize2 size={12} />}
-          </button>
-          {(overlay?.picked_augments?.length ?? 0) > 0 && (
-            <button
-              id="hud-reset-btn"
-              type="button"
-              className="hud-icon-btn"
-              onClick={() => void handleResetMatch()}
-              disabled={busyAction === "reset"}
-              title="Reset picked augments for new match"
-            >
-              <RotateCcw size={12} />
-            </button>
-          )}
-          <button
             id="hud-hide-btn"
             type="button"
             className="hud-icon-btn hud-icon-btn--close"
             onClick={() => void handleHide()}
             title="Hide HUD overlay (Esc)"
+            aria-label="Hide HUD overlay"
           >
-            <EyeOff size={12} />
+            ×
           </button>
         </div>
       </header>
@@ -387,24 +315,7 @@ export function MayhemOverlayHUD() {
                 <RefreshCw size={14} />
               )}
               <span className="hud-verdict-headline">{evaluation.headline}</span>
-              <span className="hud-engine-tag">
-                <Zap size={10} /> Instant · 0 AI
-              </span>
             </div>
-            {!compact && evaluation.refresh_factors && evaluation.refresh_factors.length > 0 && (() => {
-              const hudFactors = evaluation.refresh_factors
-                .filter((rf) => !rf.toLowerCase().startsWith("live factors:"))
-                .slice(0, 2);
-              return hudFactors.length > 0 ? (
-                <div className="hud-refresh-factors">
-                  {hudFactors.map((rf) => (
-                    <span key={rf} className="hud-factor-pill" title={rf}>
-                      {rf}
-                    </span>
-                  ))}
-                </div>
-              ) : null;
-            })()}
           </div>
 
           {!compact && (
@@ -436,9 +347,6 @@ export function MayhemOverlayHUD() {
                       <span className="hud-card-name" title={opt.name}>
                         {opt.name}
                       </span>
-                      {opt.rarity !== "unknown" && (
-                        <span className={rarityClass(opt.rarity)}>{opt.rarity}</span>
-                      )}
                     </div>
 
                     <div className="hud-meter-row">
@@ -468,22 +376,6 @@ export function MayhemOverlayHUD() {
                       )}
                     </div>
 
-                    <div className="hud-tags-row">
-                      {opt.strength_band && (
-                        <span className="hud-band-tag">{opt.strength_band}</span>
-                      )}
-                      {opt.sample_confidence === "low" && (
-                        <span className="hud-low-sample" title="Limited pick sample on OP.GG">
-                          Low Sample
-                        </span>
-                      )}
-                      {(opt.factor_tags || []).slice(0, 2).map((tag) => (
-                        <span key={tag} className="mayhem-factor-tag">
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-
                     <div className="hud-card-actions">
                       <button
                         type="button"
@@ -492,7 +384,7 @@ export function MayhemOverlayHUD() {
                         disabled={Boolean(busyAction)}
                         title={`Mark ${opt.name} picked (Key ${opt.slot_index + 1})`}
                       >
-                        <Check size={11} /> Pick ({opt.slot_index + 1})
+                        <Check size={11} /> Pick
                       </button>
                       {opt.refresh_available && (
                         <button
@@ -509,15 +401,6 @@ export function MayhemOverlayHUD() {
                   </article>
                 );
               })}
-            </div>
-          )}
-          {!compact && (
-            <div className="hud-shortcut-hint">
-              <span><kbd>1</kbd>–<kbd>3</kbd> Pick</span>
-              <span>·</span>
-              <span><kbd>R</kbd> Scan</span>
-              <span>·</span>
-              <span><kbd>Esc</kbd> Hide</span>
             </div>
           )}
         </div>

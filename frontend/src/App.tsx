@@ -1,9 +1,6 @@
 import {
   Activity,
   AlertTriangle,
-  ArrowLeftRight,
-  Bell,
-  BellOff,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -15,12 +12,10 @@ import {
   Download,
   ExternalLink,
   Eye,
-  Keyboard,
   Play,
   Plus,
   RefreshCw,
   Settings,
-  ShieldCheck,
   Sparkles,
   TrendingUp,
   Volume2,
@@ -55,9 +50,6 @@ const OpggMetaView = lazy(() =>
 const SettingsDrawer = lazy(() =>
   import("./components/SettingsDrawer").then((m) => ({ default: m.SettingsDrawer }))
 );
-const SetupWizardModal = lazy(() =>
-  import("./components/SetupWizardModal").then((m) => ({ default: m.SetupWizardModal }))
-);
 
 import {
   api,
@@ -65,8 +57,6 @@ import {
   formatProviderLabel,
   playAiReadyChime,
   playTurnChime,
-  sendDesktopAiReadyNotification,
-  sendDesktopTurnNotification,
 } from "./lib/api";
 import type {
   AppConfig,
@@ -99,7 +89,6 @@ const META_ROLES: { id: RoleName; short: string }[] = [
   { id: "UTILITY", short: "SUP" },
 ];
 
-type RecFilter = "all" | "winrate" | "comfort" | "counter" | "synergy";
 type AppView = "draft" | "live_stats" | "opgg_meta" | "mayhem_ingame";
 type MetaMode = "draft" | "aram" | "aram_mayhem";
 
@@ -116,6 +105,16 @@ interface AiPushNotice {
   role: string;
   topPicks: string[];
   latencyMs: number;
+}
+
+function getSignalBadgeClass(badge: string): string {
+  if (/^rusty$/i.test(badge)) return "signal-badge signal-badge--muted";
+  if (/mastery|hot streak|proven main/i.test(badge)) return "signal-badge signal-badge--mastery";
+  if (/duo|2v2|wombo|gank synergy|win-con/i.test(badge)) return "signal-badge signal-badge--duo";
+  if (/counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(badge)) {
+    return "signal-badge signal-badge--counter";
+  }
+  return "signal-badge signal-badge--good";
 }
 
 function isAgenticRecommendation(rec: DraftRecommendationResponse | null | undefined): boolean {
@@ -330,7 +329,6 @@ export default function App() {
   const [centerTab, setCenterTab] = useState<"advice" | "opgg_meta">("advice");
   const [metaMode, setMetaMode] = useState<MetaMode>("draft");
   const [metaRole, setMetaRole] = useState<RoleName>("MIDDLE");
-  const [recFilter, setRecFilter] = useState<RecFilter>("all");
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [copiedChamp, setCopiedChamp] = useState<string>("");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -349,11 +347,9 @@ export default function App() {
   const [aiFlashActive, setAiFlashActive] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
-  const [desktopNotifsEnabled, setDesktopNotifsEnabled] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string>("");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [wizardOpen, setWizardOpen] = useState(false);
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [complianceReport, setComplianceReport] = useState<ComplianceAuditReport | null>(null);
   const [loadingCompliance, setLoadingCompliance] = useState(false);
@@ -376,7 +372,6 @@ export default function App() {
   >(null);
 
   const soundRef = useRef(soundEnabled);
-  const desktopNotifsRef = useRef(desktopNotifsEnabled);
   const latestRecRef = useRef<DraftRecommendationResponse | null>(null);
   const lastChimeKeyRef = useRef<string>("");
   const lastTurnIdRef = useRef<string>("");
@@ -401,10 +396,6 @@ export default function App() {
   useEffect(() => {
     soundRef.current = soundEnabled;
   }, [soundEnabled]);
-
-  useEffect(() => {
-    desktopNotifsRef.current = desktopNotifsEnabled;
-  }, [desktopNotifsEnabled]);
 
   useEffect(() => {
     return () => {
@@ -463,7 +454,6 @@ export default function App() {
         "success"
       );
       if (soundRef.current) playAiReadyChime();
-      if (desktopNotifsRef.current) sendDesktopAiReadyNotification(rec);
     },
     [pushToast]
   );
@@ -573,7 +563,6 @@ export default function App() {
           setUpdateStatus(data.update_status);
         }
         setSoundEnabled(data.config.notifications.sound_alerts);
-        setDesktopNotifsEnabled(data.config.notifications.browser_notifications);
         if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
 
         if (data.latest_recommendation && (!initLiveCS || data.draft_state.is_my_turn)) {
@@ -904,7 +893,6 @@ export default function App() {
               setLoadingRec(false);
               setRefiningAi(false);
               setExpandedCards({});
-              setRecFilter("all");
               clearAiPushNotice();
               lastChimeKeyRef.current = "";
               break;
@@ -949,7 +937,6 @@ export default function App() {
               setErrorMsg("");
               if (!isSameTurn) {
                 setExpandedCards({});
-                setRecFilter("all");
               }
               if (isPrelim) {
                 clearAiPushNotice();
@@ -964,7 +951,6 @@ export default function App() {
                 if (lastChimeKeyRef.current !== chimeKey) {
                   lastChimeKeyRef.current = chimeKey;
                   if (soundRef.current) playTurnChime(rec.turn_type);
-                  if (desktopNotifsRef.current) sendDesktopTurnNotification(rec);
                 }
               }
               break;
@@ -1036,7 +1022,6 @@ export default function App() {
         commitRecommendation(null);
         setRefiningAi(false);
         setExpandedCards({});
-        setRecFilter("all");
         return;
       }
       const prev = latestRecRef.current;
@@ -1056,7 +1041,6 @@ export default function App() {
       if (lastTurnIdRef.current !== turnKey) {
         lastTurnIdRef.current = turnKey;
         setExpandedCards({});
-        setRecFilter("all");
       }
       if (rec.is_preliminary) {
         clearAiPushNotice();
@@ -1124,7 +1108,6 @@ export default function App() {
   const handleSyncLiveClient = useCallback(async () => {
     const reqId = ++navReqIdRef.current;
     setAppView("draft");
-    setRecFilter("all");
     setLoadingRec(true);
     setErrorMsg("");
     try {
@@ -1456,29 +1439,6 @@ export default function App() {
     [handleRefreshAdvice]
   );
 
-  const handleToggleDesktopAlerts = async () => {
-    const nextVal = !desktopNotifsEnabled;
-    if (nextVal && typeof Notification !== "undefined" && Notification.permission === "default") {
-      try {
-        const perm = await Notification.requestPermission();
-        if (perm !== "granted") {
-          pushToast("Browser desktop notification permission not granted", "warn");
-          return;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    setDesktopNotifsEnabled(nextVal);
-    setConfig((prev) =>
-      prev
-        ? { ...prev, notifications: { ...prev.notifications, browser_notifications: nextVal } }
-        : prev
-    );
-    void api.updateConfig({ notifications: { browser_notifications: nextVal } }).catch(() => {});
-    pushToast(nextVal ? "Desktop turn alerts enabled" : "Desktop turn alerts muted", "info");
-  };
-
   const handleToggleSoundAlerts = () => {
     const nextVal = !soundEnabled;
     setSoundEnabled(nextVal);
@@ -1508,7 +1468,6 @@ export default function App() {
     setSecretsStatus(res.secrets_status);
     setProviders(res.providers);
     setSoundEnabled(res.config.notifications.sound_alerts);
-    setDesktopNotifsEnabled(res.config.notifications.browser_notifications);
     if (res.config.riot.preferred_role) {
       setMetaRole(res.config.riot.preferred_role);
     }
@@ -1535,20 +1494,6 @@ export default function App() {
     });
     setProfile(synced);
     pushToast(`Synced Riot profile: ${synced.riot_id}`, "success");
-  };
-
-  const handleResetProviders = async () => {
-    try {
-      const res = await api.resetProviders();
-      setProviders(res.providers);
-      setFailoverAlert(null);
-      setConfig((prev) =>
-        prev ? { ...prev, llm: { ...prev.llm, simulate_antigravity_exhausted: false } } : prev
-      );
-      pushToast("Reset LLM cooldowns and token counters", "info");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to reset providers", "warn");
-    }
   };
 
   const handleCheckUpdates = async () => {
@@ -1598,98 +1543,10 @@ export default function App() {
     setUpdateBannerDismissed(true);
   };
 
-  const filteredRecommendations = useMemo(() => {
-    const recs = recommendation?.recommendations ?? [];
-    const isBanTurn = recommendation?.turn_type === "ban";
-    if (recFilter === "all") return recs;
-    if (recFilter === "winrate") {
-      return [...recs].sort((a, b) => b.meta_win_rate - a.meta_win_rate || a.rank - b.rank);
-    }
-    if (recFilter === "comfort") {
-      if (isBanTurn) {
-        const protectScore = (r: (typeof recs)[number]) => {
-          const badges = r.signal_badges ?? [];
-          const notes = r.counter_notes.join(" ").toLowerCase();
-          let sc = 0;
-          if (badges.some((b) => b.includes("Hover Counter"))) sc += 40;
-          if (badges.some((b) => b.includes("Ally Shield"))) sc += 30;
-          if (badges.some((b) => b.includes("Pool Shield"))) sc += 20;
-          if (badges.some((b) => b.includes("Comp Threat") || b.includes("B1 Power Ban") || b.includes("Flex Threat"))) sc += 15;
-          if (notes.includes("hover")) sc += 20;
-          if (notes.includes("ally")) sc += 12;
-          return sc;
-        };
-        return [...recs].sort((a, b) => protectScore(b) - protectScore(a) || a.rank - b.rank);
-      }
-      const comfortTier = (r: (typeof recs)[number]): number => {
-        const badges = r.signal_badges ?? [];
-        const isColdForm = badges.some((b) => /cold form/i.test(b));
-        const isRusty = badges.some((b) => /^rusty$/i.test(b.trim()));
-        if (isColdForm) return 0;
-        if (isRusty) return 1;
-        const rTag = r.tag.toLowerCase();
-        const hasComfort =
-          r.personal_games > 0 ||
-          r.mastery_points >= 10_000 ||
-          rTag.includes("mastery") ||
-          rTag.includes("comfort");
-        return hasComfort ? 3 : 2;
-      };
-      return [...recs].sort((a, b) => {
-        const aTier = comfortTier(a);
-        const bTier = comfortTier(b);
-        if (bTier !== aTier) return bTier - aTier;
-        if (aTier === 3) {
-          const wrDiff = (b.personal_win_rate ?? 0) - (a.personal_win_rate ?? 0);
-          if (wrDiff !== 0) return wrDiff;
-        }
-        return (
-          b.personal_games - a.personal_games ||
-          b.mastery_points - a.mastery_points ||
-          a.rank - b.rank
-        );
-      });
-    }
-    if (recFilter === "counter") {
-      return [...recs].sort((a, b) => b.matchup_delta - a.matchup_delta || a.rank - b.rank);
-    }
-    if (recFilter === "synergy") {
-      const synScore = (r: (typeof recs)[number]) => {
-        const badges = r.signal_badges ?? [];
-        const notesText = r.synergy_notes.join(" ").toLowerCase();
-        let sc = 0;
-        if (badges.some((b) => b.includes("Duo") && !b.startsWith("⚠"))) sc += 30;
-        if (badges.some((b) => /Mid\+Jgl|Top\+Jgl|Wombo/i.test(b))) sc += 26;
-        if (
-          badges.some((b) =>
-            /Balance|Frontline|Engage|Hard CC|Blind-Safe|Tempo|Combo Deny|Comp Threat|Win-Con Fit|Gank Synergy|Flex Blind|Gank-Safe/i.test(
-              b
-            )
-          )
-        ) {
-          sc += 16;
-        }
-        if (badges.some((b) => b.includes("Weak Duo"))) sc -= 25;
-        if (
-          r.tag.toLowerCase().includes("synergy") ||
-          r.tag.toLowerCase().includes("comp") ||
-          r.tag.toLowerCase().includes("combo")
-        ) {
-          sc += 12;
-        }
-        if (
-          notesText.includes("bot+sup") ||
-          notesText.includes("duo wr") ||
-          notesText.includes("denies")
-        ) {
-          sc += 10;
-        }
-        return sc;
-      };
-      return [...recs].sort((a, b) => synScore(b) - synScore(a) || a.rank - b.rank);
-    }
-    return recs;
-  }, [recommendation, recFilter]);
+  const recommendations = useMemo(
+    () => recommendation?.recommendations ?? [],
+    [recommendation]
+  );
 
   // Global keyboard shortcuts for fast 30-second live draft execution
   useEffect(() => {
@@ -1699,7 +1556,6 @@ export default function App() {
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
         if (e.key === "Escape") {
           setSettingsOpen(false);
-          setWizardOpen(false);
           setComplianceOpen(false);
           setShortcutsOpen(false);
           setPickerTarget(null);
@@ -1710,14 +1566,13 @@ export default function App() {
 
       if (e.key === "Escape") {
         setSettingsOpen(false);
-        setWizardOpen(false);
         setComplianceOpen(false);
         setShortcutsOpen(false);
         setPickerTarget(null);
-      } else if (e.key === "?" && !settingsOpen && !wizardOpen && !complianceOpen && !pickerTarget) {
+      } else if (e.key === "?" && !settingsOpen && !complianceOpen && !pickerTarget) {
         e.preventDefault();
         setShortcutsOpen((v) => !v);
-      } else if (settingsOpen || wizardOpen || complianceOpen || shortcutsOpen || pickerTarget) {
+      } else if (settingsOpen || complianceOpen || shortcutsOpen || pickerTarget) {
         return;
       } else if (e.key === ",") {
         e.preventDefault();
@@ -1731,10 +1586,10 @@ export default function App() {
         ["1", "2", "3", "4"].includes(e.key) &&
         centerTab === "advice" &&
         inActiveDraft &&
-        filteredRecommendations.length > 0
+        recommendations.length > 0
       ) {
         const idx = Number(e.key) - 1;
-        const targetRec = filteredRecommendations[idx];
+        const targetRec = recommendations[idx];
         if (targetRec) {
           e.preventDefault();
           copyChampionName(targetRec.champion_name);
@@ -1748,11 +1603,10 @@ export default function App() {
     centerTab,
     inActiveDraft,
     draft?.is_my_turn,
-    filteredRecommendations,
+    recommendations,
     handleRefreshAdvice,
     copyChampionName,
     settingsOpen,
-    wizardOpen,
     complianceOpen,
     shortcutsOpen,
     pickerTarget,
@@ -1800,6 +1654,23 @@ export default function App() {
   const bansConsidered = recommendation?.board_picks_considered.bans?.length ?? 0;
   const benchConsidered = recommendation?.board_picks_considered.bench?.length ?? benchChampions.length;
   const laneRead = recommendation?.lane_matchup_read;
+  const compGapText = recommendation?.team_comp_gap || "";
+  const isCriticalCompGap = compGapText.toUpperCase().includes("CRITICAL");
+  const showCompGapBanner = Boolean(
+    compGapText && (isCriticalCompGap || !/balanced damage profile/i.test(compGapText))
+  );
+  const showLaneReadBanner = Boolean(
+    !isAramMode &&
+      laneRead &&
+      (laneRead.enemy_lane_opponent ||
+        (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ||
+        laneRead.ally_lane_partner ||
+        laneRead.enemy_lane_partner ||
+        laneRead.pick_position_mode ||
+        laneRead.self_intent_champion ||
+        laneRead.ally_comp_archetype ||
+        laneRead.enemy_comp_archetype)
+  );
 
   const liveStatus = formatGameflowStatus(draft?.gameflow_phase, Boolean(draft?.lcu_connected));
 
@@ -1857,7 +1728,7 @@ export default function App() {
           id="connect-riot-id-btn"
           type="button"
           className="btn btn--ghost"
-          onClick={() => setWizardOpen(true)}
+          onClick={() => setSettingsOpen(true)}
         >
           Connect
         </button>
@@ -1983,7 +1854,7 @@ export default function App() {
             id="provider-status-pill"
             className={`status-chip ${failoverAlert ? "status-chip--failover" : ""}`}
             onClick={() => setSettingsOpen(true)}
-            title="Configure LLM provider priority and Antigravity -> Gemini API failover"
+            title="AI engine status & Settings"
           >
             <Cpu size={13} />
             <span>{shortProviderName(activeProvider?.display_name)}</span>
@@ -1997,77 +1868,26 @@ export default function App() {
           </button>
 
           <button
-            id="open-compliance-btn"
-            className="btn btn--ghost btn--icon"
-            onClick={openCompliance}
-            aria-label="Riot Games Compliance"
-            title="12/12 Riot Games Compliance Audit"
+            id="toggle-sound-btn"
+            type="button"
+            className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
+            onClick={handleToggleSoundAlerts}
+            title={
+              soundEnabled
+                ? "Mute turn & AI Agent ready chimes"
+                : "Enable turn & AI Agent ready chimes"
+            }
+            aria-label="Toggle audio alerts"
           >
-            <ShieldCheck size={14} />
-          </button>
-
-          <div className="toolbar-icon-group">
-            <button
-              id="toggle-desktop-notifs-btn"
-              className={`btn btn--ghost btn--icon ${desktopNotifsEnabled ? "btn--icon-active" : ""}`}
-              onClick={handleToggleDesktopAlerts}
-              title={
-                desktopNotifsEnabled
-                  ? "Mute OS desktop turn & AI Agent push alerts"
-                  : "Enable OS desktop turn & AI Agent push alerts"
-              }
-              aria-label="Toggle desktop notifications"
-            >
-              {desktopNotifsEnabled ? <Bell size={14} /> : <BellOff size={14} />}
-            </button>
-
-            <button
-              id="toggle-sound-btn"
-              type="button"
-              className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
-              onClick={handleToggleSoundAlerts}
-              title={
-                soundEnabled
-                  ? "Mute turn & AI Agent ready chimes"
-                  : "Enable turn & AI Agent ready chimes"
-              }
-              aria-label="Toggle audio alerts"
-            >
-              {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
-            </button>
-
-            <button
-              id="open-shortcuts-btn"
-              type="button"
-              className="btn btn--ghost btn--icon"
-              onClick={() => setShortcutsOpen(true)}
-              title="Keyboard Shortcuts Guide (Shortcut: ?)"
-              aria-label="Keyboard shortcuts"
-            >
-              <Keyboard size={14} />
-            </button>
-          </div>
-
-          <button
-            id="open-wizard-btn"
-            className={`btn ${
-              !secretsStatus.gemini_api_key_configured &&
-              activeProvider?.provider_id === "statistical_fallback"
-                ? "btn--subtle-gold"
-                : "btn--ghost"
-            }`}
-            style={{ padding: "6px 11px", fontSize: 12 }}
-            onClick={() => setWizardOpen(true)}
-            title="Fast setup for Gemini AI key, Riot ID, and turn alerts"
-          >
-            <Sparkles size={13} /> Setup
+            {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
           </button>
 
           <button
             id="open-settings-btn"
+            type="button"
             className="btn btn--ghost btn--icon"
             onClick={() => setSettingsOpen(true)}
-            title="Advanced Settings (Shortcut: ,)"
+            title="Settings (Shortcut: ,)"
             aria-label="Settings"
           >
             <Settings size={14} />
@@ -2726,12 +2546,9 @@ export default function App() {
             {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem — Read-Only Live Sync, Interactive in Practice) */}
             {isAramMode && (
               <section id="aram-bench-bar" className="panel bench-panel" aria-label="Shared Team Bench">
-                <div className="bench-header" style={{ flexWrap: "wrap", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                    <ArrowLeftRight size={13} color="var(--gold-bright)" />
-                    <span className="panel-title">Bench ({benchChampions.length})</span>
-                  </div>
-                  <div className="bench-chips" style={{ flex: 1, minWidth: 0 }}>
+                <div className="bench-header">
+                  <span className="panel-title" style={{ flexShrink: 0 }}>Bench</span>
+                  <div className="bench-chips">
                     {benchChampions.length === 0 ? (
                       <span className="field-hint">Empty bench</span>
                     ) : (
@@ -2923,199 +2740,137 @@ export default function App() {
                 </Suspense>
               ) : (
                 <>
-                  {/* Full-Draft Coverage & Filter Bar */}
-                  {recommendation && (
+                  {/* Actionable Comp Gap / Lane Read Strip (hidden when nothing actionable) */}
+                  {recommendation && (showCompGapBanner || showLaneReadBanner) && (
                     <div className="coverage-strip">
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 12,
-                          flexWrap: "wrap",
-                          width: "100%",
-                        }}
-                      >
-                        <p className="rec-summary" style={{ margin: 0, flex: 1, minWidth: 220 }}>
-                          {recommendation.strategic_summary}
-                        </p>
-
-                        <div className="filter-pills">
-                          {(() => {
-                            const isBanTurn = recommendation.turn_type === "ban";
-                            return (
-                              [
-                                ["all", "All"],
-                                ["winrate", "WR%"],
-                                ["comfort", isBanTurn ? "Protect" : "Comfort"],
-                                ["counter", isAramMode ? "Comp Fit" : isBanTurn ? "Threat Δ" : "Counters"],
-                                ["synergy", isBanTurn ? "Combo" : "Synergy"],
-                              ] as [RecFilter, string][]
-                            ).map(([fid, label]) => (
-                              <button
-                                key={fid}
-                                className={`pill-btn ${recFilter === fid ? "pill-btn--active" : ""}`}
-                                onClick={() => setRecFilter(fid)}
-                              >
-                                {label}
-                              </button>
-                            ));
-                          })()}
+                      {showCompGapBanner && (
+                        <div
+                          id="team-comp-gap-banner"
+                          className={`comp-gap-banner ${isCriticalCompGap ? "comp-gap-banner--critical" : ""}`}
+                          style={{ width: "100%" }}
+                          role="status"
+                        >
+                          <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                          <span>
+                            <strong>Comp Read:</strong> {compGapText}
+                          </span>
                         </div>
-                      </div>
+                      )}
 
-                      {recommendation.team_comp_gap && (() => {
-                        const isCriticalCompGap = recommendation.team_comp_gap
-                          .toUpperCase()
-                          .includes("CRITICAL");
-                        if (
-                          !isCriticalCompGap &&
-                          /balanced damage profile/i.test(recommendation.team_comp_gap)
-                        ) {
-                          return null;
-                        }
+                      {/* Summoner's Rift Lane Matchup & Predicted Opponent Read */}
+                      {showLaneReadBanner && laneRead && (() => {
+                        const shortRole = (r?: string) =>
+                          ({
+                            TOP: "TOP",
+                            JUNGLE: "JGL",
+                            MIDDLE: "MID",
+                            BOTTOM: "BOT",
+                            UTILITY: "SUP",
+                          }[(r || "").toUpperCase()] || r || "");
+                        const partnerShort = shortRole(laneRead.partner_role);
                         return (
-                          <div
-                            id="team-comp-gap-banner"
-                            className={`comp-gap-banner ${isCriticalCompGap ? "comp-gap-banner--critical" : ""}`}
-                            style={{ width: "100%" }}
-                            role="status"
-                          >
-                            {isCriticalCompGap ? (
-                              <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                            ) : (
-                              <ShieldCheck size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                            )}
-                            <span>
-                              <strong>Comp Read:</strong> {recommendation.team_comp_gap}
-                            </span>
+                          <div id="lane-matchup-read" className="lane-read-banner" style={{ width: "100%" }}>
+                            <Crosshair size={13} className="lane-read-icon" />
+                            <div className="lane-read-chips">
+                              {laneRead.pick_position_mode && (
+                                <span
+                                  className={`lane-read-chip ${
+                                    laneRead.pick_position_mode === "blind_pick"
+                                      ? "lane-read-chip--blind"
+                                      : "lane-read-chip--counter"
+                                  }`}
+                                  title="Pick-order context for Summoner's Rift Solo Queue"
+                                >
+                                  {laneRead.pick_position_mode === "blind_pick"
+                                    ? "Blind"
+                                    : laneRead.pick_position_mode === "last_pick"
+                                    ? "Last Pick"
+                                    : laneRead.pick_position_mode === "counter_pick"
+                                    ? "Counter"
+                                    : laneRead.pick_position_mode}
+                                </span>
+                              )}
+
+                              {laneRead.self_intent_champion && (
+                                <span
+                                  className="lane-read-chip lane-read-chip--hover"
+                                  title="Ban targets & checks actively protect your hovered champion"
+                                >
+                                  Hover: <strong>{laneRead.self_intent_champion}</strong>
+                                </span>
+                              )}
+
+                              {(laneRead.ally_comp_archetype || laneRead.enemy_comp_archetype) && (
+                                <span
+                                  className="lane-read-chip lane-read-chip--wincon"
+                                  title="Detected 5v5 Win-Condition Archetype Matchup"
+                                >
+                                  {laneRead.ally_comp_archetype && laneRead.enemy_comp_archetype ? (
+                                    <>
+                                      <strong>{laneRead.ally_comp_archetype}</strong> vs{" "}
+                                      <strong>{laneRead.enemy_comp_archetype}</strong>
+                                    </>
+                                  ) : laneRead.ally_comp_archetype ? (
+                                    <strong>{laneRead.ally_comp_archetype}</strong>
+                                  ) : (
+                                    <>
+                                      vs <strong>{laneRead.enemy_comp_archetype}</strong>
+                                    </>
+                                  )}
+                                </span>
+                              )}
+
+                              {laneRead.enemy_lane_status === "predicted" &&
+                              (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ? (
+                                <span
+                                  className="lane-read-chip lane-read-chip--guess"
+                                  title={laneRead.enemy_lane_reason || "Predicted enemy lane opponent"}
+                                >
+                                  ~vs{" "}
+                                  <strong>
+                                    {laneRead.predicted_lane_opponents!
+                                      .slice(0, 2)
+                                      .map((p) => p.champion)
+                                      .join(" / ")}
+                                  </strong>
+                                </span>
+                              ) : laneRead.enemy_lane_opponent ? (
+                                <span
+                                  className="lane-read-chip lane-read-chip--enemy"
+                                  title={laneRead.enemy_lane_reason || "Inferred enemy lane opponent"}
+                                >
+                                  vs <strong>{laneRead.enemy_lane_opponent}</strong>
+                                </span>
+                              ) : null}
+
+                              {laneRead.enemy_lane_ban_clue?.banned_champion && (
+                                <span
+                                  className="lane-read-chip"
+                                  title={
+                                    laneRead.enemy_lane_ban_clue.reason ||
+                                    `Enemy ${shortRole(laneRead.my_role)} banned ${laneRead.enemy_lane_ban_clue.banned_champion}`
+                                  }
+                                >
+                                  {shortRole(laneRead.my_role || recommendation.role)} ban:{" "}
+                                  <strong>{laneRead.enemy_lane_ban_clue.banned_champion}</strong>
+                                </span>
+                              )}
+
+                              {laneRead.ally_lane_partner && (
+                                <span className="lane-read-chip lane-read-chip--ally">
+                                  Duo: <strong>{laneRead.ally_lane_partner}</strong>
+                                </span>
+                              )}
+
+                              {laneRead.enemy_lane_partner && (
+                                <span className="lane-read-chip lane-read-chip--enemy-duo">
+                                  Enemy {partnerShort}: <strong>{laneRead.enemy_lane_partner}</strong>
+                                </span>
+                              )}
+                            </div>
                           </div>
                         );
                       })()}
-
-                      {/* Summoner's Rift Lane Matchup & Predicted Opponent Read */}
-                      {!isAramMode &&
-                        laneRead &&
-                        (laneRead.enemy_lane_opponent ||
-                          (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ||
-                          laneRead.ally_lane_partner ||
-                          laneRead.enemy_lane_partner ||
-                          laneRead.pick_position_mode ||
-                          laneRead.self_intent_champion ||
-                          laneRead.ally_comp_archetype ||
-                          laneRead.enemy_comp_archetype) && (() => {
-                          const shortRole = (r?: string) =>
-                            ({
-                              TOP: "TOP",
-                              JUNGLE: "JGL",
-                              MIDDLE: "MID",
-                              BOTTOM: "BOT",
-                              UTILITY: "SUP",
-                            }[(r || "").toUpperCase()] || r || "");
-                          const partnerShort = shortRole(laneRead.partner_role);
-                          return (
-                            <div id="lane-matchup-read" className="lane-read-banner" style={{ width: "100%" }}>
-                              <Crosshair size={13} className="lane-read-icon" />
-                              <div className="lane-read-chips">
-                                {laneRead.pick_position_mode && (
-                                  <span
-                                    className={`lane-read-chip ${
-                                      laneRead.pick_position_mode === "blind_pick"
-                                        ? "lane-read-chip--blind"
-                                        : "lane-read-chip--counter"
-                                    }`}
-                                    title="Pick-order context for Summoner's Rift Solo Queue"
-                                  >
-                                    {laneRead.pick_position_mode === "blind_pick"
-                                      ? "Blind"
-                                      : laneRead.pick_position_mode === "last_pick"
-                                      ? "Last Pick"
-                                      : laneRead.pick_position_mode === "counter_pick"
-                                      ? "Counter"
-                                      : laneRead.pick_position_mode}
-                                  </span>
-                                )}
-
-                                {laneRead.self_intent_champion && (
-                                  <span
-                                    className="lane-read-chip lane-read-chip--hover"
-                                    title="Ban targets & checks actively protect your hovered champion"
-                                  >
-                                    Hover: <strong>{laneRead.self_intent_champion}</strong>
-                                  </span>
-                                )}
-
-                                {(laneRead.ally_comp_archetype || laneRead.enemy_comp_archetype) && (
-                                  <span
-                                    className="lane-read-chip lane-read-chip--wincon"
-                                    title="Detected 5v5 Win-Condition Archetype Matchup"
-                                  >
-                                    {laneRead.ally_comp_archetype && laneRead.enemy_comp_archetype ? (
-                                      <>
-                                        <strong>{laneRead.ally_comp_archetype}</strong> vs{" "}
-                                        <strong>{laneRead.enemy_comp_archetype}</strong>
-                                      </>
-                                    ) : laneRead.ally_comp_archetype ? (
-                                      <strong>{laneRead.ally_comp_archetype}</strong>
-                                    ) : (
-                                      <>
-                                        vs <strong>{laneRead.enemy_comp_archetype}</strong>
-                                      </>
-                                    )}
-                                  </span>
-                                )}
-
-                                {laneRead.enemy_lane_status === "predicted" &&
-                                (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ? (
-                                  <span
-                                    className="lane-read-chip lane-read-chip--guess"
-                                    title={laneRead.enemy_lane_reason || "Predicted enemy lane opponent"}
-                                  >
-                                    ~vs{" "}
-                                    <strong>
-                                      {laneRead.predicted_lane_opponents!
-                                        .slice(0, 2)
-                                        .map((p) => p.champion)
-                                        .join(" / ")}
-                                    </strong>
-                                  </span>
-                                ) : laneRead.enemy_lane_opponent ? (
-                                  <span
-                                    className="lane-read-chip lane-read-chip--enemy"
-                                    title={laneRead.enemy_lane_reason || "Inferred enemy lane opponent"}
-                                  >
-                                    vs <strong>{laneRead.enemy_lane_opponent}</strong>
-                                  </span>
-                                ) : null}
-
-                                {laneRead.enemy_lane_ban_clue?.banned_champion && (
-                                  <span
-                                    className="lane-read-chip"
-                                    title={
-                                      laneRead.enemy_lane_ban_clue.reason ||
-                                      `Enemy ${shortRole(laneRead.my_role)} banned ${laneRead.enemy_lane_ban_clue.banned_champion}`
-                                    }
-                                  >
-                                    {shortRole(laneRead.my_role || recommendation.role)} ban:{" "}
-                                    <strong>{laneRead.enemy_lane_ban_clue.banned_champion}</strong>
-                                  </span>
-                                )}
-
-                                {laneRead.ally_lane_partner && (
-                                  <span className="lane-read-chip lane-read-chip--ally">
-                                    Duo: <strong>{laneRead.ally_lane_partner}</strong>
-                                  </span>
-                                )}
-
-                                {laneRead.enemy_lane_partner && (
-                                  <span className="lane-read-chip lane-read-chip--enemy-duo">
-                                    Enemy {partnerShort}: <strong>{laneRead.enemy_lane_partner}</strong>
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })()}
                     </div>
                   )}
 
@@ -3130,7 +2885,7 @@ export default function App() {
                     </div>
                   ) : recommendation ? (
                     <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
-                      {filteredRecommendations.map((rec, idx) => {
+                      {recommendations.map((rec, idx) => {
                         const isBan = recommendation.turn_type === "ban";
                         const isCompFix = rec.tag.toLowerCase().includes("comp");
                         const isComfort =
@@ -3190,7 +2945,9 @@ export default function App() {
                         ]
                           .filter(Boolean)
                           .join(" · ");
-                        const signalBadges = (rec.signal_badges ?? []).slice(0, 3);
+                        const allSignalBadges = rec.signal_badges ?? [];
+                        const warningBadges = allSignalBadges.filter((b) => b.startsWith("⚠")).slice(0, 1);
+                        const detailSignalBadges = allSignalBadges.filter((b) => !b.startsWith("⚠"));
 
                         const rationaleLower = (rec.rationale || "").toLowerCase();
                         const rawCounterNotes = rec.counter_notes.filter((note) => {
@@ -3320,45 +3077,13 @@ export default function App() {
 
                             <p className="rec-rationale">{rec.rationale}</p>
 
-                            {signalBadges.length > 0 && (
-                              <div className="signal-badge-row" aria-label="Draft intelligence signals">
-                                {signalBadges.map((badge) => {
-                                  const isWarn = badge.startsWith("⚠");
-                                  const isMuted = !isWarn && /^rusty$/i.test(badge);
-                                  const isMastery =
-                                    !isWarn &&
-                                    !isMuted &&
-                                    /mastery|hot streak|proven main/i.test(badge);
-                                  const isDuo =
-                                    !isWarn &&
-                                    !isMuted &&
-                                    !isMastery &&
-                                    /duo|2v2|wombo|gank synergy|win-con/i.test(badge);
-                                  const isCounter =
-                                    !isWarn &&
-                                    !isMuted &&
-                                    !isMastery &&
-                                    !isDuo &&
-                                    /counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(
-                                      badge
-                                    );
-                                  const badgeCls = isWarn
-                                    ? "signal-badge signal-badge--warn"
-                                    : isMuted
-                                    ? "signal-badge signal-badge--muted"
-                                    : isMastery
-                                    ? "signal-badge signal-badge--mastery"
-                                    : isDuo
-                                    ? "signal-badge signal-badge--duo"
-                                    : isCounter
-                                    ? "signal-badge signal-badge--counter"
-                                    : "signal-badge signal-badge--good";
-                                  return (
-                                    <span key={badge} className={badgeCls}>
-                                      {badge}
-                                    </span>
-                                  );
-                                })}
+                            {warningBadges.length > 0 && (
+                              <div className="signal-badge-row" aria-label="Draft warning">
+                                {warningBadges.map((badge) => (
+                                  <span key={badge} className="signal-badge signal-badge--warn">
+                                    {badge}
+                                  </span>
+                                ))}
                               </div>
                             )}
 
@@ -3408,6 +3133,16 @@ export default function App() {
 
                             {isExpanded && (
                               <>
+                                {detailSignalBadges.length > 0 && (
+                                  <div className="signal-badge-row" aria-label="Draft intelligence signals">
+                                    {detailSignalBadges.map((badge) => (
+                                      <span key={badge} className={getSignalBadgeClass(badge)}>
+                                        {badge}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+
                                 {hasDetailCols ? (
                                   <div className="rec-details-grid">
                                     {uniqueCounterNotes.length > 0 && (
@@ -3437,7 +3172,7 @@ export default function App() {
                                       </div>
                                     )}
                                   </div>
-                                ) : !rec.tradeoff ? (
+                                ) : !rec.tradeoff && detailSignalBadges.length === 0 ? (
                                   <div className="rec-tradeoff" style={{ color: "var(--text-muted)" }}>
                                     No extra matchup notes.
                                   </div>
@@ -3473,22 +3208,6 @@ export default function App() {
                       </button>
                     </div>
                   )}
-
-                  {/* Subtle Keyboard Shortcut Bar */}
-                  <div className="shortcut-bar">
-                    <Keyboard size={12} />
-                    <span>
-                      <kbd>1</kbd>–<kbd>4</kbd> Copy
-                    </span>
-                    {draft?.is_my_turn && (
-                      <span>
-                        <kbd>R</kbd> Re-Analyze
-                      </span>
-                    )}
-                    <span>
-                      <kbd>,</kbd> Settings
-                    </span>
-                  </div>
                 </>
               )}
             </section>
@@ -3598,21 +3317,12 @@ export default function App() {
             onClose={() => setSettingsOpen(false)}
             onSaveConfig={handleSaveConfig}
             onSyncRiot={handleSyncRiot}
-            onResetProviders={handleResetProviders}
             onCheckUpdates={handleCheckUpdates}
             onInstallUpdate={handleInstallUpdate}
-          />
-        )}
-
-        {/* Guided 3-Step Quick Setup Wizard */}
-        {wizardOpen && config && (
-          <SetupWizardModal
-            config={config}
-            secretsStatus={secretsStatus}
-            providers={providers}
-            onSaveConfig={handleSaveConfig}
-            onSyncRiot={handleSyncRiot}
-            onClose={() => setWizardOpen(false)}
+            onOpenCompliance={() => {
+              setSettingsOpen(false);
+              void openCompliance();
+            }}
           />
         )}
 
@@ -3638,9 +3348,7 @@ export default function App() {
         >
           <div className="modal shortcuts-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <Keyboard size={17} style={{ color: "var(--gold-bright)" }} /> Keyboard Shortcuts
-              </h2>
+              <h2 style={{ margin: 0 }}>Keyboard Shortcuts</h2>
               <button
                 id="shortcuts-close-btn"
                 type="button"
