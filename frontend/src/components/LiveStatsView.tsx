@@ -122,26 +122,12 @@ export const LiveStatsView = memo(function LiveStatsView({
           />
           <div className="live-stats-meta">
             <h2 className="live-stats-champ">{liveGame.champion_name || "Unknown"}</h2>
-            <div className="live-stats-pills">
-              <span
-                className={`meta-pill ${
-                  liveGame.is_mayhem ? "meta-pill--mayhem" : "meta-pill--gold"
-                }`}
-              >
-                {modeLabel}
-              </span>
-              <span className="meta-pill mono">Lv {liveGame.level}</span>
-              <span className="meta-pill mono">{formatClock(liveGame.game_time_seconds)}</span>
-              <span
-                className={`meta-pill ${
-                  liveGame.is_dead ? "meta-pill--danger" : "meta-pill--emerald"
-                }`}
-              >
+            <div className="live-stats-meta-line">
+              {modeLabel} · Lv {liveGame.level} · {formatClock(liveGame.game_time_seconds)} ·{" "}
+              <span style={{ color: liveGame.is_dead ? "#fca5a5" : "var(--emerald)" }}>
                 {liveGame.is_dead ? "Dead" : "Alive"}
               </span>
-              {archetypeLabel && (
-                <span className="meta-pill meta-pill--gold">{archetypeLabel}</span>
-              )}
+              {archetypeLabel ? ` · ${archetypeLabel}` : ""}
             </div>
           </div>
         </div>

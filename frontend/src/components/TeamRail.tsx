@@ -1,4 +1,4 @@
-import { AlertTriangle, Lock, ShieldCheck } from "lucide-react";
+import { AlertTriangle, ShieldCheck } from "lucide-react";
 import { memo } from "react";
 import type { BanEntry, DraftSlot, EnemySlotInference, TeamCompSummary } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
@@ -43,6 +43,7 @@ export const TeamRail = memo(function TeamRail({
   onEditSlot,
   onEditBan,
 }: TeamRailProps) {
+  void anonymized;
   const paddedBans: Array<BanEntry | null> = Array.from({ length: 5 }, (_, i) => bans[i] ?? null);
   const canEdit = Boolean(editable && teamKey);
 
@@ -50,22 +51,11 @@ export const TeamRail = memo(function TeamRail({
     <section className="panel" aria-label={title}>
       <div className="panel-header">
         <h2 className={`panel-title panel-title--${side}`}>{title}</h2>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {canEdit && (
-            <span className="role-tag role-tag--edit" title="Practice mode: click any slot or ban to edit">
-              Editable
-            </span>
-          )}
-          {anonymized && (
-            <span
-              className="role-tag"
-              title="Riot Champ Select Anonymity active: non-party Riot IDs are never exposed"
-              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <Lock size={10} /> Anon
-            </span>
-          )}
-        </div>
+        {canEdit && (
+          <span className="role-tag role-tag--edit" title="Practice mode: click any slot or ban to edit">
+            Edit
+          </span>
+        )}
       </div>
 
       {/* Ban Row (Summoner's Rift Draft only — ARAM / ARAM: Mayhem has no bans) */}
@@ -156,6 +146,7 @@ export const TeamRail = memo(function TeamRail({
               <ChampionPortrait
                 name={slot.champion_name || slot.intent_champion_name || slot.display_label}
                 iconUrl={slot.icon_url}
+                size="sm"
               />
               <div className="slot-info">
                 <div className="slot-name-row">
@@ -208,91 +199,98 @@ export const TeamRail = memo(function TeamRail({
       {/* Team Composition / Enemy Threat Profile */}
       {comp && (
         <div className="comp-body" style={{ borderTop: "1px solid var(--border-subtle)" }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
-            <span className="kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-              {isEnemyComp ? <AlertTriangle size={12} color="var(--red-side)" /> : <ShieldCheck size={12} />}
-              {isEnemyComp ? "Enemy Threat Profile" : "Allied Comp Profile"}
+          {isAram && isEnemyComp ? (
+            <span className="field-hint" style={{ fontSize: 11.5 }}>
+              Hidden until load screen.
             </span>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-              {comp.comp_archetype && (
-                <span
-                  className={`comp-arch-pill ${
-                    isEnemyComp ? "comp-arch-pill--enemy" : "comp-arch-pill--ally"
-                  }`}
-                  title={isEnemyComp ? "Detected enemy 5v5 win condition" : "Detected allied 5v5 win condition"}
-                >
-                  {comp.comp_archetype}
+          ) : (
+            <>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                <span className="kpi-label" style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  {isEnemyComp ? <AlertTriangle size={12} color="var(--red-side)" /> : <ShieldCheck size={12} />}
+                  {isEnemyComp ? "Threats" : "Comp"}
                 </span>
-              )}
-              {!isEnemyComp && comp.needed_damage_type ? (
-                <span
-                  className={`meta-pill ${
-                    comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
-                  }`}
-                  title={comp.gap_summary}
-                >
-                  {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
-                </span>
-              ) : !isEnemyComp && comp.needs_cc ? (
-                <span className="meta-pill meta-pill--gold" title={comp.gap_summary}>
-                  Need CC
-                </span>
-              ) : null}
-            </div>
-          </div>
-
-          {isEnemyComp && comp.threat_tags.length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-              {comp.threat_tags.map((t) => (
-                <span key={t} className="archetype-tag archetype-tag--ban" style={{ fontSize: 10.5 }}>
-                  {t}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {comp.ad_count + comp.ap_count > 0 && (() => {
-            const total = comp.ad_count + comp.ap_count;
-            const adPct = Math.round((comp.ad_count / total) * 100);
-            const apPct = 100 - adPct;
-            return (
-              <div
-                className="comp-dmg-wrap"
-                title={`Damage split: ${adPct}% AD (${comp.ad_count}) · ${apPct}% AP (${comp.ap_count})`}
-              >
-                <div className="comp-dmg-labels mono">
-                  <span style={{ color: "#fdba74" }}>AD {adPct}%</span>
-                  <span style={{ color: "#7dd3fc" }}>AP {apPct}%</span>
-                </div>
-                <div className="comp-dmg-bar" role="img" aria-label={`${adPct}% AD, ${apPct}% AP damage split`}>
-                  {adPct > 0 && <div className="comp-dmg-seg comp-dmg-seg--ad" style={{ width: `${adPct}%` }} />}
-                  {apPct > 0 && <div className="comp-dmg-seg comp-dmg-seg--ap" style={{ width: `${apPct}%` }} />}
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                  {comp.comp_archetype && (
+                    <span
+                      className={`comp-arch-pill ${
+                        isEnemyComp ? "comp-arch-pill--enemy" : "comp-arch-pill--ally"
+                      }`}
+                      title={isEnemyComp ? "Detected enemy 5v5 win condition" : "Detected allied 5v5 win condition"}
+                    >
+                      {comp.comp_archetype}
+                    </span>
+                  )}
+                  {!isEnemyComp && comp.needed_damage_type ? (
+                    <span
+                      className={`meta-pill ${
+                        comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
+                      }`}
+                      title={comp.gap_summary}
+                    >
+                      {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
+                    </span>
+                  ) : !isEnemyComp && comp.needs_cc ? (
+                    <span className="meta-pill meta-pill--gold" title={comp.gap_summary}>
+                      Need CC
+                    </span>
+                  ) : null}
                 </div>
               </div>
-            );
-          })()}
 
-          <div className="comp-metrics">
-            <div className="comp-stat">
-              <span>AD / AP</span>
-              <strong>
-                {comp.ad_count} / {comp.ap_count}
-              </strong>
-            </div>
-            <div className="comp-stat">
-              <span>Frontline</span>
-              <strong>{comp.tank_count}</strong>
-            </div>
-            <div className="comp-stat">
-              <span>{isEnemyComp ? "Dive" : "Engage"}</span>
-              <strong>{isEnemyComp ? comp.dive_count : comp.engage_count}</strong>
-            </div>
-            <div className="comp-stat">
-              <span>{isEnemyComp ? "Poke" : "Peel"}</span>
-              <strong>{isEnemyComp ? comp.poke_count : comp.peel_count}</strong>
-            </div>
-          </div>
-          <p className="comp-note">{comp.gap_summary}</p>
+              {isEnemyComp && comp.threat_tags.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {comp.threat_tags.slice(0, 3).map((t) => (
+                    <span key={t} className="archetype-tag archetype-tag--ban" style={{ fontSize: 10.5 }}>
+                      {t}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {comp.ad_count + comp.ap_count > 0 && (() => {
+                const total = comp.ad_count + comp.ap_count;
+                const adPct = Math.round((comp.ad_count / total) * 100);
+                const apPct = 100 - adPct;
+                return (
+                  <div
+                    className="comp-dmg-wrap"
+                    title={`Damage split: ${adPct}% AD (${comp.ad_count}) · ${apPct}% AP (${comp.ap_count})`}
+                  >
+                    <div className="comp-dmg-labels mono">
+                      <span style={{ color: "#fdba74" }}>AD {adPct}%</span>
+                      <span style={{ color: "#7dd3fc" }}>AP {apPct}%</span>
+                    </div>
+                    <div className="comp-dmg-bar" role="img" aria-label={`${adPct}% AD, ${apPct}% AP damage split`}>
+                      {adPct > 0 && <div className="comp-dmg-seg comp-dmg-seg--ad" style={{ width: `${adPct}%` }} />}
+                      {apPct > 0 && <div className="comp-dmg-seg comp-dmg-seg--ap" style={{ width: `${apPct}%` }} />}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="comp-metrics">
+                <div className="comp-stat">
+                  <span>AD/AP</span>
+                  <strong>
+                    {comp.ad_count}/{comp.ap_count}
+                  </strong>
+                </div>
+                <div className="comp-stat">
+                  <span>Tank</span>
+                  <strong>{comp.tank_count}</strong>
+                </div>
+                <div className="comp-stat">
+                  <span>{isEnemyComp ? "Dive" : "Engage"}</span>
+                  <strong>{isEnemyComp ? comp.dive_count : comp.engage_count}</strong>
+                </div>
+                <div className="comp-stat">
+                  <span>{isEnemyComp ? "Poke" : "Peel"}</span>
+                  <strong>{isEnemyComp ? comp.poke_count : comp.peel_count}</strong>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       )}
     </section>

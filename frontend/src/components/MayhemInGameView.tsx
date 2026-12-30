@@ -19,7 +19,6 @@ import {
   ShieldCheck,
   Sparkles,
   X,
-  Zap,
 } from "lucide-react";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
@@ -119,13 +118,6 @@ function formatGameClock(seconds: number): string {
   return `${mins}:${String(rem).padStart(2, "0")}`;
 }
 
-function formatDataSource(src: string | undefined): string {
-  if (src === "opgg_live") return "Live OP.GG";
-  if (src === "opgg_cached") return "OP.GG Cached";
-  if (src === "opgg_mcp") return "OP.GG MCP";
-  return "Offline Snapshot";
-}
-
 function AugmentIcon({ name, iconUrl, size = 28 }: { name: string; iconUrl?: string; size?: number }) {
   const [failedUrl, setFailedUrl] = useState<string>("");
   const failed = Boolean(iconUrl && failedUrl === iconUrl);
@@ -169,7 +161,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   onToast,
   overlayState,
   onOverlayStateChange,
-  overlayConfig,
   onOpenSettings,
 }: MayhemInGameViewProps) {
   const liveChampKey =
@@ -1092,39 +1083,28 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       className="mayhem-workspace"
       aria-label="ARAM Mayhem In-Game Augment Advisor"
     >
-      {/* Top Champion + Live Match Bar */}
+      {/* Unified Champion, Live Status & Overlay Bar */}
       <div className="panel mayhem-top-bar">
         <div className="mayhem-champ-cluster">
           <ChampionPortrait
             name={championName}
             iconUrl={activeCatalog?.icon_url || currentChampionObj?.icon_url || ""}
-            size="lg"
+            size="md"
           />
           <div className="mayhem-champ-meta">
-            <div className="mayhem-eyebrow-row">
-              <span className="mode-badge mode-badge--mayhem">ARAM: MAYHEM · IN-GAME AUGMENTS</span>
-              <span className="meta-pill meta-pill--emerald">
-                <Zap size={11} /> Zero-LLM · Instant OP.GG Math
-              </span>
-              <span className="meta-pill">
-                {activeCatalog
-                  ? `${formatDataSource(activeCatalog.data_source)} (${activeCatalog.total_count} Augments)`
-                  : "Loading Live OP.GG..."}
-              </span>
-            </div>
-
             <div className="mayhem-champ-picker-row">
               <div className="mayhem-champ-dropdown-wrap" ref={champPopoverRef}>
                 <button
                   id="mayhem-champion-selector-btn"
                   type="button"
                   className="mayhem-champ-select-btn"
+                  style={{ alignItems: "center", gap: 5, padding: "2px 4px 2px 0" }}
                   onClick={() => setChampSearchOpen((o) => !o)}
                   aria-expanded={champSearchOpen}
                   title="Switch champion for live OP.GG augment rankings"
                 >
                   <span className="mayhem-champ-name">{championName}</span>
-                  <span className="mayhem-champ-switch-hint">Change Champion ▾</span>
+                  <ChevronDown size={13} color="var(--text-muted)" />
                 </button>
                 {champSearchOpen && (
                   <div className="mayhem-champ-popover" role="dialog" aria-label="Choose Champion">
@@ -1187,109 +1167,61 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         unlocked ? "mayhem-milestone-pip--done" : ""
                       }`}
                     >
-                      Lvl {lvl}
+                      {lvl}
                     </span>
                   );
                 })}
               </div>
+
+              <div
+                id="mayhem-live-status-pill"
+                className={`mayhem-live-pill ${liveGame?.in_game ? "mayhem-live-pill--active" : ""}`}
+                style={{ padding: "2px 8px", fontSize: 11 }}
+              >
+                <Radio size={11} />
+                {liveGame?.in_game ? (
+                  <span>
+                    Live · Lv {liveGame.level} · {formatGameClock(liveGame.game_time_seconds)}
+                    {liveGame.can_select_augment_now ? " · Pick!" : ""}
+                  </span>
+                ) : (
+                  <span>Standby</span>
+                )}
+              </div>
             </div>
+
+            {sameLiveChampion &&
+              (liveGame?.build_archetype || (liveGame?.enemy_champions?.length ?? 0) > 0) && (
+                <div className="field-hint" style={{ margin: 0, lineHeight: 1.25 }}>
+                  {[
+                    liveGame?.build_archetype
+                      ? `Build: ${liveGame.build_archetype.replace(/_/g, " ").toUpperCase()}`
+                      : "",
+                    (liveGame?.enemy_champions?.length ?? 0) > 0
+                      ? `vs ${liveGame?.enemy_tank_count ?? 0} Tank · ${
+                          liveGame?.enemy_ranged_count ?? 0
+                        } Poke · ${liveGame?.enemy_assassin_dive_count ?? 0} Dive`
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+              )}
           </div>
         </div>
 
-        <div className="mayhem-live-controls">
-          <div
-            id="mayhem-live-status-pill"
-            className={`mayhem-live-pill ${liveGame?.in_game ? "mayhem-live-pill--active" : ""}`}
-          >
-            <Radio size={13} />
-            {liveGame?.in_game ? (
-              <span>
-                Live · Lvl {liveGame.level} · {formatGameClock(liveGame.game_time_seconds)}
-                {liveGame.can_select_augment_now ? " · Ready to Pick!" : ""}
-              </span>
-            ) : (
-              <span>Live Client API Standby (Port 2999)</span>
-            )}
-          </div>
-          <div className="mayhem-live-btns">
-            <button
-              id="mayhem-sync-live-btn"
-              type="button"
-              className="btn btn--ghost"
-              onClick={handleSyncLiveGame}
-              disabled={syncingLive}
-              title="Read-only check of official Riot Live Client Data API (127.0.0.1:2999)"
-            >
-              <RefreshCw size={13} className={syncingLive ? "spin" : ""} />
-              {syncingLive ? "Checking..." : "Sync Live Game"}
-            </button>
-            <button
-              id="mayhem-refresh-opgg-btn"
-              type="button"
-              className="btn btn--ghost"
-              onClick={() => void loadCatalog(championName, true)}
-              disabled={loadingCatalog}
-              title="Force fresh pull from live OP.GG ARAM: Mayhem stats"
-            >
-              <Sparkles size={13} />
-              {loadingCatalog ? "Loading..." : "Refresh OP.GG"}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Embedded In-Game Overlay HUD Control Bar */}
-      <div id="mayhem-overlay-control-bar" className="panel mayhem-overlay-bar">
-        <div className="mayhem-overlay-bar-left">
-          <div className="mayhem-overlay-badges">
-            <span
-              className={`meta-pill ${
-                overlayState?.visible ? "meta-pill--emerald" : ""
-              }`}
-            >
-              {overlayState?.visible ? <Eye size={11} /> : <EyeOff size={11} />}
-              {overlayState?.native_overlay_supported
-                ? overlayState.visible
-                  ? "Native In-Game HUD · Visible"
-                  : "Native In-Game HUD · Standby"
-                : overlayState?.visible
-                ? "Floating HUD Window · Open"
-                : "In-Game HUD · Standby"}
-            </span>
-            <span className="meta-pill">
-              <Scan size={11} />
-              {overlayState?.ocr_backend === "windows_winrt_ocr"
-                ? `WinRT Screen OCR${overlayConfig?.auto_scan_ocr !== false ? " (Auto)" : ""}`
-                : overlayState?.ocr_backend === "macos_vision_ocr"
-                ? "Apple Vision OCR (Auto)"
-                : "Manual / Live Client Mode"}
-            </span>
-            {sameLiveChampion && liveGame?.build_archetype && (
-              <span className="meta-pill meta-pill--gold">
-                Build: {liveGame.build_archetype.replace("_", " ").toUpperCase()}
-              </span>
-            )}
-            {sameLiveChampion && (liveGame?.enemy_champions?.length ?? 0) > 0 && (
-              <span className="meta-pill">
-                Enemy Comp: {liveGame?.enemy_tank_count ?? 0} Tank · {liveGame?.enemy_ranged_count ?? 0} Poke · {liveGame?.enemy_assassin_dive_count ?? 0} Dive
-              </span>
-            )}
-          </div>
-          <p className="mayhem-overlay-tip">
-            Keep League in <strong>Borderless Windowed</strong> so the always-on-top augment HUD appears automatically above augment cards without alt-tabbing.
-          </p>
-        </div>
-
-        <div className="mayhem-overlay-bar-actions">
+        <div className="mayhem-top-actions">
           <button
             id="mayhem-toggle-hud-btn"
             type="button"
             className={`btn ${overlayState?.visible ? "btn--emerald" : "btn--primary"}`}
+            style={{ padding: "5px 10px", fontSize: 12 }}
             onClick={() => void handleToggleHudOverlay()}
             disabled={togglingOverlay}
+            title="Keep League in Borderless Windowed so the always-on-top augment HUD appears automatically above augment cards without alt-tabbing."
           >
-            {overlayState?.visible ? <EyeOff size={13} /> : <Eye size={13} />}
-            {overlayState?.visible ? "Hide Overlay HUD" : "Show Overlay HUD"}
+            {overlayState?.visible ? <EyeOff size={12} /> : <Eye size={12} />}
+            {overlayState?.visible ? "HUD On" : "Overlay HUD"}
           </button>
           <button
             id="mayhem-scan-screen-btn"
@@ -1299,8 +1231,8 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             disabled={scanningOverlay || overlayState?.ocr_scanning}
             title="Capture primary screen & detect 3 augment cards via OS OCR"
           >
-            <Scan size={13} className={scanningOverlay ? "spin" : ""} />
-            {scanningOverlay || overlayState?.ocr_scanning ? "Scanning..." : "Scan Screen Now"}
+            <Scan size={12} className={scanningOverlay ? "spin" : ""} />
+            {scanningOverlay || overlayState?.ocr_scanning ? "Scanning..." : "Scan"}
           </button>
           <button
             id="mayhem-preview-hud-btn"
@@ -1309,7 +1241,29 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             onClick={handlePreviewPopupHud}
             title="Open compact standalone Augment HUD popup (?mode=overlay)"
           >
-            <ExternalLink size={13} /> Preview HUD
+            <ExternalLink size={12} /> Preview
+          </button>
+          <button
+            id="mayhem-sync-live-btn"
+            type="button"
+            className="btn btn--ghost"
+            onClick={handleSyncLiveGame}
+            disabled={syncingLive}
+            title="Read-only check of official Riot Live Client Data API (127.0.0.1:2999)"
+          >
+            <RefreshCw size={12} className={syncingLive ? "spin" : ""} />
+            {syncingLive ? "Checking..." : "Sync"}
+          </button>
+          <button
+            id="mayhem-refresh-opgg-btn"
+            type="button"
+            className="btn btn--ghost btn--icon"
+            onClick={() => void loadCatalog(championName, true)}
+            disabled={loadingCatalog}
+            title="Refresh live OP.GG augment rankings"
+            aria-label="Refresh OP.GG"
+          >
+            <Sparkles size={13} className={loadingCatalog ? "spin" : ""} />
           </button>
           {onOpenSettings && (
             <button
@@ -1320,7 +1274,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
               title="Configure Overlay position, opacity & auto-OCR"
               aria-label="Overlay settings"
             >
-              <Settings size={14} />
+              <Settings size={13} />
             </button>
           )}
         </div>
@@ -1345,11 +1299,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   ? inferredSiblingRarity
                     ? `Auto (${inferredSiblingRarity[0].toUpperCase()}${inferredSiblingRarity.slice(1)})`
                     : "Auto"
-                  : `${r[0].toUpperCase()}${r.slice(1)}${
-                      activeCatalog?.counts_by_rarity[r]
-                        ? ` (${activeCatalog.counts_by_rarity[r]})`
-                        : ""
-                    }`}
+                  : `${r[0].toUpperCase()}${r.slice(1)}`}
               </button>
             ))}
           </div>
@@ -1364,7 +1314,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
               disabled={!activeCatalog || activeCatalog.augments.length < 3}
               title="Deal 3 random unseen augments to practice pick vs refresh math"
             >
-              <Dices size={12} /> Deal Random 3
+              <Dices size={12} /> Random 3
             </button>
             {(() => {
               const activeCount =
@@ -1379,7 +1329,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   onClick={() => setContextOpen((v) => !v)}
                   title="Manually tune level, build archetype, and enemy threats for instant augment re-scoring"
                 >
-                  <Settings size={11} /> Match Context{activeCount > 0 ? ` (${activeCount})` : ""}
+                  <Settings size={11} /> Context{activeCount > 0 ? ` (${activeCount})` : ""}
                 </button>
               );
             })()}
@@ -1387,10 +1337,11 @@ export const MayhemInGameView = memo(function MayhemInGameView({
               id="mayhem-command-line-toggle"
               type="button"
               className={`pill-btn ${commandLineHeadliner ? "pill-btn--gold" : ""}`}
+              aria-pressed={commandLineHeadliner}
               onClick={() => setCommandLineHeadliner((v) => !v)}
               title="Enable if Command Line Headliner is active (refreshes upgrade rarity Silver -> Gold -> Prismatic)"
             >
-              <Flame size={12} /> Command Line {commandLineHeadliner ? "ON" : "OFF"}
+              <Flame size={12} /> Cmd Line
             </button>
             <button
               id="mayhem-clear-slots-btn"
@@ -1520,28 +1471,35 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     ? ` → ${evaluation.refresh_target_rarity.toUpperCase()}`
                     : ""}
                 </span>
-                <span>·</span>
-                <span>0 AI TOKENS</span>
               </div>
               <h2 id="mayhem-verdict-headline" className="mayhem-verdict-headline">
                 {evaluation.headline}
               </h2>
               <p className="mayhem-verdict-detail">{evaluation.detail}</p>
-              {(Boolean(evaluation.context_summary?.length) ||
-                Boolean(evaluation.refresh_factors?.length)) && (
-                <div className="mayhem-context-strip">
-                  {(evaluation.context_summary || []).map((ctx) => (
-                    <span key={`ctx-${ctx}`} className="mayhem-factor-tag mayhem-factor-tag--ctx">
-                      {ctx}
-                    </span>
-                  ))}
-                  {(evaluation.refresh_factors || []).map((rf) => (
-                    <span key={`rf-${rf}`} className="mayhem-factor-tag mayhem-factor-tag--rf">
-                      {rf}
-                    </span>
-                  ))}
-                </div>
-              )}
+              {(() => {
+                const verdictTags = [
+                  ...(evaluation.context_summary || []).map((ctx) => ({
+                    key: `ctx-${ctx}`,
+                    label: ctx,
+                    cls: "mayhem-factor-tag mayhem-factor-tag--ctx",
+                  })),
+                  ...(evaluation.refresh_factors || []).map((rf) => ({
+                    key: `rf-${rf}`,
+                    label: rf,
+                    cls: "mayhem-factor-tag mayhem-factor-tag--rf",
+                  })),
+                ].slice(0, 3);
+                if (verdictTags.length === 0) return null;
+                return (
+                  <div className="mayhem-context-strip">
+                    {verdictTags.map((tag) => (
+                      <span key={tag.key} className={tag.cls}>
+                        {tag.label}
+                      </span>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="mayhem-verdict-kpis">
@@ -1622,16 +1580,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           </div>
         ) : (
           <div className="mayhem-empty-verdict">
-            <Sparkles size={16} color="var(--gold-bright)" />
-            <div>
-              <strong>
-                Type your 3 offered augments below (2+ letters) or click any card in the OP.GG Tier List.
-              </strong>
-              <p>
-                DraftSage instantly ranks your 3 cards using live OP.GG champion strength and calculates
-                exact per-slot refresh upgrade odds with zero LLM delay.
-              </p>
-            </div>
+            Type your 3 offered augments below or click any card in the tier list.
           </div>
         )}
 
@@ -1691,7 +1640,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                       }
                     >
                       <RefreshCw size={11} />
-                      {refreshReady ? "Refresh Ready" : "Refresh Used"}
+                      {refreshReady ? "Ready" : "Used"}
                     </button>
                     {val && (
                       <button
@@ -1791,7 +1740,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                 {ev ? (
                   <div className="mayhem-slot-eval-body">
                     <div className="mayhem-slot-title-row">
-                      <AugmentIcon name={ev.name} iconUrl={ev.icon_url} size={34} />
+                      <AugmentIcon name={ev.name} iconUrl={ev.icon_url} size={28} />
                       <div className="mayhem-slot-title-col">
                         <div className="mayhem-slot-name-line">
                           <strong>{ev.name}</strong>
@@ -1862,7 +1811,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
 
                     {ev.factor_tags && ev.factor_tags.length > 0 && (
                       <div className="mayhem-slot-factor-row">
-                        {ev.factor_tags.slice(0, 3).map((tag) => (
+                        {ev.factor_tags.slice(0, 2).map((tag) => (
                           <span key={tag} className="mayhem-factor-tag">
                             {tag}
                           </span>
@@ -1885,34 +1834,34 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         >
                           {ev.slot_action === "LOCK_IN" && (
                             <>
-                              <CheckCircle2 size={12} /> BEST PICK — LOCK IN
+                              <CheckCircle2 size={12} /> LOCK IN
                             </>
                           )}
                           {ev.slot_action === "KEEP_BACKUP" &&
                             (isLockedOutranked ? (
                               ev.tier <= 1 ? (
                                 <>
-                                  <ShieldCheck size={12} /> RUNNER-UP OPTION
+                                  <ShieldCheck size={12} /> BACKUP
                                 </>
                               ) : (
                                 <span>SKIP · LOCK #1</span>
                               )
                             ) : (
                               <>
-                                <ShieldCheck size={12} /> HOLD SAFE AS BACKUP
+                                <ShieldCheck size={12} /> BACKUP
                               </>
                             ))}
                           {ev.slot_action === "FREE_ROLL" && (
                             <>
-                              <Dices size={12} /> FREE-ROLL FOR HIGHER S+
+                              <Dices size={12} /> FREE-ROLL
                             </>
                           )}
                           {ev.slot_action === "REFRESH" && (
                             <>
-                              <RefreshCw size={12} /> REFRESH THIS SLOT
+                              <RefreshCw size={12} /> REFRESH
                             </>
                           )}
-                          {ev.slot_action === "NO_REFRESH_LEFT" && <span>NO REFRESH LEFT</span>}
+                          {ev.slot_action === "NO_REFRESH_LEFT" && <span>NO REROLL</span>}
                         </div>
                       );
                     })()}
@@ -1927,7 +1876,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         style={{ padding: "5px 10px", fontSize: 11.5, flex: 1 }}
                         onClick={() => handleCommitPicked(ev.name)}
                       >
-                        <Check size={12} /> Mark Picked
+                        <Check size={12} /> Pick
                       </button>
                       {refreshReady && (
                         <button
@@ -1937,7 +1886,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                           onClick={() => handleSlotRerolledInGame(slotIdx)}
                           title="Clicked refresh on this slot in-game: mark old card seen and enter the replacement"
                         >
-                          <RefreshCw size={11} /> I Refreshed This
+                          <RefreshCw size={11} /> Rerolled
                         </button>
                       )}
                     </div>
@@ -1947,7 +1896,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     <span>
                       {evaluating
                         ? "Evaluating..."
-                        : `Press ${slotIdx + 1} to type augment #${slotIdx + 1} or click "+ Slot" below`}
+                        : `Press ${slotIdx + 1} to type or click "+" below`}
                     </span>
                   </div>
                 )}
@@ -2019,14 +1968,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       {/* Full Searchable Live OP.GG Champion Augment Tier List */}
       <div className="panel mayhem-tierlist-panel">
         <div className="mayhem-tierlist-head">
-          <div>
-            <h3 className="panel-title">
-              Live OP.GG Augment Strength Tier List — {championName} ({filteredTierList.length})
-            </h3>
-            <span className="field-hint">
-              True OP.GG S+ to D tier rankings &amp; synergy strength index (Riot-compliant qualitative tiers only).
-            </span>
-          </div>
+          <h3 className="panel-title">
+            Augments — {championName} ({filteredTierList.length})
+          </h3>
 
           <div className="mayhem-tierlist-filters">
             <div className="mayhem-list-search-wrap">
@@ -2048,7 +1992,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   className={`pill-btn ${listRarity === r ? "pill-btn--gold" : ""}`}
                   onClick={() => setListRarity(r)}
                 >
-                  {r === "all" ? "All Rarities" : r[0].toUpperCase() + r.slice(1)}
+                  {r === "all" ? "All" : r[0].toUpperCase() + r.slice(1)}
                 </button>
               ))}
             </div>
@@ -2056,7 +2000,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
             <div className="filter-pills">
               {(
                 [
-                  { id: "all", label: "All Tiers" },
+                  { id: "all", label: "All" },
                   { id: "S+", label: "S+" },
                   { id: "S", label: "S" },
                   { id: "A", label: "A" },
@@ -2098,7 +2042,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                       alreadyDone ? "mayhem-tier-row--seen" : ""
                     }`}
                   >
-                    <AugmentIcon name={aug.name} iconUrl={aug.icon_url} size={30} />
+                    <AugmentIcon name={aug.name} iconUrl={aug.icon_url} size={24} />
                     <div className="mayhem-tier-row-body">
                       <div className="mayhem-tier-row-top">
                         <span className="mayhem-tier-row-name">{aug.name}</span>
@@ -2118,21 +2062,22 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     </div>
                     <button
                       type="button"
-                      className={`btn ${inSlot ? "btn--emerald" : "btn--ghost"}`}
-                      style={{ padding: "4px 8px", fontSize: 11, flexShrink: 0 }}
+                      className={`btn btn--icon ${inSlot ? "btn--emerald" : "btn--ghost"}`}
+                      style={{ padding: "4px 6px", flexShrink: 0 }}
                       onClick={() => handleAddFromTierList(aug)}
                       disabled={inSlot}
-                      title={`Add ${aug.name} into an offered augment slot`}
+                      aria-label={
+                        inSlot
+                          ? `${aug.name} already in an offer slot`
+                          : `Add ${aug.name} to an offered augment slot`
+                      }
+                      title={
+                        inSlot
+                          ? `${aug.name} is already in an offer slot`
+                          : `Add ${aug.name} into an offered augment slot`
+                      }
                     >
-                      {inSlot ? (
-                        <>
-                          <Check size={11} /> Added
-                        </>
-                      ) : (
-                        <>
-                          <Plus size={11} /> Slot
-                        </>
-                      )}
+                      {inSlot ? <Check size={12} /> : <Plus size={12} />}
                     </button>
                   </div>
                 );

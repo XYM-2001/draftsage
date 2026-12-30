@@ -62,8 +62,8 @@ const OpggMetaRow = memo(function OpggMetaRow({
   onFilterOpponent,
   onInspectAugments,
 }: OpggMetaRowProps) {
-  const wrPct = Math.max(0, Math.min(100, ((row.win_rate - 46) / 10) * 100));
   const dmgUpper = (row.damage_type || "").toUpperCase();
+  const dmgLabel = dmgUpper === "MIXED" ? "MIX" : dmgUpper === "UTILITY" ? "UTIL" : dmgUpper;
 
   return (
     <Fragment>
@@ -76,8 +76,8 @@ const OpggMetaRow = memo(function OpggMetaRow({
         <td className="mono">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span className={`wr-rank-pill ${row.win_rate_rank <= 3 ? "wr-rank-pill--top" : ""}`}>
-              #{row.win_rate_rank}
+            <span className={`meta-rank-num ${row.win_rate_rank <= 3 ? "meta-rank-num--top" : ""}`}>
+              {row.win_rate_rank}
             </span>
           </div>
         </td>
@@ -88,7 +88,7 @@ const OpggMetaRow = memo(function OpggMetaRow({
               <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
                 <span>{row.champion_name}</span>
                 {dmgUpper && (
-                  <span className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}>{dmgUpper}</span>
+                  <span className={`dmg-cue dmg-cue--${dmgUpper.toLowerCase()}`}>{dmgLabel}</span>
                 )}
                 {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
               </div>
@@ -100,23 +100,18 @@ const OpggMetaRow = memo(function OpggMetaRow({
           </div>
         </td>
         <td>
-          <div className="wr-cell">
-            <span
-              className={`mono ${
-                row.win_rate >= 52.0
-                  ? "kpi-value--pos"
-                  : row.win_rate < 50.0
-                  ? "kpi-value--neg"
-                  : ""
-              }`}
-              style={{ fontWeight: 700 }}
-            >
-              {row.win_rate.toFixed(2)}%
-            </span>
-            <div className="wr-bar-track">
-              <div className="wr-bar-fill" style={{ width: `${wrPct}%` }} />
-            </div>
-          </div>
+          <span
+            className={`mono ${
+              row.win_rate >= 52.0
+                ? "kpi-value--pos"
+                : row.win_rate < 50.0
+                ? "kpi-value--neg"
+                : ""
+            }`}
+            style={{ fontWeight: 700, fontVariantNumeric: "tabular-nums" }}
+          >
+            {row.win_rate.toFixed(2)}%
+          </span>
         </td>
         <td className="mono">{row.pick_rate.toFixed(1)}%</td>
         {!isAramMode && <td className="mono">{row.ban_rate.toFixed(1)}%</td>}
@@ -421,7 +416,6 @@ export const OpggMetaView = memo(function OpggMetaView({
   }
 
   const dataSource = meta.data_source || meta.champions[0]?.data_source || "offline_meta_snapshot";
-  const isLiveOpgg = dataSource === "opgg_mcp" || dataSource === "opgg_cached";
   const isAramMode = meta.game_mode === "aram" || meta.game_mode === "aram_mayhem" || meta.role === "ARAM";
   const isMayhemMode = meta.game_mode === "aram_mayhem";
   const modeHeading = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM (Howling Abyss)" : meta.role;
@@ -449,27 +443,12 @@ export const OpggMetaView = memo(function OpggMetaView({
       <div className="meta-view-bar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <TrendingUp size={15} color="var(--emerald)" />
-          <span style={{ fontWeight: 600, fontSize: 13 }}>
-            {modeHeading} Meta — Sorted by{" "}
-            <span style={{ color: "var(--gold-bright)" }}>
-              {meta.ranking_priority === "win_rate" ? "OP.GG Win Rate (WR > Tier)" : "OP.GG Tier"}
-            </span>
+          <span style={{ fontWeight: 600, fontSize: 13 }}>{modeHeading}</span>
+          <span className="rec-engine-status">
+            {meta.ranking_priority === "win_rate" ? "WR > Tier" : "Tier"} ·{" "}
+            {hasFilters ? `${filteredChampions.length}/${meta.count}` : meta.count} · {sourceLabel}
+            {!isAramMode ? ` · Min ${meta.min_pick_rate}% PR` : ""}
           </span>
-          <span
-            className="meta-pill"
-            style={
-              isLiveOpgg
-                ? { borderColor: "rgba(31, 209, 141, 0.45)", color: "var(--emerald)" }
-                : { borderColor: "rgba(245, 166, 35, 0.5)", color: "var(--amber)" }
-            }
-          >
-            {sourceLabel}
-          </span>
-          <span className="meta-pill">
-            {hasFilters ? `${filteredChampions.length} / ${meta.count}` : `${meta.count}`} champions
-          </span>
-          {!isAramMode && <span className="meta-pill">Min PR {meta.min_pick_rate}%</span>}
-          <span className="field-hint">Click any row to inspect matchups &amp; synergies</span>
         </div>
         <button
           type="button"
@@ -480,7 +459,7 @@ export const OpggMetaView = memo(function OpggMetaView({
           aria-busy={loading || undefined}
         >
           <RefreshCw size={12} className={loading ? "spin" : ""} />{" "}
-          {loading ? "Refreshing..." : "Refresh OP.GG"}
+          {loading ? "Refreshing..." : "Refresh"}
         </button>
       </div>
 

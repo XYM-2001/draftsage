@@ -53,12 +53,9 @@ export const TurnCountdownPill = memo(function TurnCountdownPill({
   if (!isMyTurn || secondsLeft <= 0) return null;
   const isUrgent = secondsLeft <= 10;
   return (
-    <>
-      <span>·</span>
-      <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
-        <Clock size={11} /> {secondsLeft}s
-      </span>
-    </>
+    <span className={`clock-pill ${isUrgent ? "clock-pill--urgent" : ""}`}>
+      <Clock size={11} /> {secondsLeft}s
+    </span>
   );
 });
 
@@ -134,13 +131,12 @@ export const AiRefiningPill = memo(function AiRefiningPill({
   if (!active) return null;
   return (
     <span
-      className="meta-pill"
+      className="rec-engine-status"
       style={{
-        borderColor: "rgba(31, 209, 141, 0.5)",
         color: "var(--emerald)",
         display: "inline-flex",
         alignItems: "center",
-        gap: 6,
+        gap: 5,
       }}
     >
       <Zap size={11} />{" "}
