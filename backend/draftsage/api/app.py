@@ -289,6 +289,9 @@ class AppStateContainer:
         self._bg_llm_task: asyncio.Task[None] | None = None
         self._mayhem_prewarm_task: asyncio.Task[None] | None = None
         self._matchup_prewarm_task: asyncio.Task[None] | None = None
+        self._pending_matchup_prewarm_draft: DraftState | None = None
+        self._ban_prefetch_task: asyncio.Task[None] | None = None
+        self._ban_prefetch_session_key: str = ""
         self._llm_prewarm_task: asyncio.Task[None] | None = None
         self._llm_stop_task: asyncio.Task[None] | None = None
         self._scanner_close_task: asyncio.Task[None] | None = None
@@ -419,16 +422,26 @@ class AppStateContainer:
         self._last_matchup_prewarm_key = prewarm_sig
         existing = getattr(self, "_matchup_prewarm_task", None)
         if existing and not existing.done():
+            self._pending_matchup_prewarm_draft = draft.model_copy(deep=True)
             return
         snapshot = draft.model_copy(deep=True)
 
-        async def _run() -> None:
+        async def _run(initial: DraftState) -> None:
+            cur: DraftState | None = initial
             try:
-                await self.agent.prewarm_draft_matchups(snapshot)
-            except Exception as exc:
-                logger.debug("Background draft matchup prewarm skipped: %s", exc)
+                while cur is not None:
+                    try:
+                        await self.agent.prewarm_draft_matchups(cur)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Background draft matchup prewarm skipped: %s", exc)
+                    cur = getattr(self, "_pending_matchup_prewarm_draft", None)
+                    self._pending_matchup_prewarm_draft = None
+            finally:
+                self._pending_matchup_prewarm_draft = None
 
-        self._matchup_prewarm_task = asyncio.create_task(_run(), name="draftsage-matchup-prewarm")
+        self._matchup_prewarm_task = asyncio.create_task(_run(snapshot), name="draftsage-matchup-prewarm")
 
     def _schedule_mayhem_prewarm(self, champion_name: str) -> None:
         if not champion_name:
@@ -1112,6 +1125,7 @@ class AppStateContainer:
 
     async def shutdown(self) -> None:
         self._cancel_background_llm()
+        self._cancel_ban_prefetch()
         self._stop_live_game_monitor()
         self._stop_mayhem_ocr_loop()
         if self.overlay_controller is not None:
@@ -1123,11 +1137,13 @@ class AppStateContainer:
             getattr(self, "_prewarm_task", None),
             getattr(self, "_mayhem_prewarm_task", None),
             getattr(self, "_matchup_prewarm_task", None),
+            getattr(self, "_ban_prefetch_task", None),
             getattr(self, "_llm_prewarm_task", None),
             getattr(self, "_llm_stop_task", None),
             getattr(self, "_scanner_close_task", None),
             getattr(self, "_reclaim_task", None),
             getattr(self, "_mayhem_ocr_task", None),
+            *list(getattr(self.agent, "_bg_warm_tasks", ())),
         ):
             if task and not task.done():
                 task.cancel()
@@ -1149,6 +1165,56 @@ class AppStateContainer:
         if self._bg_llm_task and not self._bg_llm_task.done():
             self._bg_llm_task.cancel()
         self._bg_llm_task = None
+
+    def _cancel_ban_prefetch(self) -> None:
+        task = getattr(self, "_ban_prefetch_task", None)
+        if task and not task.done():
+            task.cancel()
+        self._ban_prefetch_task = None
+        self._ban_prefetch_session_key = ""
+
+    def _schedule_ban_prefetch(self, draft: DraftState) -> None:
+        """Silently prefetch Ban LLM recommendation late in PLANNING without touching UI state."""
+        if (
+            draft.source != "lcu"
+            or draft.gameflow_phase != "ChampSelect"
+            or (draft.phase or "").upper() != "PLANNING"
+            or draft.game_mode != "draft"
+            or draft.time_left_ms <= 0
+            or not self.config.notifications.auto_push_on_turn
+            or not self.agent.has_remote_llm_enabled()
+        ):
+            return
+        session_key = f"{draft.local_cell_id}:{draft.local_role}:{draft.my_side}"
+        if session_key == self._ban_prefetch_session_key:
+            return
+        existing = getattr(self, "_ban_prefetch_task", None)
+        if existing and not existing.done():
+            existing.cancel()
+        self._ban_prefetch_session_key = session_key
+        delay = max(0.0, (draft.time_left_ms - 7500) / 1000.0)
+
+        async def _run() -> None:
+            try:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                live = self.current_draft
+                if (
+                    live.source != "lcu"
+                    or live.gameflow_phase != "ChampSelect"
+                    or (live.phase or "").upper() != "PLANNING"
+                    or live.game_mode != "draft"
+                ):
+                    return
+                snapshot = live.model_copy(deep=True)
+                profile = await self._ensure_profile()
+                await self.agent.prefetch_ban_llm(snapshot, profile)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Silent ban LLM prefetch skipped: %s", exc)
+
+        self._ban_prefetch_task = asyncio.create_task(_run(), name="draftsage-ban-prefetch")
 
     async def _ensure_profile(self) -> PlayerProfile:
         if not self.current_profile:
@@ -1179,15 +1245,28 @@ class AppStateContainer:
         profile: PlayerProfile,
         turn_override: str | None,
         auto_pushed: bool,
+        precomputed_prep: dict[str, Any] | None = None,
+        precomputed_scored: list[dict[str, Any]] | None = None,
     ) -> None:
         """Run the configured LLM completely decoupled in the background and push when ready."""
         try:
-            ai_rec = await self.agent.recommend_with_llm(
-                draft=draft,
-                profile=profile,
-                turn_override=turn_override,
-                auto_pushed=auto_pushed,
-            )
+            fn = self.agent.recommend_with_llm
+            if getattr(fn, "__func__", None) is DraftAdvisorAgent.recommend_with_llm:
+                ai_rec = await fn(
+                    draft=draft,
+                    profile=profile,
+                    turn_override=turn_override,
+                    auto_pushed=auto_pushed,
+                    precomputed_prep=precomputed_prep,
+                    precomputed_scored=precomputed_scored,
+                )
+            else:
+                ai_rec = await fn(
+                    draft=draft,
+                    profile=profile,
+                    turn_override=turn_override,
+                    auto_pushed=auto_pushed,
+                )
             # Drop stale AI answers if a newer draft turn, swap, or manual Analyze superseded this run
             if gen != self._rec_generation:
                 return
@@ -1242,7 +1321,7 @@ class AppStateContainer:
         profile = await self._ensure_profile()
         will_run_llm = bool(run_llm and self.agent.has_remote_llm_enabled())
 
-        instant_rec = await self.agent.recommend_non_llm(
+        instant_rec, precomputed_prep, precomputed_scored = await self.agent.recommend_non_llm_with_prep(
             draft=draft,
             profile=profile,
             turn_override=turn_override,
@@ -1264,6 +1343,8 @@ class AppStateContainer:
                     profile=profile,
                     turn_override=turn_override,
                     auto_pushed=auto_pushed,
+                    precomputed_prep=precomputed_prep,
+                    precomputed_scored=precomputed_scored,
                 ),
                 name=f"draftsage-bg-llm-{gen}",
             )
@@ -1280,8 +1361,8 @@ class AppStateContainer:
         if self.current_draft.source == "simulator" and not entering_champ_select:
             return
 
-        # Pre-warm OP.GG cache as soon as ReadyCheck or ChampSelect begins
-        if draft.gameflow_phase in {"ReadyCheck", "ChampSelect"}:
+        # Pre-warm OP.GG cache and primary LLM as soon as Matchmaking, ReadyCheck, or ChampSelect begins
+        if draft.gameflow_phase in {"Matchmaking", "ReadyCheck", "ChampSelect"}:
             prewarm = getattr(self, "_prewarm_task", None)
             if not prewarm or prewarm.done():
                 self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
@@ -1327,8 +1408,10 @@ class AppStateContainer:
                 await self.reset_overlay_for_new_match()
 
         if not entering_champ_select:
+            self._cancel_ban_prefetch()
             self._last_matchup_prewarm_key = ""
-            if draft.gameflow_phase not in {"ReadyCheck", "ChampSelect"}:
+            self._pending_matchup_prewarm_draft = None
+            if draft.gameflow_phase not in {"Matchmaking", "ReadyCheck", "ChampSelect"}:
                 if draft.gameflow_phase in {"InProgress", "Reconnect"}:
                     in_mayhem_now = bool(
                         draft.game_mode == "aram_mayhem" or self.last_locked_mode == "aram_mayhem"
@@ -1350,6 +1433,7 @@ class AppStateContainer:
 
         # Silently pre-warm OP.GG matchups/synergies for revealed picks & bans (0 recommendations pushed, 0 LLM tokens)
         self._schedule_matchup_prewarm(draft)
+        self._schedule_ban_prefetch(draft)
 
         if (
             auto_push
@@ -2289,6 +2373,7 @@ def create_app(
             )
             await state.ws_manager.broadcast_model("player_profile", state.current_profile)
 
+        state._schedule_llm_prewarm()
         await state._handle_draft_update(draft, auto_push=(req.auto_recommend and draft.is_my_turn))
         return {
             "draft_state": state.current_draft.model_dump(mode="json"),

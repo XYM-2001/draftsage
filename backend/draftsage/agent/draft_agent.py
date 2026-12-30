@@ -58,20 +58,20 @@ _DUO_PARTNER_ROLE: dict[str, str] = {
 
 DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant LoL Ban/Pick analyst.
 RULES:
-1. Return 3-4 distinct options + `tradeoff`; never pick/ban taken or ally-hovered champs.
+1. Never pick/ban taken or ally-hovered champs.
 2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`):
    - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive, waveclear, `melee`/channels/dashes.
    - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1; weigh `syn+`/`wr`/`rk`.
-   - #3 PERSONAL EV: Weigh `my` (form/recency/mastery); never force weak, rusty, cold, or countered mains.
+   - #3 PERSONAL EV: Weigh `my`; never force weak, rusty, cold, or countered mains.
 3. Compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge advice.
-4. BREVITY: `strategic_summary`<=14w, `team_comp_gap`<=12w, `rationale`<=16w, `tradeoff`<=10w, 1 phrase/note."""
+4. JSON ONLY: `summary`<=10w, `gap`<=8w, `picks`: 3-4 distinct `{c,tag,sc,why,risk}` (`c`=exact name, `sc`=0-100, `why`<=12w, `risk`<=7w)."""
 
 ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant ARAM & ARAM: Mayhem analyst.
 RULES:
-1. Return 3 distinct options strictly from `cur` + `bench` (or `trade_target` if <3; advise KEEP vs SWAP vs TRADE) with a `tradeoff` each. Never pick teammates' held champs.
+1. Return 3-4 distinct champs strictly from `cur` + `bench` (or `trade_target` if <3; advise KEEP vs SWAP vs TRADE). Never pick teammates' held champs.
 2. PRIORITY: #1 5v5 ARAM comp (avoid 4+ AP/AD if pool has balance; fix 0 tank/engage, enchanter+carry, waveclear) -> #2 OP.GG ARAM `wr`/`rk` (over tier) -> #2B (Mayhem) high-tier `augs` -> #3 mastery tie-breaker.
 3. Riot compliance: NEVER mention "augment win rate", MMR/ELO, teammate IDs, or dodging.
-4. SPEED/BREVITY (STRICT): `strategic_summary` <=14 words, `team_comp_gap` <=12 words, `rationale` <=15 words, `tradeoff` <=10 words, <=1 short phrase per notes list."""
+4. JSON ONLY: `summary`<=10w, `gap`<=8w, `picks`: 3-4 distinct `{c,tag,sc,why,risk}` (`c`=exact name, `sc`=0-100, `why`<=12w, `risk`<=7w)."""
 
 
 def _trim_board_synergies(
@@ -160,6 +160,7 @@ class DraftAdvisorAgent:
         self.opgg = opgg
         self.router = router
         self._fallback_engine = StatisticalFallbackProvider()
+        self._bg_warm_tasks: set[asyncio.Task[Any]] = set()
 
     async def _prepare_aram_context(
         self,
@@ -606,7 +607,7 @@ class DraftAdvisorAgent:
                         "reason": f"Enemy team banned {role} staple {enemy_lane_ban}",
                     }
 
-            # Pre-fetch uncached Signal A (enemy duo partner) + Signal B (enemy lane ban) IN PARALLEL (<=0.65s!)
+            # Pre-fetch uncached Signal A (enemy duo partner) + Signal B (enemy lane ban) IN PARALLEL (<=0.40s!)
             partner_syns: list[Any] = (
                 self.opgg.get_cached_champion_synergies(enemy_lane_partner, partner_role, role) or []
                 if (is_bot_duo and enemy_lane_partner)
@@ -633,7 +634,7 @@ class DraftAdvisorAgent:
                     try:
                         pre_results = await asyncio.wait_for(
                             asyncio.gather(*pre_coros, return_exceptions=True),
-                            timeout=0.65,
+                            timeout=0.40,
                         )
                         for item in pre_results:
                             if not isinstance(item, tuple):
@@ -986,7 +987,8 @@ class DraftAdvisorAgent:
 
         # Live OP.GG MCP parallel enrichment for revealed/guessed lane opponents + ally Support/allies!
         if enrich_live_matchups:
-            fetch_coros: list[Awaitable[tuple[str, str, Any]]] = []
+            critical_coros: list[Awaitable[tuple[str, str, Any]]] = []
+            secondary_coros: list[Awaitable[tuple[str, str, Any]]] = []
 
             async def _fetch_enemy_counters(kind: str, cname: str, erole: str) -> tuple[str, str, Any]:
                 res = await self.opgg.get_champion_analysis(cname, erole)
@@ -997,11 +999,14 @@ class DraftAdvisorAgent:
                 return ("ally_syn", cname, res)
 
             # Enrich direct enemy lane opponent + enemy partner + up to 2 other revealed enemies
+            critical_enemy_keys: set[tuple[str, str]] = set()
             enemy_targets: list[tuple[str, str]] = []
             if direct_enemy_entry:
                 enemy_targets.append((direct_enemy_entry["champion"], role))
+                critical_enemy_keys.add((direct_enemy_entry["champion"].lower(), role.upper()))
             if is_bot_duo and enemy_lane_partner and enemy_lane_partner != enemy_lane_opponent:
                 enemy_targets.append((enemy_lane_partner, partner_role))
+                critical_enemy_keys.add((enemy_lane_partner.lower(), partner_role.upper()))
             for r_key, info_dict in enemy_role_assignments.items():
                 cname = info_dict["champion"]
                 if not any(cname.lower() == existing.lower() for existing, _ in enemy_targets):
@@ -1010,27 +1015,33 @@ class DraftAdvisorAgent:
                     break
             for cname, erole in enemy_targets:
                 if self.opgg.get_cached_champion_analysis(cname, erole) is None:
-                    fetch_coros.append(_fetch_enemy_counters("enemy", cname, erole))
+                    coro = _fetch_enemy_counters("enemy", cname, erole)
+                    if (cname.lower(), erole.upper()) in critical_enemy_keys:
+                        critical_coros.append(coro)
+                    else:
+                        secondary_coros.append(coro)
 
-            # Enrich player's own hovered champion & up to 2 teammates' hovered weaknesses on Ban turns
+            # Enrich player's own hovered champion (critical) & up to 2 teammates' hovered weaknesses (secondary) on Ban turns
             if turn_type == "ban" and self_intent_champion:
                 if self.opgg.get_cached_champion_analysis(self_intent_champion, role) is None:
-                    fetch_coros.append(_fetch_enemy_counters("self_intent", self_intent_champion, role))
+                    critical_coros.append(_fetch_enemy_counters("self_intent", self_intent_champion, role))
             if turn_type == "ban":
                 for cname, arole in ally_hover_targets:
                     if self.opgg.get_cached_champion_analysis(cname, arole) is None:
-                        fetch_coros.append(_fetch_enemy_counters("ally_hover", cname, arole))
+                        secondary_coros.append(_fetch_enemy_counters("ally_hover", cname, arole))
 
-            # Enrich top 3 predicted (guessed) enemy lane opponents if enemy hasn't revealed our lane yet
+            # Enrich top 3 predicted (guessed) enemy lane opponents if enemy hasn't revealed our lane yet (secondary)
             if not direct_enemy_entry:
                 for pred in predicted_lane_opponents[:3]:
                     if self.opgg.get_cached_champion_analysis(pred["champion"], role) is None:
-                        fetch_coros.append(_fetch_enemy_counters("predicted", pred["champion"], role))
+                        secondary_coros.append(_fetch_enemy_counters("predicted", pred["champion"], role))
 
-            # Enrich ally duo partner FIRST (e.g. your Support -> Bot!) + other revealed/hovered allies
+            # Enrich ally duo partner FIRST (critical) + other revealed/hovered allies (secondary)
+            critical_ally_keys: set[tuple[str, str]] = set()
             ally_targets: list[tuple[str, str]] = []
-            if ally_lane_partner:
+            if ally_lane_partner and partner_role:
                 ally_targets.append((ally_lane_partner, partner_role))
+                critical_ally_keys.add((ally_lane_partner.lower(), partner_role.upper()))
             for r_key, info_dict in ally_role_assignments.items():
                 cname = info_dict["champion"]
                 if r_key != role and not any(cname.lower() == existing.lower() for existing, _ in ally_targets):
@@ -1039,13 +1050,17 @@ class DraftAdvisorAgent:
                     break
             for cname, arole in ally_targets:
                 if self.opgg.get_cached_champion_synergies(cname, arole, role) is None:
-                    fetch_coros.append(_fetch_ally_syn(cname, arole))
+                    coro = _fetch_ally_syn(cname, arole)
+                    if (cname.lower(), arole.upper()) in critical_ally_keys:
+                        critical_coros.append(coro)
+                    else:
+                        secondary_coros.append(coro)
 
-            if fetch_coros:
+            if critical_coros:
                 try:
                     results = await asyncio.wait_for(
-                        asyncio.gather(*fetch_coros, return_exceptions=True),
-                        timeout=1.6,
+                        asyncio.gather(*critical_coros, *secondary_coros, return_exceptions=True),
+                        timeout=0.75,
                     )
                     for item in results:
                         if not isinstance(item, tuple):
@@ -1085,7 +1100,17 @@ class DraftAdvisorAgent:
                                 existing[edge.ally.lower()] = edge.model_dump(mode="json")
                             ally_board_synergies[cname] = _trim_board_synergies(list(existing.values()))
                 except asyncio.TimeoutError:
-                    logger.debug("Live OP.GG counter/synergy enrichment hit 1.15s cap; using cached/baseline edges.")
+                    logger.debug("Live OP.GG counter/synergy enrichment hit 0.75s cap; using cached/baseline edges.")
+            elif secondary_coros:
+                async def _warm_secondary() -> None:
+                    await asyncio.gather(*secondary_coros, return_exceptions=True)
+
+                warm_task = asyncio.create_task(
+                    _warm_secondary(),
+                    name="draftsage-opgg-secondary-warm",
+                )
+                self._bg_warm_tasks.add(warm_task)
+                warm_task.add_done_callback(self._bg_warm_tasks.discard)
 
         trait_map: dict[str, dict[str, Any]] = {}
         all_relevant_names = (
@@ -1646,6 +1671,17 @@ class DraftAdvisorAgent:
             except Exception:
                 scored_bans = []
 
+        scored_aram: list[dict[str, Any]] = []
+        if game_mode in {"aram", "aram_mayhem"}:
+            try:
+                scored_aram = (
+                    scored_candidates
+                    if scored_candidates is not None
+                    else StatisticalFallbackProvider.score_aram_candidates(context)
+                )
+            except Exception:
+                scored_aram = []
+
         # Stage 2 Anti-Trap Rank-1 Guard: never leave a high-risk trap pick (no-peel dive, blind suicide, weak duo, or hard-countered non-comp fit) at #1 when a much safer pick exists
         if (
             game_mode == "draft"
@@ -1729,6 +1765,14 @@ class DraftAdvisorAgent:
                                 )
 
         scored_picks_by_low = {item["name"].lower(): item for item in scored_picks}
+        scored_bans_by_low = {
+            str((it.get("stat") or {}).get("champion_name", "") or "").lower(): it
+            for it in scored_bans
+        }
+        scored_aram_by_low = {
+            str(it.get("name", "") or "").lower(): it
+            for it in scored_aram
+        }
         for rec in payload.recommendations:
             info = self.ddragon.get_by_name(rec.champion_name)
             if info:
@@ -1750,6 +1794,10 @@ class DraftAdvisorAgent:
                 rec.mastery_points = mastery_lookup[low].mastery_points
             sc_item = scored_picks_by_low.get(low)
             if game_mode == "draft" and turn_type == "pick" and sc_item is not None:
+                if not rec.synergy_notes and sc_item.get("synergy_notes"):
+                    rec.synergy_notes = list(sc_item["synergy_notes"])[:2]
+                if not rec.counter_notes and sc_item.get("counter_notes"):
+                    rec.counter_notes = list(sc_item["counter_notes"])[:2]
                 if (
                     sc_item.get("is_cold_form")
                     and "⚠ Cold Form" not in rec.signal_badges
@@ -1763,6 +1811,26 @@ class DraftAdvisorAgent:
                     and len(rec.signal_badges) < 3
                 ):
                     rec.signal_badges.append("Proven Main")
+            elif game_mode == "draft" and turn_type == "ban":
+                b_item = scored_bans_by_low.get(low)
+                if b_item is not None:
+                    if not rec.counter_notes:
+                        c_notes = [
+                            *(b_item.get("counters_hover") or [])[:1],
+                            *(b_item.get("ally_threats") or [])[:1],
+                            *(b_item.get("comp_denial") or [])[:1],
+                        ][:2]
+                        if c_notes:
+                            rec.counter_notes = c_notes
+                    if not rec.synergy_notes and b_item.get("synergy_denial"):
+                        rec.synergy_notes = list(b_item["synergy_denial"])[:2]
+            elif game_mode in {"aram", "aram_mayhem"}:
+                a_item = scored_aram_by_low.get(low)
+                if a_item is not None:
+                    if not rec.synergy_notes and a_item.get("synergy_notes"):
+                        rec.synergy_notes = list(a_item["synergy_notes"])[:2]
+                    if not rec.counter_notes and a_item.get("bridge_notes"):
+                        rec.counter_notes = list(a_item["bridge_notes"])[:2]
             if (
                 rec.matchup_delta == 0.0
                 and game_mode == "draft"
@@ -1940,9 +2008,31 @@ class DraftAdvisorAgent:
         direct_enemy = enemy_inferences.get(role)
         if direct_enemy and direct_enemy.get("champion"):
             _queue_analysis(str(direct_enemy["champion"]), role)
-        elif direct_enemy and direct_enemy.get("banned_champion"):
-            # Pre-warm enemy lane ban-counter clue BEFORE our turn begins!
-            _queue_analysis(str(direct_enemy["banned_champion"]), role)
+        else:
+            if direct_enemy and direct_enemy.get("banned_champion"):
+                # Pre-warm enemy lane ban-counter clue BEFORE our turn begins!
+                _queue_analysis(str(direct_enemy["banned_champion"]), role)
+            # Also warm top 2 predicted lane opponents so blind-pick and ban turns hit 0ms OP.GG cache!
+            unavail_lows = {
+                b.champion_name.lower()
+                for b in (*draft.my_bans, *draft.their_bans)
+                if b.champion_name
+            } | {
+                s.champion_name.lower()
+                for s in (*draft.my_team, *draft.their_team)
+                if s.champion_name and not (s.is_self and not s.locked_in)
+            }
+            role_meta_pred = sorted(
+                [
+                    m
+                    for m in all_roles_meta.get(role, [])
+                    if m.champion_name.lower() not in unavail_lows
+                ],
+                key=lambda m: (m.pick_rate * 0.7 + max(0.0, m.win_rate - 48.0) * 1.4, m.win_rate),
+                reverse=True,
+            )
+            for m in role_meta_pred[:2]:
+                _queue_analysis(m.champion_name, role)
 
         if is_bot_duo and partner_role:
             enemy_partner = enemy_inferences.get(partner_role)
@@ -2083,20 +2173,53 @@ class DraftAdvisorAgent:
             return StatisticalFallbackProvider.score_pick_candidates(context)
         return None
 
-    async def recommend_non_llm(
+    def has_uncached_critical_opgg(self, prep: dict[str, Any]) -> bool:
+        """Return True if any critical OP.GG matchup/synergy target in prep is missing from memory cache."""
+        if prep.get("game_mode", "draft") != "draft":
+            return False
+        role = str(prep.get("role", "MIDDLE") or "MIDDLE").upper()
+        turn_type = str(prep.get("turn_type", "pick") or "pick")
+        lane_read = prep.get("lane_matchup_read") or {}
+        context = prep.get("context") or {}
+        partner_role = str(
+            lane_read.get("partner_role") or _DUO_PARTNER_ROLE.get(role, "") or ""
+        ).upper()
+        is_bot_duo = bool(lane_read.get("is_bot_duo"))
+
+        enemy_lane_status = str(lane_read.get("enemy_lane_status", "") or "")
+        enemy_lane_opp = str(lane_read.get("enemy_lane_opponent", "") or "")
+        if enemy_lane_opp and enemy_lane_status.startswith("revealed"):
+            if self.opgg.get_cached_champion_analysis(enemy_lane_opp, role) is None:
+                return True
+
+        enemy_partner = str(lane_read.get("enemy_lane_partner", "") or "")
+        if is_bot_duo and enemy_partner and partner_role:
+            if self.opgg.get_cached_champion_analysis(enemy_partner, partner_role) is None:
+                return True
+
+        ally_partner = str(lane_read.get("ally_lane_partner", "") or "")
+        if ally_partner and partner_role and partner_role != role:
+            if self.opgg.get_cached_champion_synergies(ally_partner, partner_role, role) is None:
+                return True
+
+        self_intent = str(
+            context.get("self_intent_champion") or lane_read.get("self_intent_champion") or ""
+        )
+        if turn_type == "ban" and self_intent:
+            if self.opgg.get_cached_champion_analysis(self_intent, role) is None:
+                return True
+
+        return False
+
+    async def recommend_non_llm_with_prep(
         self,
         draft: DraftState,
         profile: PlayerProfile,
         turn_override: str | None = None,
         auto_pushed: bool = False,
         refining_with_ai: bool = False,
-    ) -> DraftRecommendationResponse:
-        """Compute an instant (0-token) non-LLM recommendation using ALL draft/ARAM & OP.GG info.
-
-        When `refining_with_ai=True` (Stage 1 of two-stage push), uses 0ms cached OP.GG meta,
-        counters, duo synergies & augments so the instant recommendation lands in <30ms while
-        Stage 2 enriches fresh live OP.GG matchups and runs the LLM in the background.
-        """
+    ) -> tuple[DraftRecommendationResponse, dict[str, Any], list[dict[str, Any]] | None]:
+        """Compute an instant non-LLM recommendation and return (response, prep, scored_candidates)."""
         t0 = time.perf_counter()
         prep = await self._prepare_context(
             draft,
@@ -2111,7 +2234,7 @@ class DraftAdvisorAgent:
             prep["context"],
             precomputed_scored=scored_candidates,
         )
-        return await self._finalize_response(
+        resp = await self._finalize_response(
             llm_result=instant_result,
             failovers=[],
             prep=prep,
@@ -2124,6 +2247,30 @@ class DraftAdvisorAgent:
             provider_override="instant_opgg_engine",
             scored_candidates=scored_candidates,
         )
+        return resp, prep, scored_candidates
+
+    async def recommend_non_llm(
+        self,
+        draft: DraftState,
+        profile: PlayerProfile,
+        turn_override: str | None = None,
+        auto_pushed: bool = False,
+        refining_with_ai: bool = False,
+    ) -> DraftRecommendationResponse:
+        """Compute an instant (0-token) non-LLM recommendation using ALL draft/ARAM & OP.GG info.
+
+        When `refining_with_ai=True` (Stage 1 of two-stage push), uses 0ms cached OP.GG meta,
+        counters, duo synergies & augments so the instant recommendation lands in <30ms while
+        Stage 2 enriches fresh live OP.GG matchups and runs the LLM in the background.
+        """
+        resp, _, _ = await self.recommend_non_llm_with_prep(
+            draft=draft,
+            profile=profile,
+            turn_override=turn_override,
+            auto_pushed=auto_pushed,
+            refining_with_ai=refining_with_ai,
+        )
+        return resp
 
     async def recommend_instant(
         self,
@@ -2141,26 +2288,65 @@ class DraftAdvisorAgent:
             refining_with_ai=False,
         )
 
+    async def prefetch_ban_llm(self, draft: DraftState, profile: PlayerProfile) -> None:
+        """Silently warm the semantic LLM response cache for the upcoming Ban turn during PLANNING."""
+        if not self.has_remote_llm_enabled():
+            return
+        prep = await self._prepare_context(
+            draft, profile, turn_override="ban", enrich_live_matchups=True
+        )
+        context = prep["context"]
+        scored_candidates = self._compute_scored_candidates(context)
+        user_prompt = self._build_user_prompt(context, profile, scored_candidates=scored_candidates)
+        route_context = context
+        if draft.source == "lcu" and draft.time_left_ms > 0:
+            route_context = {
+                **context,
+                "turn_time_budget_s": max(6.0, (draft.time_left_ms / 1000.0) - 5.5),
+            }
+        await self.router.route_recommendation(
+            system_instruction=prep["system_instruction"],
+            user_prompt=user_prompt,
+            context=route_context,
+            use_cache=True,
+        )
+
     async def recommend_with_llm(
         self,
         draft: DraftState,
         profile: PlayerProfile,
         turn_override: str | None = None,
         auto_pushed: bool = False,
+        precomputed_prep: dict[str, Any] | None = None,
+        precomputed_scored: list[dict[str, Any]] | None = None,
     ) -> DraftRecommendationResponse:
         """Run the configured LLM provider chain in the background with ALL draft/ARAM information."""
         t0 = time.perf_counter()
-        prep = await self._prepare_context(
-            draft, profile, turn_override=turn_override, enrich_live_matchups=True
-        )
+        if precomputed_prep is not None and not self.has_uncached_critical_opgg(precomputed_prep):
+            prep = precomputed_prep
+            scored_candidates = (
+                precomputed_scored
+                if precomputed_scored is not None
+                else self._compute_scored_candidates(prep["context"])
+            )
+        else:
+            prep = await self._prepare_context(
+                draft, profile, turn_override=turn_override, enrich_live_matchups=True
+            )
+            scored_candidates = self._compute_scored_candidates(prep["context"])
         context = prep["context"]
-        scored_candidates = self._compute_scored_candidates(context)
         user_prompt = self._build_user_prompt(context, profile, scored_candidates=scored_candidates)
+        route_context = context
+        if draft.source == "lcu" and draft.time_left_ms > 0:
+            route_context = {
+                **context,
+                "turn_time_budget_s": max(6.0, (draft.time_left_ms / 1000.0) - 5.5),
+            }
 
         llm_result, failovers = await self.router.route_recommendation(
             system_instruction=prep["system_instruction"],
             user_prompt=user_prompt,
-            context=context,
+            context=route_context,
         )
 
         return await self._finalize_response(
@@ -2243,10 +2429,10 @@ class DraftAdvisorAgent:
         context: dict[str, Any],
         target_enemies_low: set[str],
         allies_low: set[str],
-        max_candidates: int = 11,
+        max_candidates: int = 9,
         scored_candidates: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Select the highest-signal 11 candidates across all 5 draft pillars.
+        """Select the highest-signal 9 candidates across all 5 draft pillars.
 
         Evaluates the entire lane pool via the unified holistic scoring engine first so the LLM
         receives 100% strategic coverage across Team Comp/Damage Balance, Direct & 2v2 Counters,
@@ -2326,9 +2512,9 @@ class DraftAdvisorAgent:
                 if isinstance(st, dict) and st.get("champion_name"):
                     ban_by_low.setdefault(st["champion_name"].lower(), st)
 
-            # 1. Top 7 holistic ban targets (hover/ally counter shield, combo denial, comp punisher, presence EV)
+            # 1. Top 6 holistic ban targets (hover/ally counter shield, combo denial, comp punisher, presence EV)
             for item in scored_bans:
-                if len(picked_order) >= min(7, max_candidates):
+                if len(picked_order) >= min(6, max_candidates):
                     break
                 st = item.get("stat") or {}
                 low = str(st.get("champion_name", "") or "").lower()
@@ -2368,24 +2554,28 @@ class DraftAdvisorAgent:
         scored_avail = [s for s in scored_list if s["name"].lower() in by_low]
         scored_by_low = {s["name"].lower(): s for s in scored_avail}
 
-        # 1. Top 5 holistic multi-factor picks (balancing Comp Fix + Counters + Bot/Sup Duo + OP.GG WR + Harmony)
-        for s in scored_avail[:5]:
+        # 1. Top 4 holistic multi-factor picks (balancing Comp Fix + Counters + Bot/Sup Duo + OP.GG WR + Harmony)
+        for s in scored_avail[:4]:
             _add(s["name"].lower())
 
-        # 2. Best direct/team enemy counters (guarantee enemy-counter representation!)
+        # 2. Top 2 direct/team enemy counters (guarantee enemy-counter representation!)
+        counters_added = 0
         for s in sorted(scored_avail, key=lambda x: (x.get("weighted_counter_pts", 0.0), x["score"]), reverse=True):
             if float(s.get("weighted_counter_pts", 0.0)) <= 0.5:
                 break
-            _add(s["name"].lower())
-            if len(picked_order) >= 7:
+            if _add(s["name"].lower()):
+                counters_added += 1
+            if counters_added >= 2 or len(picked_order) >= min(6, max_candidates):
                 break
 
-        # 3. Best Bot/Sup duo or ally synergy picks
+        # 3. Top 1 Bot/Sup duo or ally synergy pick
+        duos_added = 0
         for s in sorted(scored_avail, key=lambda x: (x.get("weighted_synergy_pts", 0.0), x["score"]), reverse=True):
             if float(s.get("weighted_synergy_pts", 0.0)) <= 0.5:
                 break
-            _add(s["name"].lower())
-            if len(picked_order) >= 8:
+            if _add(s["name"].lower()):
+                duos_added += 1
+            if duos_added >= 1 or len(picked_order) >= min(7, max_candidates):
                 break
 
         # 4. Competitive mastery/history candidates (only enter shortlist if genuinely competitive — never force bad mains)
@@ -2415,7 +2605,7 @@ class DraftAdvisorAgent:
 
         # 5. Top raw OP.GG win rate in role (respecting comp guard)
         for m in available_meta[:4]:
-            if len(picked_order) >= 10:
+            if len(picked_order) >= max_candidates:
                 break
             _add(m["champion_name"].lower())
 
@@ -2602,7 +2792,7 @@ class DraftAdvisorAgent:
             context=context,
             target_enemies_low=target_enemies_low,
             allies_low=allies_low,
-            max_candidates=11,
+            max_candidates=9,
             scored_candidates=scored_list,
         )
         shortlisted_lows = {m["champion_name"].lower() for m in shortlisted}

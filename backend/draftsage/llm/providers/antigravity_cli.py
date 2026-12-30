@@ -45,11 +45,10 @@ from draftsage.llm.schemas import (
 )
 
 _NO_TOOL_PREAMBLE = (
-    "Direct JSON reply only. Do NOT call any tools, web search, shell commands, "
-    "files, or MCP servers; all draft data is inline.\n"
+    "Direct compact JSON only. NO tools, search, shell, files, or MCP. Think briefly; reply immediately.\n"
 )
 _MAX_STREAM_TURNS = 4
-_STREAM_IDLE_TTL = 150.0
+_STREAM_IDLE_TTL = 420.0
 _UNSUPPORTED_STREAM_TOKENS = (
     "input-format",
     "stream-json",
@@ -98,16 +97,58 @@ class AntigravityCliProvider(LLMProvider):
         self._quota_cache_ts: float = 0.0
         self._schema_path: Path | None = None
         self._scratch_dir: Path | None = None
-        self._supports_fast_flags: bool = True
+        self._supports_effort: bool = True
+        self._supports_disable_slash: bool = True
+        self._model_override: str | None = None
         self._supports_stream_json: bool = True
         self._stream_lock = asyncio.Lock()
         self._stream_proc: asyncio.subprocess.Process | None = None
         self._stream_stderr_task: asyncio.Task[None] | None = None
+        self._stream_drain_task: asyncio.Task[None] | None = None
         self._idle_reap_task: asyncio.Task[None] | None = None
         self._stream_stderr_chunks: list[str] = []
         self._stream_turns: int = 0
         self._stream_last_used: float = 0.0
         self._stream_prev_usage: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+    @property
+    def _supports_fast_flags(self) -> bool:
+        return self._supports_effort and self._supports_disable_slash
+
+    @_supports_fast_flags.setter
+    def _supports_fast_flags(self, value: bool) -> None:
+        flag = bool(value)
+        self._supports_effort = flag
+        self._supports_disable_slash = flag
+
+    def _effective_model(self) -> str:
+        return self._model_override or self.config.model
+
+    def _fallback_helium_model(self) -> bool:
+        cur = self._effective_model() or ""
+        if cur.lower().startswith("gemini-helium-"):
+            suffix = cur.split("-", 2)[2].lower()
+            if suffix in {"low", "medium", "high", "xhigh"}:
+                self._model_override = f"gemini-4-hydrogen-{suffix}"
+                return True
+        return False
+
+    def _apply_flag_or_model_fallback(self, err_lower: str) -> bool:
+        if "input-format" in err_lower or "stream-json" in err_lower:
+            return False
+        changed = False
+        if "invalid model selection" in err_lower and self._fallback_helium_model():
+            changed = True
+        if "disable-slash-commands" in err_lower and self._supports_disable_slash:
+            self._supports_disable_slash = False
+            changed = True
+        if "effort" in err_lower and self._supports_effort:
+            self._supports_effort = False
+            changed = True
+        if not changed and "invalid model selection" in err_lower and self._supports_effort:
+            self._supports_effort = False
+            changed = True
+        return changed
 
     def _get_scratch_dir(self) -> Path:
         """Isolated empty working directory so `agy` skips workspace indexing & file discovery."""
@@ -207,15 +248,51 @@ class AntigravityCliProvider(LLMProvider):
 
         self._idle_reap_task = loop.create_task(_reap(), name="draftsage-agy-idle-reaper")
 
-    async def _stop_stream_worker_locked(self) -> None:
+    async def _stop_proc_only(self, proc: Any) -> None:
+        if self._stream_proc is not proc:
+            return
         self._cancel_idle_reaper()
-        proc = self._stream_proc
         stderr_task = self._stream_stderr_task
         self._stream_proc = None
         self._stream_stderr_task = None
         self._stream_turns = 0
         self._stream_last_used = 0.0
         self._stream_prev_usage = (0, 0, 0, 0)
+
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except Exception:
+                pass
+        await self._terminate_process(proc)
+
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except BaseException:
+                pass
+        self._stream_stderr_chunks.clear()
+
+    async def _stop_stream_worker_locked(self) -> None:
+        self._cancel_idle_reaper()
+        proc = self._stream_proc
+        drain_task = self._stream_drain_task
+        stderr_task = self._stream_stderr_task
+        self._stream_proc = None
+        self._stream_drain_task = None
+        self._stream_stderr_task = None
+        self._stream_turns = 0
+        self._stream_last_used = 0.0
+        self._stream_prev_usage = (0, 0, 0, 0)
+
+        if drain_task is not None and drain_task is not asyncio.current_task() and not drain_task.done():
+            drain_task.cancel()
+            try:
+                await drain_task
+            except BaseException:
+                pass
 
         if proc is not None:
             stdin = getattr(proc, "stdin", None)
@@ -239,12 +316,20 @@ class AntigravityCliProvider(LLMProvider):
         self._cancel_idle_reaper()
         if self._stream_lock.locked():
             proc = self._stream_proc
+            drain_task = self._stream_drain_task
             stderr_task = self._stream_stderr_task
             self._stream_proc = None
+            self._stream_drain_task = None
             self._stream_stderr_task = None
             self._stream_turns = 0
             self._stream_last_used = 0.0
             self._stream_prev_usage = (0, 0, 0, 0)
+            if drain_task is not None and drain_task is not asyncio.current_task() and not drain_task.done():
+                drain_task.cancel()
+                try:
+                    await drain_task
+                except BaseException:
+                    pass
             if proc is not None:
                 stdin = getattr(proc, "stdin", None)
                 if stdin is not None:
@@ -307,7 +392,7 @@ class AntigravityCliProvider(LLMProvider):
 
     def _resolve_effort_flag(self) -> str | None:
         """Map config/model into the lightest supported `--effort` level (None for Orchestrator)."""
-        model_l = (self.config.model or "").lower()
+        model_l = (self._effective_model() or "").lower()
         if "orchestrator" in model_l:
             return None
         if model_l.endswith("-xhigh"):
@@ -363,12 +448,13 @@ class AntigravityCliProvider(LLMProvider):
                             break
                     if result_pct is None:
                         models = data.get("models") or data.get("quotas") or []
+                        eff_model = self._effective_model()
                         if isinstance(models, list):
                             for item in models:
                                 if not isinstance(item, dict):
                                     continue
                                 slug = str(item.get("model", "") or item.get("slug", ""))
-                                if self.config.model and self.config.model.startswith(slug) and slug:
+                                if eff_model and eff_model.startswith(slug) and slug:
                                     for key in ("remaining_percent", "remainingPercent"):
                                         if key in item and isinstance(item[key], (int, float)):
                                             result_pct = float(item[key])
@@ -422,13 +508,16 @@ class AntigravityCliProvider(LLMProvider):
             "--print-timeout",
             f"{max(1, int(effective_timeout))}s",
         ]
-        if self.config.model:
-            cmd.extend(["--model", self.config.model])
+        eff_model = self._effective_model()
+        if eff_model:
+            cmd.extend(["--model", eff_model])
         if use_fast_flags:
-            effort = self._resolve_effort_flag()
-            if effort:
-                cmd.extend(["--effort", effort])
-            cmd.append("--disable-slash-commands")
+            if self._supports_effort:
+                effort = self._resolve_effort_flag()
+                if effort:
+                    cmd.extend(["--effort", effort])
+            if self._supports_disable_slash:
+                cmd.append("--disable-slash-commands")
         return cmd
 
     def _build_stream_cmd(
@@ -446,13 +535,16 @@ class AntigravityCliProvider(LLMProvider):
             "--json-schema",
             str(schema_path),
         ]
-        if self.config.model:
-            cmd.extend(["--model", self.config.model])
+        eff_model = self._effective_model()
+        if eff_model:
+            cmd.extend(["--model", eff_model])
         if use_fast_flags:
-            effort = self._resolve_effort_flag()
-            if effort:
-                cmd.extend(["--effort", effort])
-            cmd.append("--disable-slash-commands")
+            if self._supports_effort:
+                effort = self._resolve_effort_flag()
+                if effort:
+                    cmd.extend(["--effort", effort])
+            if self._supports_disable_slash:
+                cmd.append("--disable-slash-commands")
         return cmd
 
     async def _drain_stream_stderr(self, stderr: Any) -> None:
@@ -472,12 +564,63 @@ class AntigravityCliProvider(LLMProvider):
         except Exception:
             pass
 
+    async def _drain_trailing_result(self, proc: Any, timeout: float) -> None:
+        """Consume trailing checkpoint + result NDJSON lines after an early agent_response return."""
+        drain_deadline = time.monotonic() + max(0.5, timeout)
+        try:
+            while True:
+                remaining = drain_deadline - time.monotonic()
+                if remaining <= 0.05:
+                    raise asyncio.TimeoutError()
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+                if not raw_line:
+                    if self._stream_proc is proc:
+                        await self._stop_proc_only(proc)
+                    return
+                line_str = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line_str:
+                    continue
+                try:
+                    event_obj = json.loads(line_str)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event_obj, dict):
+                    continue
+                if event_obj.get("event") == "result":
+                    if self._stream_proc is not proc:
+                        return
+                    inner = event_obj.get("result")
+                    res_env = inner if isinstance(inner, dict) else event_obj
+                    raw_usage = res_env.get("usage")
+                    if isinstance(raw_usage, dict):
+                        cur_in = int(raw_usage.get("input_tokens", 0) or 0)
+                        cur_out = int(raw_usage.get("output_tokens", 0) or 0)
+                        cur_think = int(raw_usage.get("thinking_tokens", 0) or 0)
+                        cur_tot = int(raw_usage.get("total_tokens", 0) or 0)
+                        self._stream_prev_usage = (cur_in, cur_out, cur_think, cur_tot)
+                    status = str(res_env.get("status", "")).upper()
+                    if status and status != "SUCCESS":
+                        await self._stop_proc_only(proc)
+                    return
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            if self._stream_proc is proc:
+                try:
+                    await self._stop_proc_only(proc)
+                except Exception:
+                    pass
+        finally:
+            if self._stream_drain_task is asyncio.current_task():
+                self._stream_drain_task = None
+
     async def _start_stream_worker(
         self,
         binary: str,
         schema_path: Path,
     ) -> Any | None:
-        cmd = self._build_stream_cmd(binary, schema_path, self._supports_fast_flags)
+        use_fast = self._supports_effort or self._supports_disable_slash
+        cmd = self._build_stream_cmd(binary, schema_path, use_fast)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(self._get_scratch_dir()),
@@ -533,11 +676,13 @@ class AntigravityCliProvider(LLMProvider):
             await self._stop_stream_worker_locked()
             try:
                 schema_path = self._get_schema_path()
-                proc = await self._start_stream_worker(binary, schema_path)
-                if proc is None:
-                    return
-                await asyncio.sleep(0.08)
-                if getattr(proc, "returncode", None) is not None:
+                for attempt in range(2):
+                    proc = await self._start_stream_worker(binary, schema_path)
+                    if proc is None:
+                        return
+                    await asyncio.sleep(0.18)
+                    if getattr(proc, "returncode", None) is None:
+                        return
                     if self._stream_stderr_task is not None and not self._stream_stderr_task.done():
                         try:
                             await asyncio.wait_for(self._stream_stderr_task, timeout=0.2)
@@ -546,19 +691,14 @@ class AntigravityCliProvider(LLMProvider):
                     stderr_text = "".join(self._stream_stderr_chunks).strip().lower()
                     await self._stop_stream_worker_locked()
                     if any(tok in stderr_text for tok in _UNSUPPORTED_STREAM_TOKENS):
-                        if (
-                            self._supports_fast_flags
-                            and (
-                                "effort" in stderr_text
-                                or "disable-slash-commands" in stderr_text
-                                or "invalid model selection" in stderr_text
-                            )
-                            and "input-format" not in stderr_text
-                            and "stream-json" not in stderr_text
-                        ):
-                            self._supports_fast_flags = False
-                        else:
+                        if "input-format" in stderr_text or "stream-json" in stderr_text:
                             self._supports_stream_json = False
+                            return
+                        if attempt == 0 and self._apply_flag_or_model_fallback(stderr_text):
+                            continue
+                        if "invalid model selection" not in stderr_text:
+                            self._supports_stream_json = False
+                    return
             except asyncio.CancelledError:
                 await self._stop_stream_worker_locked()
                 raise
@@ -572,11 +712,32 @@ class AntigravityCliProvider(LLMProvider):
         schema_path: Path,
         effective_timeout: float,
         deadline: float,
+        turn_type: str = "pick",
     ) -> tuple[int, dict[str, Any], str, tuple[int, int, int, int]] | None:
         async with self._stream_lock:
+            need_restart = False
+            drain_task = self._stream_drain_task
+            if drain_task is not None:
+                if not drain_task.done():
+                    drain_wait = min(3.0, max(0.3, deadline - time.monotonic()))
+                    try:
+                        await asyncio.wait_for(drain_task, timeout=drain_wait)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        if not drain_task.done():
+                            drain_task.cancel()
+                            try:
+                                await drain_task
+                            except BaseException:
+                                pass
+                        need_restart = True
+                self._stream_drain_task = None
+
             now = time.monotonic()
             need_restart = (
-                self._stream_proc is None
+                need_restart
+                or self._stream_proc is None
                 or getattr(self._stream_proc, "returncode", None) is not None
                 or self._stream_turns >= _MAX_STREAM_TURNS
                 or (self._stream_last_used > 0.0 and (now - self._stream_last_used) > _STREAM_IDLE_TTL)
@@ -601,6 +762,9 @@ class AntigravityCliProvider(LLMProvider):
 
             try:
                 result_env: dict[str, Any] | None = None
+                early_return = False
+                agent_text_parts: list[str] = []
+                step_usage: dict[str, Any] | None = None
                 wrote_prompt = False
                 try:
                     proc.stdin.write(payload_line.encode("utf-8"))
@@ -610,6 +774,7 @@ class AntigravityCliProvider(LLMProvider):
                     result_env = None
 
                 if wrote_prompt:
+                    resolved_turn = "ban" if turn_type == "ban" else "pick"
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0.05:
@@ -626,7 +791,40 @@ class AntigravityCliProvider(LLMProvider):
                             continue
                         if not isinstance(event_obj, dict):
                             continue
-                        if event_obj.get("event") == "result":
+                        ev_name = event_obj.get("event")
+                        if ev_name == "step_update":
+                            step = event_obj.get("step_update") or {}
+                            if isinstance(step, dict) and step.get("step_type") == "agent_response":
+                                delta = step.get("text_delta")
+                                if delta:
+                                    agent_text_parts.append(str(delta))
+                                u = step.get("usage")
+                                if isinstance(u, dict):
+                                    step_usage = u
+                                if str(step.get("state", "")).upper() == "DONE":
+                                    parsed_obj = step.get("structured_output")
+                                    if parsed_obj is None and agent_text_parts:
+                                        try:
+                                            parsed_obj = _parse_json_object("".join(agent_text_parts))
+                                        except Exception:
+                                            parsed_obj = None
+                                    if parsed_obj is not None:
+                                        try:
+                                            parse_llm_recommendation_payload(
+                                                parsed_obj, turn_type=resolved_turn
+                                            )
+                                        except Exception:
+                                            parsed_obj = None
+                                    if parsed_obj is not None:
+                                        result_env = {
+                                            "status": "SUCCESS",
+                                            "structured_output": parsed_obj,
+                                            "response": "".join(agent_text_parts),
+                                            "usage": step_usage or {},
+                                        }
+                                        early_return = True
+                                        break
+                        elif ev_name == "result":
                             inner = event_obj.get("result")
                             result_env = inner if isinstance(inner, dict) else event_obj
                             break
@@ -647,18 +845,9 @@ class AntigravityCliProvider(LLMProvider):
 
                     low_err = stderr_text.lower()
                     if any(tok in low_err for tok in _UNSUPPORTED_STREAM_TOKENS):
-                        if (
-                            self._supports_fast_flags
-                            and (
-                                "effort" in low_err
-                                or "disable-slash-commands" in low_err
-                                or "invalid model selection" in low_err
-                            )
-                            and "input-format" not in low_err
-                            and "stream-json" not in low_err
-                        ):
-                            self._supports_fast_flags = False
-                        else:
+                        if "input-format" in low_err or "stream-json" in low_err:
+                            self._supports_stream_json = False
+                        elif not self._apply_flag_or_model_fallback(low_err):
                             self._supports_stream_json = False
                         return None
                     if looks_like_quota_error(stderr_text):
@@ -675,14 +864,19 @@ class AntigravityCliProvider(LLMProvider):
                 cur_out = int(raw_usage.get("output_tokens", 0) or 0)
                 cur_think = int(raw_usage.get("thinking_tokens", 0) or 0)
                 cur_tot = int(raw_usage.get("total_tokens", 0) or 0)
-                prev_in, prev_out, prev_think, prev_tot = self._stream_prev_usage
-                usage_delta = (
-                    cur_in - prev_in if cur_in >= prev_in else cur_in,
-                    cur_out - prev_out if cur_out >= prev_out else cur_out,
-                    cur_think - prev_think if cur_think >= prev_think else cur_think,
-                    cur_tot - prev_tot if cur_tot >= prev_tot else cur_tot,
-                )
-                self._stream_prev_usage = (cur_in, cur_out, cur_think, cur_tot)
+                if early_return:
+                    if cur_tot == 0:
+                        cur_tot = cur_in + cur_out + cur_think
+                    usage_delta = (cur_in, cur_out, cur_think, cur_tot)
+                else:
+                    prev_in, prev_out, prev_think, prev_tot = self._stream_prev_usage
+                    usage_delta = (
+                        cur_in - prev_in if cur_in >= prev_in else cur_in,
+                        cur_out - prev_out if cur_out >= prev_out else cur_out,
+                        cur_think - prev_think if cur_think >= prev_think else cur_think,
+                        cur_tot - prev_tot if cur_tot >= prev_tot else cur_tot,
+                    )
+                    self._stream_prev_usage = (cur_in, cur_out, cur_think, cur_tot)
                 self._stream_turns += 1
                 self._stream_last_used = time.monotonic()
 
@@ -694,6 +888,11 @@ class AntigravityCliProvider(LLMProvider):
                 elif self._stream_turns >= _MAX_STREAM_TURNS:
                     await self._stop_stream_worker_locked()
                 else:
+                    if early_return:
+                        drain_timeout = max(2.0, min(8.0, deadline - time.monotonic()))
+                        self._stream_drain_task = asyncio.create_task(
+                            self._drain_trailing_result(proc, drain_timeout)
+                        )
                     self._schedule_idle_reaper()
                 return (rc_val, result_env, stderr_tail, usage_delta)
 
@@ -770,7 +969,15 @@ class AntigravityCliProvider(LLMProvider):
             )
 
         effective_timeout = float(self.config.timeout_seconds)
-        deadline = time.monotonic() + effective_timeout + min(3.0, effective_timeout * 0.5)
+        ctx_timeout = context.get("effective_timeout_seconds") if isinstance(context, dict) else None
+        if (
+            isinstance(ctx_timeout, (int, float))
+            and not isinstance(ctx_timeout, bool)
+            and 0 < float(ctx_timeout) < effective_timeout
+        ):
+            effective_timeout = float(ctx_timeout)
+        deadline = time.monotonic() + effective_timeout + min(0.6, effective_timeout * 0.25)
+        turn_type = "ban" if isinstance(context, dict) and context.get("turn_type") == "ban" else "pick"
         schema_path = self._get_schema_path()
         combined_prompt = f"{_NO_TOOL_PREAMBLE}{system_instruction}\nReturn JSON only.\n{user_prompt}"
 
@@ -782,52 +989,75 @@ class AntigravityCliProvider(LLMProvider):
         used_stream = False
 
         if self._supports_stream_json:
-            stream_res = await self._run_stream_turn(
-                binary, combined_prompt, schema_path, effective_timeout, deadline
-            )
-            if stream_res is not None:
+            for stream_attempt in range(2):
+                if not self._supports_stream_json:
+                    break
+                if stream_attempt > 0 and (deadline - time.monotonic()) <= 2.5:
+                    break
+                stream_res = await self._run_stream_turn(
+                    binary,
+                    combined_prompt,
+                    schema_path,
+                    effective_timeout,
+                    deadline,
+                    turn_type=turn_type,
+                )
+                if stream_res is None:
+                    if (
+                        stream_attempt == 0
+                        and self._supports_stream_json
+                        and (deadline - time.monotonic()) > 2.5
+                    ):
+                        continue
+                    break
                 rc, envelope, stderr_text, stream_usage_delta = stream_res
                 used_stream = True
-                # If fast flags failed inside stream mode, retry once cleanly if time allows
+                # If fast flags or helium model failed inside stream mode, retry in stream mode first
                 if (
                     rc != 0
                     or (envelope.get("status") and str(envelope.get("status")).upper() != "SUCCESS")
                 ):
                     err_low = str(envelope.get("error", "") or stderr_text).lower()
-                    if any(tok in err_low for tok in ("effort", "disable-slash-commands", "invalid model selection")):
-                        self._supports_fast_flags = False
+                    if "input-format" in err_low or "stream-json" in err_low:
+                        self._supports_stream_json = False
                         used_stream = False
+                        break
+                    if self._apply_flag_or_model_fallback(err_low):
+                        used_stream = False
+                        if stream_attempt == 0 and (deadline - time.monotonic()) > 2.5:
+                            continue
+                break
 
         if not used_stream:
             if deadline - time.monotonic() <= 0.2:
                 raise ProviderUnavailableError(
                     f"Antigravity CLI timed out after {int(effective_timeout)}s."
                 )
-            use_fast = self._supports_fast_flags
-            cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, use_fast)
-            rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout, deadline)
-
-            # Graceful fallback if an older local `agy` binary rejects --effort or --disable-slash-commands
-            if (
-                use_fast
-                and rc != 0
-                and (deadline - time.monotonic()) > 0.5
-                and any(
-                    tok in stderr_text.lower()
-                    for tok in (
-                        "unknown flag",
-                        "unknown option",
-                        "flag provided but not defined",
-                        "unrecognized",
-                        "unexpected argument",
-                        "effort",
-                        "invalid model selection",
-                    )
-                )
-            ):
-                self._supports_fast_flags = False
-                cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, False)
+            for cli_attempt in range(2):
+                use_fast = self._supports_effort or self._supports_disable_slash
+                cmd = self._build_cmd(binary, combined_prompt, schema_path, effective_timeout, use_fast)
                 rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout, deadline)
+
+                # Graceful fallback if an older local `agy` binary rejects --effort/--disable-slash-commands
+                # or reports an invalid gemini-helium-* model selection.
+                if cli_attempt == 0 and rc != 0 and (deadline - time.monotonic()) > 0.5:
+                    err_low = stderr_text.lower()
+                    if self._apply_flag_or_model_fallback(err_low):
+                        continue
+                    if use_fast and any(
+                        tok in err_low
+                        for tok in (
+                            "unknown flag",
+                            "unknown option",
+                            "flag provided but not defined",
+                            "unrecognized",
+                            "unexpected argument",
+                        )
+                    ):
+                        self._supports_effort = False
+                        self._supports_disable_slash = False
+                        continue
+                break
 
             envelope = {}
             if stdout_text:
@@ -865,7 +1095,7 @@ class AntigravityCliProvider(LLMProvider):
             raise ProviderUnavailableError("Antigravity CLI returned empty structured output.")
 
         try:
-            payload = parse_llm_recommendation_payload(structured)
+            payload = parse_llm_recommendation_payload(structured, turn_type=turn_type)
         except ValidationError as exc:
             raise ProviderUnavailableError(
                 f"Antigravity CLI output failed schema validation: {exc}"
@@ -892,6 +1122,6 @@ class AntigravityCliProvider(LLMProvider):
         return LLMCallResult(
             payload=payload,
             provider_id=self.provider_id,
-            model_used=self.config.model or "antigravity-default",
+            model_used=self._effective_model() or "antigravity-default",
             usage=usage,
         )

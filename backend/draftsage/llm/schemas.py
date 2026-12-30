@@ -156,6 +156,46 @@ class CompactLLMRecommendationPayload(BaseModel):
         )
 
 
+class FastChampionRecommendation(BaseModel):
+    """Ultra-lean LLM output item for low-latency structured generation."""
+
+    c: str = Field(min_length=1)
+    tag: str
+    sc: int = Field(ge=0, le=100)
+    why: str
+    risk: str = ""
+
+
+class FastLLMRecommendationPayload(BaseModel):
+    """Fastest JSON contract sent to remote LLM providers (< 600 char schema, minimal output tokens)."""
+
+    summary: str
+    gap: str
+    picks: list[FastChampionRecommendation] = Field(min_length=3, max_length=4)
+
+    def to_full_payload(
+        self, turn_type: Literal["ban", "pick"] = "pick"
+    ) -> DraftRecommendationPayload:
+        return DraftRecommendationPayload(
+            turn_type=turn_type,
+            strategic_summary=self.summary,
+            team_comp_gap=self.gap,
+            recommendations=[
+                ChampionRecommendation(
+                    rank=i + 1,
+                    champion_name=p.c,
+                    tag=p.tag,
+                    confidence_score=p.sc,
+                    rationale=p.why,
+                    synergy_notes=[],
+                    counter_notes=[],
+                    tradeoff=p.risk,
+                )
+                for i, p in enumerate(self.picks)
+            ],
+        )
+
+
 def _strip_schema_titles(obj: Any) -> Any:
     """Recursively strip verbose Pydantic `title` / `description` noise from JSON schema."""
     if isinstance(obj, dict):
@@ -177,26 +217,41 @@ def compact_llm_json_schema() -> dict[str, Any]:
     global _COMPACT_SCHEMA_CACHE
     if _COMPACT_SCHEMA_CACHE is None:
         _COMPACT_SCHEMA_CACHE = _strip_schema_titles(
-            CompactLLMRecommendationPayload.model_json_schema()
+            FastLLMRecommendationPayload.model_json_schema()
         )
     return _COMPACT_SCHEMA_CACHE
 
 
-def parse_llm_recommendation_payload(raw: Any) -> DraftRecommendationPayload:
-    """Validate either lean CompactLLMRecommendationPayload or full DraftRecommendationPayload."""
+def parse_llm_recommendation_payload(
+    raw: Any,
+    turn_type: Literal["ban", "pick"] = "pick",
+) -> DraftRecommendationPayload:
+    """Validate Fast, Compact, or full DraftRecommendationPayload transparently."""
     if isinstance(raw, DraftRecommendationPayload):
         return raw
+    if isinstance(raw, FastLLMRecommendationPayload):
+        return raw.to_full_payload(turn_type=turn_type)
     if isinstance(raw, CompactLLMRecommendationPayload):
         return raw.to_full_payload()
     if isinstance(raw, str):
         try:
-            return CompactLLMRecommendationPayload.model_validate_json(raw).to_full_payload()
+            return FastLLMRecommendationPayload.model_validate_json(raw).to_full_payload(
+                turn_type=turn_type
+            )
         except Exception:
-            return DraftRecommendationPayload.model_validate_json(raw)
+            try:
+                return CompactLLMRecommendationPayload.model_validate_json(raw).to_full_payload()
+            except Exception:
+                return DraftRecommendationPayload.model_validate_json(raw)
     try:
-        return CompactLLMRecommendationPayload.model_validate(raw).to_full_payload()
+        return FastLLMRecommendationPayload.model_validate(raw).to_full_payload(
+            turn_type=turn_type
+        )
     except Exception:
-        return DraftRecommendationPayload.model_validate(raw)
+        try:
+            return CompactLLMRecommendationPayload.model_validate(raw).to_full_payload()
+        except Exception:
+            return DraftRecommendationPayload.model_validate(raw)
 
 
 class TokenUsage(BaseModel):

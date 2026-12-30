@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Download, ExternalLink, RefreshCw, X, Zap } from "lucide-react";
 import { useState } from "react";
 import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
 
@@ -30,7 +30,7 @@ const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 const GEMINI_MODELS: { id: string; label: string }[] = [
   { id: "gemini-helium", label: "gemini-helium (Fastest · 2x Faster · Recommended Default)" },
   { id: "gemini-4-hydrogen", label: "gemini-4-hydrogen (Fast & Balanced)" },
-  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Ultra-Fast · Lowest Cost)" },
+  { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (Sub-second Ultra-Fast · Lowest Cost)" },
   { id: "gemini-4-neon", label: "gemini-4-neon (Higher Reasoning)" },
   { id: "gemini-4-carbon", label: "gemini-4-carbon (Deepest Reasoning · Slower)" },
 ];
@@ -115,6 +115,37 @@ export function SettingsDrawer({
         [field]: value,
       },
     }));
+  };
+
+  const applyFastestPreset = () => {
+    setProviderConfigs((prev) => {
+      const next = { ...prev };
+      if (next.antigravity_cli) {
+        next.antigravity_cli = {
+          ...next.antigravity_cli,
+          model: "gemini-helium-low",
+          timeout_seconds: 12,
+        };
+      }
+      if (next.gemini_api) {
+        next.gemini_api = {
+          ...next.gemini_api,
+          model: "gemini-helium",
+          thinking_level: "minimal",
+          timeout_seconds: 10,
+        };
+      }
+      if (next.antigravity_sdk) {
+        next.antigravity_sdk = {
+          ...next.antigravity_sdk,
+          model: "gemini-helium",
+          timeout_seconds: 12,
+        };
+      }
+      return next;
+    });
+    setFeedbackTone("success");
+    setFeedback("Fastest LLM preset applied — click Save Configuration to persist.");
   };
 
   const handleToggleDesktopNotifs = async (checked: boolean) => {
@@ -337,11 +368,27 @@ export function SettingsDrawer({
 
           {/* Section 2: Configurable LLM Failover Chain */}
           <div className="form-section">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <h3>LLM Provider Failover Chain</h3>
-              <button type="button" className="btn btn--ghost" style={{ padding: "4px 9px", fontSize: 11.5 }} onClick={onResetProviders}>
-                Reset Cooldowns
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button
+                  id="fastest-preset-btn"
+                  type="button"
+                  className="btn btn--ghost"
+                  style={{ padding: "4px 9px", fontSize: 11.5 }}
+                  onClick={applyFastestPreset}
+                >
+                  <Zap size={12} /> Fastest Preset
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  style={{ padding: "4px 9px", fontSize: 11.5 }}
+                  onClick={onResetProviders}
+                >
+                  Reset Cooldowns
+                </button>
+              </div>
             </div>
             <p className="comp-note">
               DraftSage executes providers from top to bottom. When Antigravity quota or your soft token budget is
@@ -421,11 +468,12 @@ export function SettingsDrawer({
                   </div>
 
                   {pid !== "statistical_fallback" && (
-                    <div className="form-grid">
+                    <>
                       <div className="field">
-                        <label>Model</label>
+                        <label htmlFor={`provider-model-${pid}`}>Model</label>
                         {pid === "gemini_api" ? (
                           <select
+                            id={`provider-model-${pid}`}
                             value={pcfg.model}
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
@@ -440,6 +488,7 @@ export function SettingsDrawer({
                           </select>
                         ) : pid === "antigravity_cli" ? (
                           <select
+                            id={`provider-model-${pid}`}
                             value={pcfg.model}
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           >
@@ -454,29 +503,92 @@ export function SettingsDrawer({
                           </select>
                         ) : (
                           <input
+                            id={`provider-model-${pid}`}
                             value={pcfg.model}
                             onChange={(e) => updateProviderField(pid, "model", e.target.value)}
                           />
                         )}
+                        {pid === "antigravity_cli" && pcfg.model !== "gemini-helium-low" && (
+                          <span className="field-hint">
+                            Tip: gemini-helium-low is the fastest Antigravity CLI model.
+                          </span>
+                        )}
                       </div>
 
+                      <div className="form-grid">
+                        <div className="field">
+                          <label htmlFor={`provider-budget-${pid}`}>Soft Token Cap (0 = unlimited)</label>
+                          <input
+                            id={`provider-budget-${pid}`}
+                            type="number"
+                            min={0}
+                            step={10000}
+                            value={pcfg.soft_token_budget}
+                            onChange={(e) =>
+                              updateProviderField(
+                                pid,
+                                "soft_token_budget",
+                                Math.max(0, Math.floor(Number(e.target.value) || 0))
+                              )
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label htmlFor={`provider-timeout-${pid}`}>Timeout (s)</label>
+                          <input
+                            id={`provider-timeout-${pid}`}
+                            type="number"
+                            min={5}
+                            max={60}
+                            step={1}
+                            value={pcfg.timeout_seconds}
+                            onChange={(e) => {
+                              const num = Number(e.target.value);
+                              updateProviderField(
+                                pid,
+                                "timeout_seconds",
+                                Number.isFinite(num) ? Math.max(5, Math.min(60, Math.round(num))) : 12
+                              );
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {pid === "gemini_api" && (
+                    <>
                       <div className="field">
-                        <label>Soft Token Cap (0 = unlimited)</label>
+                        <label htmlFor={`provider-thinking-${pid}`}>Thinking</label>
+                        <select
+                          id={`provider-thinking-${pid}`}
+                          value={pcfg.thinking_level ?? "minimal"}
+                          onChange={(e) => updateProviderField(pid, "thinking_level", e.target.value)}
+                        >
+                          <option value="minimal">Minimal (Fastest)</option>
+                          <option value="low">Low (Balanced)</option>
+                          <option value="medium">Medium (Deeper)</option>
+                          {pcfg.thinking_level === "high" && (
+                            <option value="high">High (Deepest · Legacy)</option>
+                          )}
+                        </select>
+                      </div>
+                      <label
+                        htmlFor={`provider-priority-${pid}`}
+                        style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-secondary)" }}
+                      >
                         <input
-                          type="number"
-                          min={0}
-                          step={10000}
-                          value={pcfg.soft_token_budget}
+                          id={`provider-priority-${pid}`}
+                          type="checkbox"
+                          checked={(pcfg.service_tier ?? "standard") === "priority"}
                           onChange={(e) =>
-                            updateProviderField(
-                              pid,
-                              "soft_token_budget",
-                              Math.max(0, Math.floor(Number(e.target.value) || 0))
-                            )
+                            updateProviderField(pid, "service_tier", e.target.checked ? "priority" : "standard")
                           }
                         />
-                      </div>
-                    </div>
+                        Priority Tier (Paid · Lowest Latency)
+                      </label>
+                    </>
                   )}
 
                   {pid === "openai_compatible" && (
@@ -658,7 +770,7 @@ export function SettingsDrawer({
           <div className="form-section">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <h3>App Updates</h3>
-              <span className="meta-pill">v{updateStatus?.current_version || "0.5.10"}</span>
+              <span className="meta-pill">v{updateStatus?.current_version || "0.5.11"}</span>
             </div>
             <p className="comp-note">
               Checks official GitHub Releases automatically, verifies SHA-256 checksums, and installs updates

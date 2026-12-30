@@ -434,7 +434,7 @@ async def test_stage2_llm_prompt_synthesizes_per_candidate_signals_under_token_b
     prompt_obj = json.loads(user_prompt)
 
     cands = prompt_obj["cands"]
-    assert len(cands) == 11
+    assert len(cands) == 9
     assert all("sc" in c and "d" in c and "wr" in c for c in cands)
 
     by_c = {c["c"]: c for c in cands}

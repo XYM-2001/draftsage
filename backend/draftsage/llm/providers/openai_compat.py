@@ -45,6 +45,12 @@ class OpenAICompatibleProvider(LLMProvider):
             )
         return self._http
 
+    async def prewarm(self) -> None:
+        try:
+            self._get_http()
+        except Exception:
+            pass
+
     async def aclose(self) -> None:
         if self._http is not None and not self._http.is_closed:
             try:
@@ -78,13 +84,23 @@ class OpenAICompatibleProvider(LLMProvider):
         if not self._is_local_endpoint() and not api_key:
             raise ProviderUnavailableError("OPENAI_API_KEY is required for remote endpoint.")
 
+        effective_timeout = float(self.config.timeout_seconds)
+        ctx_timeout = context.get("effective_timeout_seconds") if isinstance(context, dict) else None
+        if (
+            isinstance(ctx_timeout, (int, float))
+            and not isinstance(ctx_timeout, bool)
+            and 0 < float(ctx_timeout) < effective_timeout
+        ):
+            effective_timeout = float(ctx_timeout)
+
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        body = {
-            "model": self.config.model or "qwen2.5:14b",
-            "max_tokens": 650,
+        model_name = self.config.model or "qwen2.5:14b"
+        body: dict[str, Any] = {
+            "model": model_name,
+            "max_tokens": 360,
             "response_format": {"type": "json_object"},
             "messages": [
                 {
@@ -94,6 +110,10 @@ class OpenAICompatibleProvider(LLMProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if not (self.config.model or "").lower().startswith(
+            ("o1", "o3", "o4", "gpt-5", "gemini-4", "gemini-helium")
+        ):
+            body["temperature"] = 0.2
 
         try:
             client = self._get_http()
@@ -101,7 +121,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 f"{base_url}/chat/completions",
                 headers=headers,
                 json=body,
-                timeout=self.config.timeout_seconds,
+                timeout=effective_timeout,
             )
         except Exception as exc:
             raise ProviderUnavailableError(f"OpenAI-compatible connection failed: {exc}") from exc
@@ -115,6 +135,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 f"OpenAI-compatible HTTP {resp.status_code}: {resp.text[:300]}"
             )
 
+        turn_type = "ban" if isinstance(context, dict) and context.get("turn_type") == "ban" else "pick"
         try:
             data = resp.json()
             choices = data.get("choices") if isinstance(data, dict) else None
@@ -131,7 +152,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 cleaned = re.sub(r"\s*```$", "", cleaned).strip()
             if not cleaned:
                 raise ProviderUnavailableError("OpenAI-compatible endpoint returned empty message content.")
-            payload = parse_llm_recommendation_payload(cleaned)
+            payload = parse_llm_recommendation_payload(cleaned, turn_type=turn_type)
         except ProviderUnavailableError:
             raise
         except Exception as exc:

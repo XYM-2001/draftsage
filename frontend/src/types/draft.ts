@@ -350,6 +350,7 @@ export interface ProviderConfig {
   cli_binary?: string;
   base_url?: string;
   thinking_level?: "minimal" | "low" | "medium" | "high";
+  service_tier?: "standard" | "priority";
   use_opgg_mcp_directly?: boolean;
 }
 

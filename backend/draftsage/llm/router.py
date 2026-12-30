@@ -311,6 +311,48 @@ class LLMRouter:
             return pid, (pcfg.model if pcfg else "")
         return None
 
+    def _has_backup_remote_provider(self, ordered: list[str], after_idx: int) -> bool:
+        """Return True if a later remote provider is eligible and has required credentials/binary."""
+        for pid in ordered[after_idx + 1 :]:
+            if pid == "statistical_fallback":
+                continue
+            if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
+                continue
+            if (
+                self._is_soft_budget_exceeded(pid)
+                or self._is_in_cooldown(pid)
+                or self._is_temporarily_unavailable(pid)
+            ):
+                continue
+            provider = self._providers.get(pid)
+            if provider is None:
+                continue
+            if pid in {"gemini_api", "antigravity_sdk"}:
+                if not self.secrets.has_key("GEMINI_API_KEY"):
+                    continue
+                return True
+            if pid == "openai_compatible":
+                pcfg = self.config.llm.providers.get(pid)
+                base_url = (pcfg.base_url if pcfg else "").strip()
+                if not base_url:
+                    continue
+                low_url = base_url.lower()
+                is_local = "localhost" in low_url or "127.0.0.1" in low_url
+                if not is_local:
+                    is_local_fn = getattr(provider, "_is_local_endpoint", None)
+                    if callable(is_local_fn):
+                        is_local = bool(is_local_fn())
+                if is_local or self.secrets.has_key("OPENAI_API_KEY"):
+                    return True
+                continue
+            if pid == "antigravity_cli":
+                bin_fn = getattr(provider, "_binary_path", None)
+                if callable(bin_fn) and not bin_fn():
+                    continue
+                return True
+            return True
+        return False
+
     async def route_recommendation(
         self,
         system_instruction: str,
@@ -370,6 +412,8 @@ class LLMRouter:
         async def _execute() -> tuple[LLMCallResult, list[FailoverEvent]]:
             failover_events: list[FailoverEvent] = []
             skipped_reasons: list[tuple[str, str, str]] = []
+            route_start = time.monotonic()
+            turn_budget = context.get("turn_time_budget_s")
 
             for idx, pid in enumerate(ordered):
                 provider = self._providers[pid]
@@ -434,11 +478,27 @@ class LLMRouter:
                     failover_events.append(evt)
                     continue
 
+                call_context = context
+                if (
+                    pid != "statistical_fallback"
+                    and isinstance(turn_budget, (int, float))
+                    and not isinstance(turn_budget, bool)
+                    and turn_budget > 0
+                ):
+                    remaining_budget = max(4.0, float(turn_budget) - (time.monotonic() - route_start))
+                    pcfg = self.config.llm.providers.get(pid)
+                    base_to = float(pcfg.timeout_seconds) if pcfg else 12.0
+                    if self._has_backup_remote_provider(ordered, idx):
+                        eff_timeout = min(base_to, max(6.0, min(10.0, remaining_budget * 0.65)))
+                    else:
+                        eff_timeout = min(base_to, max(6.0, remaining_budget))
+                    call_context = {**context, "effective_timeout_seconds": eff_timeout}
+
                 try:
                     result = await provider.generate_recommendations(
                         system_instruction=system_instruction,
                         user_prompt=user_prompt,
-                        context=context,
+                        context=call_context,
                     )
                     self._active_provider_id = pid
                     self._requests_served[pid] = self._requests_served.get(pid, 0) + 1

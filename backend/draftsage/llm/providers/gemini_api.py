@@ -11,6 +11,7 @@ Adheres strictly to current Gemini API guidelines:
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from draftsage.config import ProviderConfig, SecretStore
@@ -33,6 +34,7 @@ MODEL_ALIASES: dict[str, str] = {
 }
 DEPRECATED_PREFIXES = ("gemini-2.5", "gemini-2.0", "gemini-1.5", "gemini-1.0", "gemini-4-argon")
 NO_MINIMAL_THINKING_PREFIXES = ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
+_PRIORITY_ERROR_TOKENS = ("service_tier", "priority", "tier", "not available", "400", "403")
 
 
 def normalize_gemini_model(model: str | None) -> str:
@@ -64,6 +66,7 @@ class GeminiApiProvider(LLMProvider):
         self.secrets = secrets
         self._client: Any | None = None
         self._client_api_key: str = ""
+        self._priority_supported: bool = True
 
     def _get_client(self, api_key: str) -> Any:
         """Reuse a persistent google-genai Client so HTTP/2 + TLS connections stay warm across turns."""
@@ -79,6 +82,15 @@ class GeminiApiProvider(LLMProvider):
         self._client = genai.Client(api_key=api_key)
         self._client_api_key = api_key
         return self._client
+
+    async def prewarm(self) -> None:
+        api_key = self.secrets.get("GEMINI_API_KEY")
+        if not api_key:
+            return
+        try:
+            await asyncio.to_thread(self._get_client, api_key)
+        except Exception:
+            pass
 
     async def aclose(self) -> None:
         client = self._client
@@ -118,6 +130,15 @@ class GeminiApiProvider(LLMProvider):
                 "GEMINI_API_KEY is not configured. Get an API key at https://aistudio.google.com/app/api-keys."
             )
 
+        effective_timeout = float(self.config.timeout_seconds)
+        ctx_timeout = context.get("effective_timeout_seconds") if isinstance(context, dict) else None
+        if (
+            isinstance(ctx_timeout, (int, float))
+            and not isinstance(ctx_timeout, bool)
+            and 0 < float(ctx_timeout) < effective_timeout
+        ):
+            effective_timeout = float(ctx_timeout)
+
         model = normalize_gemini_model(self.config.model)
         schema = compact_llm_json_schema()
         client = self._get_client(api_key)
@@ -133,7 +154,8 @@ class GeminiApiProvider(LLMProvider):
             "schema": schema,
         }
 
-        async def _invoke() -> Any:
+        async def _invoke(use_priority: bool, timeout_val: float) -> Any:
+            extra_kwargs: dict[str, Any] = {"service_tier": "priority"} if use_priority else {}
             aio = getattr(client, "aio", None)
             aio_interactions = getattr(aio, "interactions", None) if aio is not None else None
             if aio_interactions is not None and hasattr(aio_interactions, "create"):
@@ -144,7 +166,8 @@ class GeminiApiProvider(LLMProvider):
                     generation_config=gen_cfg,
                     response_format=resp_fmt,
                     store=False,
-                    timeout=self.config.timeout_seconds,
+                    timeout=timeout_val,
+                    **extra_kwargs,
                 )
             return await asyncio.to_thread(
                 client.interactions.create,
@@ -154,22 +177,42 @@ class GeminiApiProvider(LLMProvider):
                 generation_config=gen_cfg,
                 response_format=resp_fmt,
                 store=False,
+                **extra_kwargs,
             )
 
-        try:
-            interaction = await asyncio.wait_for(
-                _invoke(),
-                timeout=self.config.timeout_seconds,
+        started = time.monotonic()
+        use_priority = self.config.service_tier == "priority" and self._priority_supported
+        interaction: Any = None
+        for attempt in range(2):
+            wait_timeout = (
+                effective_timeout
+                if attempt == 0
+                else max(0.2, effective_timeout - (time.monotonic() - started))
             )
-        except asyncio.TimeoutError as exc:
-            raise ProviderUnavailableError(
-                f"Gemini API timed out after {int(self.config.timeout_seconds)}s."
-            ) from exc
-        except Exception as exc:
-            msg = str(exc)
-            if looks_like_quota_error(msg):
-                raise QuotaExhaustedError(f"Gemini API quota/rate limit reached: {msg}") from exc
-            raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
+            try:
+                interaction = await asyncio.wait_for(
+                    _invoke(use_priority, wait_timeout),
+                    timeout=wait_timeout,
+                )
+                break
+            except asyncio.TimeoutError as exc:
+                raise ProviderUnavailableError(
+                    f"Gemini API timed out after {int(effective_timeout)}s."
+                ) from exc
+            except Exception as exc:
+                msg = str(exc)
+                low_msg = msg.lower()
+                if use_priority and (
+                    isinstance(exc, TypeError)
+                    or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                ):
+                    self._priority_supported = False
+                    use_priority = False
+                    if attempt == 0 and (effective_timeout - (time.monotonic() - started)) > 0.2:
+                        continue
+                if looks_like_quota_error(msg):
+                    raise QuotaExhaustedError(f"Gemini API quota/rate limit reached: {msg}") from exc
+                raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
 
         output_text = getattr(interaction, "output_text", None)
         if not output_text or not str(output_text).strip():
@@ -182,8 +225,9 @@ class GeminiApiProvider(LLMProvider):
             cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
             cleaned = re.sub(r"\s*```$", "", cleaned).strip()
 
+        turn_type = "ban" if isinstance(context, dict) and context.get("turn_type") == "ban" else "pick"
         try:
-            payload = parse_llm_recommendation_payload(cleaned)
+            payload = parse_llm_recommendation_payload(cleaned, turn_type=turn_type)
         except Exception as exc:
             raise ProviderUnavailableError(
                 f"Gemini API output failed schema validation: {exc}"

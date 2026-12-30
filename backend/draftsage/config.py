@@ -161,6 +161,7 @@ class ProviderConfig(BaseModel):
     cli_binary: str = "agy"
     base_url: str = ""
     thinking_level: Literal["minimal", "low", "medium", "high"] = "minimal"
+    service_tier: Literal["standard", "priority"] = "standard"
     use_opgg_mcp_directly: bool = False
 
 
@@ -175,29 +176,30 @@ def default_providers() -> dict[str, ProviderConfig]:
             enabled=True,
             model=os.getenv("DRAFTSAGE_ANTIGRAVITY_MODEL", "gemini-helium-low"),
             soft_token_budget=agy_budget,
-            timeout_seconds=20.0,
+            timeout_seconds=12.0,
             cli_binary="agy",
         ),
         "antigravity_sdk": ProviderConfig(
             enabled=False,
-            model="gemini-3.8-flash",
+            model="gemini-helium",
             soft_token_budget=150000,
-            timeout_seconds=25.0,
+            timeout_seconds=12.0,
             use_opgg_mcp_directly=False,
         ),
         "gemini_api": ProviderConfig(
             enabled=True,
             model=os.getenv("DRAFTSAGE_GEMINI_MODEL", "gemini-helium"),
             soft_token_budget=500000,
-            timeout_seconds=16.0,
+            timeout_seconds=10.0,
             thinking_level="minimal",
+            service_tier="standard",
         ),
         "openai_compatible": ProviderConfig(
             enabled=False,
             model=os.getenv("DRAFTSAGE_OPENAI_MODEL", "qwen2.5:14b"),
             base_url=os.getenv("DRAFTSAGE_OPENAI_BASE_URL", "http://localhost:11434/v1"),
             soft_token_budget=0,
-            timeout_seconds=20.0,
+            timeout_seconds=14.0,
         ),
         "statistical_fallback": ProviderConfig(
             enabled=True,

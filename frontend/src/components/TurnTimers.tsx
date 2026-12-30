@@ -145,8 +145,8 @@ export const AiRefiningPill = memo(function AiRefiningPill({
     >
       <Zap size={11} />{" "}
       {refiningSeconds > 0
-        ? `Instant (Non-LLM) · AI running in background (${refiningSeconds}s)...`
-        : "Instant (Non-LLM) · AI running in background..."}
+        ? `Instant · AI refining (${refiningSeconds}s)...`
+        : "Instant · AI refining..."}
     </span>
   );
 });

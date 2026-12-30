@@ -8,6 +8,7 @@ token budget halts so `LLMRouter` can fail over automatically.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from typing import Any
 
@@ -20,7 +21,7 @@ from draftsage.llm.providers.base import (
     looks_like_quota_error,
 )
 from draftsage.llm.schemas import (
-    CompactLLMRecommendationPayload,
+    FastLLMRecommendationPayload,
     TokenUsage,
     parse_llm_recommendation_payload,
 )
@@ -59,7 +60,7 @@ class AntigravitySdkProvider(LLMProvider):
                 False,
                 "Missing GEMINI_API_KEY (get one at https://aistudio.google.com/app/api-keys).",
             )
-        return (True, f"Ready (model: {self.config.model or 'default'}).")
+        return (True, f"Ready (model: {self.config.model or 'gemini-helium'}).")
 
     async def generate_recommendations(
         self,
@@ -75,6 +76,15 @@ class AntigravitySdkProvider(LLMProvider):
                 "GEMINI_API_KEY is required for Antigravity SDK hosted models."
             )
 
+        effective_timeout = float(self.config.timeout_seconds)
+        ctx_timeout = context.get("effective_timeout_seconds") if isinstance(context, dict) else None
+        if (
+            isinstance(ctx_timeout, (int, float))
+            and not isinstance(ctx_timeout, bool)
+            and 0 < float(ctx_timeout) < effective_timeout
+        ):
+            effective_timeout = float(ctx_timeout)
+
         from google.antigravity import Agent, LocalAgentConfig, types  # type: ignore[import-not-found]
 
         mcp_servers = []
@@ -84,23 +94,25 @@ class AntigravitySdkProvider(LLMProvider):
             )
 
         budget = types.BudgetConfig(
-            max_model_calls=2,
+            max_model_calls=2 if mcp_servers else 1,
             max_tool_calls=2 if mcp_servers else 0,
             max_total_tokens=self.config.soft_token_budget if self.config.soft_token_budget > 0 else 12000,
         )
 
+        model_name = self.config.model or "gemini-helium"
         cfg_kwargs: dict[str, Any] = {
             "api_key": api_key,
             "system_instructions": system_instruction,
-            "response_schema": CompactLLMRecommendationPayload,
+            "response_schema": FastLLMRecommendationPayload,
             "mcp_servers": mcp_servers,
             "budget_config": budget,
+            "model": model_name,
         }
-        if self.config.model:
-            cfg_kwargs["model"] = self.config.model
 
         agent_config = LocalAgentConfig(**cfg_kwargs)
-        try:
+        turn_type = "ban" if isinstance(context, dict) and context.get("turn_type") == "ban" else "pick"
+
+        async def _run_agent() -> LLMCallResult:
             async with Agent(config=agent_config) as agent:
                 response = await agent.chat(user_prompt)
                 structured = await response.structured_output()
@@ -120,7 +132,7 @@ class AntigravitySdkProvider(LLMProvider):
                         "Antigravity SDK did not return structured JSON output."
                     )
 
-                payload = parse_llm_recommendation_payload(structured)
+                payload = parse_llm_recommendation_payload(structured, turn_type=turn_type)
                 raw_usage = getattr(agent.conversation, "total_usage", None)
                 usage = TokenUsage(
                     input_tokens=int(getattr(raw_usage, "prompt_token_count", 0) or 0),
@@ -131,9 +143,16 @@ class AntigravitySdkProvider(LLMProvider):
                 return LLMCallResult(
                     payload=payload,
                     provider_id=self.provider_id,
-                    model_used=self.config.model or "gemini-3.8-flash",
+                    model_used=model_name,
                     usage=usage,
                 )
+
+        try:
+            return await asyncio.wait_for(_run_agent(), timeout=effective_timeout)
+        except asyncio.TimeoutError as exc:
+            raise ProviderUnavailableError(
+                f"Antigravity SDK timed out after {int(effective_timeout)}s."
+            ) from exc
         except QuotaExhaustedError:
             raise
         except Exception as exc:
