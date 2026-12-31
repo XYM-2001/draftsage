@@ -41,6 +41,10 @@ from draftsage.services.opgg_mcp import (
     OpggMcpClient,
     sort_meta_stats,
 )
+from draftsage.services.playstyle import (
+    format_playstyle_for_prompt,
+    resolve_role_playstyle_axes,
+)
 from draftsage.services.riot_api import PlayerProfile
 
 logger = logging.getLogger(__name__)
@@ -58,12 +62,12 @@ _DUO_PARTNER_ROLE: dict[str, str] = {
 
 DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant LoL Ban/Pick analyst.
 RULES:
-1. Pick ONLY from cands (verified OP.GG role picks); never pick/ban taken or ally-hovered champs.
-2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`):
-   - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive, waveclear, `melee`/channels/dashes.
-   - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1; weigh `syn+`/`wr`/`rk`.
-   - #3 PERSONAL EV: Weigh `my`; never force weak, rusty, cold, or countered mains.
-3. Compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge advice.
+1. Pick ONLY from cands (OP.GG role pool); never pick/ban taken or ally-hovered.
+2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`/`dna`):
+   - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive/wc/melee/chan/dash.
+   - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1/`dna`; weigh `syn+`/`wr`/`rk`.
+   - #3 PERSONAL: Weigh `my`+`dna` (STYLE_FIT/STYLE_SHIELD); never force weak, rusty, cold, or countered mains.
+3. Compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge.
 4. JSON ONLY: `summary`<=10w, `gap`<=8w, `picks`: 3-4 distinct `{c,tag,sc,why,risk}` (`c`=exact name, `sc`=0-100, `why`<=12w, `risk`<=7w)."""
 
 ARAM_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant ARAM & ARAM: Mayhem analyst.
@@ -1231,6 +1235,11 @@ class DraftAdvisorAgent:
             "comfort_pool": profile.comfort_pool,
             "masteries": [m.model_dump() for m in profile.masteries],
             "recent_champions": [c.model_dump() for c in profile.recent_champions],
+            "player_playstyle": (
+                profile.playstyle.model_dump(mode="json")
+                if getattr(profile, "playstyle", None)
+                else None
+            ),
             "lane_meta": (
                 self.opgg.get_lane_meta_dicts(role, full_lane_meta)
                 if hasattr(self.opgg, "get_lane_meta_dicts")
@@ -1651,6 +1660,8 @@ class DraftAdvisorAgent:
             "TOP_WR_BAN": "Top WR Threat",
             "HIGH_PRESENCE": "High Presence",
             "POOL_PROTECT": "Pool Shield",
+            "STYLE_FIT": "Style Fit",
+            "STYLE_SHIELD": "Style Shield",
         }
         scored_picks: list[dict[str, Any]] = []
         scored_bans: list[dict[str, Any]] = []
@@ -2597,6 +2608,39 @@ class DraftAdvisorAgent:
                 break
 
         # 4. Competitive mastery/history candidates (only enter shortlist if genuinely competitive — never force bad mains)
+        ps_data = context.get("player_playstyle")
+        _, ps_conf = resolve_role_playstyle_axes(ps_data, str(context.get("role", "MIDDLE") or "MIDDLE"))
+        need_discovery = False
+        discovery_cand: str = ""
+        if ps_conf >= 0.45 and scored_avail:
+            ref_score_d = float(scored_avail[min(3, len(scored_avail) - 1)]["score"])
+            has_unplayed_style = any(
+                low in scored_by_low
+                and int(scored_by_low[low].get("personal_games", 0) or 0) < 3
+                and int(scored_by_low[low].get("mastery_pts", 0) or 0) < 15_000
+                and "STYLE_FIT" in (scored_by_low[low].get("fit_tags") or [])
+                for low in picked_order
+            )
+            if not has_unplayed_style:
+                _disc_red = {"WARN_4AP", "WARN_4AD", "NO_PEEL_DIVE", "BLIND_RISK", "WEAK_DUO", "COLD_FORM"}
+                for s in scored_avail:
+                    low = s["name"].lower()
+                    if low in picked_order or low not in by_low:
+                        continue
+                    if (
+                        int(s.get("personal_games", 0) or 0) < 3
+                        and int(s.get("mastery_pts", 0) or 0) < 15_000
+                        and float(s.get("style_score", 0.0) or 0.0) >= 3.0
+                        and not (set(s.get("fit_tags") or ()) & _disc_red)
+                        and float(s.get("meta_wr", 0.0) or 0.0) >= 50.0
+                        and float(s.get("weighted_counter_pts", 0.0) or 0.0) > -2.0
+                        and float(s.get("score", 0.0) or 0.0) >= (ref_score_d - 14.0)
+                    ):
+                        discovery_cand = low
+                        need_discovery = True
+                        break
+
+        mastery_cap = max_candidates - 1 if need_discovery else max_candidates
         if personal_lows and scored_avail:
             ref_score = float(scored_avail[min(3, len(scored_avail) - 1)]["score"])
             mastery_in_shortlist = sum(
@@ -2609,7 +2653,7 @@ class DraftAdvisorAgent:
             )
             if mastery_in_shortlist < 2:
                 for s in scored_avail:
-                    if mastery_in_shortlist >= 2 or len(picked_order) >= max_candidates:
+                    if mastery_in_shortlist >= 2 or len(picked_order) >= mastery_cap:
                         break
                     low = s["name"].lower()
                     if low not in personal_lows:
@@ -2620,6 +2664,10 @@ class DraftAdvisorAgent:
                         continue
                     if _add(low):
                         mastery_in_shortlist += 1
+
+        # 4B. 1-slot Playstyle Discovery reserve (transfers DNA to unplayed meta+comp fits)
+        if need_discovery and discovery_cand and len(picked_order) < max_candidates:
+            _add(discovery_cand)
 
         # 5. Top raw OP.GG win rate in role (respecting comp guard)
         for m in available_meta[:4]:
@@ -2817,6 +2865,7 @@ class DraftAdvisorAgent:
         champ_traits_map: dict[str, dict[str, Any]] = context.get("champion_traits", {})
 
         compact_meta = []
+        sb_emitted = 0
         for m in shortlisted:
             low = m["champion_name"].lower()
             t_info = champ_traits_map.get(low, {})
@@ -2861,6 +2910,13 @@ class DraftAdvisorAgent:
                         row["vs+"] = [raw_s.removeprefix("Denies ").removesuffix(" combo").strip()]
                     if b_item.get("fit_tags"):
                         row["fit"] = prioritize_fit_tags(list(b_item["fit_tags"]))[:2]
+                    if (
+                        sb_emitted < 3
+                        and "STYLE_SHIELD" in (b_item.get("fit_tags") or [])
+                        and b_item.get("short_reason")
+                    ):
+                        row["sb"] = str(b_item["short_reason"])[:22]
+                        sb_emitted += 1
                 elif target_enemies_low:
                     rel_strong = [
                         f"{e['opponent']}({e['win_rate']}%)"
@@ -2886,6 +2942,8 @@ class DraftAdvisorAgent:
                         row["fit"] = prioritize_fit_tags(list(s_item["fit_tags"]))[:2]
                     if s_item.get("my_tag"):
                         row["my"] = s_item["my_tag"]
+                    elif s_item.get("style_tag"):
+                        row["my"] = s_item["style_tag"]
             compact_meta.append(row)
 
         # Keep compact lane_read with only populated tactical fields
@@ -3044,6 +3102,11 @@ class DraftAdvisorAgent:
         }
         if compact_lane:
             prompt_obj["lane"] = compact_lane
+        dna_compact = format_playstyle_for_prompt(
+            context.get("player_playstyle"), context["role"], turn_type
+        )
+        if dna_compact:
+            prompt_obj["dna"] = dna_compact
         if compact_recent or compact_mastery:
             tie: dict[str, Any] = {}
             if compact_recent:
@@ -3067,5 +3130,15 @@ class DraftAdvisorAgent:
                 encoded = json.dumps(prompt_obj, separators=(",", ":"))
             if len(encoded) > 2920 and "ally_syn" in board:
                 board.pop("ally_syn", None)
+                encoded = json.dumps(prompt_obj, separators=(",", ":"))
+            if len(encoded) > 2920:
+                for row in reversed(compact_meta):
+                    if len(encoded) <= 2920:
+                        break
+                    if "sb" in row:
+                        row.pop("sb", None)
+                        encoded = json.dumps(prompt_obj, separators=(",", ":"))
+            if len(encoded) > 2920 and "dna" in prompt_obj:
+                prompt_obj.pop("dna", None)
                 encoded = json.dumps(prompt_obj, separators=(",", ":"))
         return encoded

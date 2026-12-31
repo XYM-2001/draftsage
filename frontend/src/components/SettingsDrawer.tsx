@@ -1,6 +1,6 @@
 import { AlertTriangle, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
-import type { AppConfig, BootstrapPayload, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
+import type { AppConfig, BootstrapPayload, PlayerProfile, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
 
 interface SettingsDrawerProps {
   config: AppConfig;
@@ -19,7 +19,7 @@ interface SettingsDrawerProps {
     secrets?: Record<string, string>;
     persist_secrets?: boolean;
   }) => Promise<void>;
-  onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<void>;
+  onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<PlayerProfile | void>;
   onResetProviders?: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
@@ -190,9 +190,17 @@ export function SettingsDrawer({
         });
         setRiotApiKey("");
       }
-      await onSyncRiot(gameName, tagLine, platform, role);
+      const updatedProfile = await onSyncRiot(gameName, tagLine, platform, role);
       setFeedbackTone("success");
-      setFeedback("Synced Riot match history and mastery.");
+      const archetype = updatedProfile?.playstyle?.archetype?.trim();
+      const syncedId = updatedProfile?.riot_id || (gameName && tagLine ? `${gameName}#${tagLine}` : "");
+      setFeedback(
+        archetype
+          ? `Synced ${syncedId || "profile"} · ${archetype}`
+          : syncedId
+          ? `Synced ${syncedId}.`
+          : "Synced Riot match history and mastery."
+      );
     } catch (err) {
       setFeedbackTone("error");
       setFeedback(err instanceof Error ? err.message : "Sync failed.");
@@ -328,6 +336,9 @@ export function SettingsDrawer({
           {/* Section 2: Riot Account (Optional) */}
           <div className="form-section">
             <h3>Riot Account (Optional)</h3>
+            <span className="field-hint" style={{ marginTop: -2 }}>
+              No API key needed — Riot ID syncs via OP.GG &amp; auto-detects when League is open.
+            </span>
             <div className="form-grid">
               <div className="field">
                 <label htmlFor="riot-game-name">Riot Name</label>
@@ -420,7 +431,7 @@ export function SettingsDrawer({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-primary)" }}>Updates</span>
-                <span className="meta-pill">v{updateStatus?.current_version || "0.5.14"}</span>
+                <span className="meta-pill">v{updateStatus?.current_version || "0.5.15"}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button

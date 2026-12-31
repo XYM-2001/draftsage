@@ -186,6 +186,80 @@ class LockfileInfo:
         return f"Basic {token}"
 
 
+@dataclass(frozen=True)
+class LocalSummonerInfo:
+    game_name: str
+    tag_line: str
+    puuid: str = ""
+    platform: str = ""
+    detected_at: float = 0.0
+
+
+_REGION_TO_PLATFORM: dict[str, str] = {
+    "NA": "na1",
+    "NA1": "na1",
+    "EUW": "euw1",
+    "EUW1": "euw1",
+    "EUNE": "eun1",
+    "EUN1": "eun1",
+    "KR": "kr",
+    "KR1": "kr",
+    "OCE": "oc1",
+    "OC1": "oc1",
+    "JP": "jp1",
+    "JP1": "jp1",
+    "BR": "br1",
+    "BR1": "br1",
+    "LA1": "la1",
+    "LAN": "la1",
+    "LA2": "la2",
+    "LAS": "la2",
+    "TR": "tr1",
+    "TR1": "tr1",
+    "RU": "ru",
+    "SG": "sg2",
+    "SG2": "sg2",
+    "TW": "tw2",
+    "TW2": "tw2",
+    "VN": "vn2",
+    "VN2": "vn2",
+}
+
+_SETTINGS_REGION_RE = re.compile(r'^\s*region\s*:\s*["\']?([A-Za-z0-9_]+)["\']?', re.MULTILINE)
+
+
+def _infer_platform_from_settings(lockfile_path: str = "", tag_line: str = "") -> str:
+    """Infer Riot platform (e.g. 'na1') from LeagueClientSettings.yaml beside the lockfile or tagLine hint."""
+    candidates: list[Path] = []
+    if lockfile_path:
+        candidates.append(Path(lockfile_path).parent / "Config" / "LeagueClientSettings.yaml")
+        candidates.append(Path(lockfile_path).parent / "LeagueClientSettings.yaml")
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        for drive in ("C", "D", "E"):
+            candidates.append(Path(f"{drive}:/Riot Games/League of Legends/Config/LeagueClientSettings.yaml"))
+            candidates.append(Path(f"{drive}:/Riot Games/League of Legends/LeagueClientSettings.yaml"))
+    elif sys_name == "darwin":
+        candidates.append(Path("/Applications/League of Legends.app/Contents/LoL/Config/LeagueClientSettings.yaml"))
+        candidates.append(Path("/Applications/League of Legends.app/Contents/LoL/LeagueClientSettings.yaml"))
+
+    for cfg_path in candidates:
+        try:
+            if not cfg_path.is_file():
+                continue
+            text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            m = _SETTINGS_REGION_RE.search(text)
+            if m:
+                mapped = _REGION_TO_PLATFORM.get(m.group(1).strip().upper(), "")
+                if mapped:
+                    return mapped
+        except OSError:
+            continue
+
+    tag_up = (tag_line or "").strip().upper()
+    return _REGION_TO_PLATFORM.get(tag_up, "")
+
+
 _ROLE_NORMALIZE = {
     "top": "TOP",
     "jungle": "JUNGLE",
@@ -1426,6 +1500,7 @@ class LcuWatcher:
         self._last_raw_cs_sig: tuple[Any, ...] | None = None
         self.connected = False
         self.gameflow_phase: str = "Offline"
+        self.local_summoner: LocalSummonerInfo | None = None
         self.latest_live_state: DraftState = build_non_draft_state(
             gameflow_phase="Offline",
             lcu_connected=False,
@@ -1466,10 +1541,33 @@ class LcuWatcher:
     async def _reset_active_client(self) -> None:
         self._gameflow_meta = None
         self._last_raw_cs_sig = None
+        self.local_summoner = None
         if self._active_client is not None:
             client = self._active_client
             self._active_client = None
             await client.aclose()
+
+    async def _fetch_local_summoner(self, client: ReadOnlyLcuClient) -> None:
+        """One-shot read-only fetch of the local player's Riot ID on initial LCU connect."""
+        try:
+            data = await client.get("/lol-summoner/v1/current-summoner")
+            if not isinstance(data, dict):
+                return
+            game_name = str(data.get("gameName") or data.get("displayName") or "").strip()
+            tag_line = str(data.get("tagLine") or "").strip()
+            puuid = str(data.get("puuid") or "").strip()
+            if not game_name:
+                return
+            plat = _infer_platform_from_settings(self.lockfile_path, tag_line=tag_line)
+            self.local_summoner = LocalSummonerInfo(
+                game_name=game_name,
+                tag_line=tag_line,
+                puuid=puuid,
+                platform=plat,
+                detected_at=time.time(),
+            )
+        except Exception as exc:
+            logger.debug("Optional LCU current-summoner lookup skipped: %s", exc)
 
     def _next_poll_delay(self) -> float:
         """Adaptive polling: ultra-responsive (350ms) in Champ Select, near-0% CPU in-game & idle."""
@@ -1516,6 +1614,7 @@ class LcuWatcher:
                     raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                     self._active_client = trial
                     self._offline_streak = 0
+                    await self._fetch_local_summoner(trial)
                     return trial, raw_phase
                 except Exception:
                     await trial.aclose()
@@ -1529,6 +1628,7 @@ class LcuWatcher:
                     raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                     self._active_client = trial
                     self._offline_streak = 0
+                    await self._fetch_local_summoner(trial)
                     return trial, raw_phase
                 except Exception:
                     await trial.aclose()
@@ -1544,6 +1644,7 @@ class LcuWatcher:
                     raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                     self._active_client = trial
                     self._offline_streak = 0
+                    await self._fetch_local_summoner(trial)
                     return trial, raw_phase
                 except Exception:
                     await trial.aclose()
@@ -1561,6 +1662,7 @@ class LcuWatcher:
                     raw_phase = await trial.get("/lol-gameflow/v1/gameflow-phase")
                     self._active_client = trial
                     self._offline_streak = 0
+                    await self._fetch_local_summoner(trial)
                     return trial, raw_phase
                 except Exception:
                     await trial.aclose()
@@ -1576,6 +1678,7 @@ class LcuWatcher:
             if not active_client:
                 self.connected = False
                 self.gameflow_phase = "Offline"
+                self.local_summoner = None
                 self._last_turn_key = ""
                 self._turn_initial_ally_intents = {}
                 self._gameflow_meta = None

@@ -254,6 +254,8 @@ _RED_FLAG_TAG_PRIORITY: dict[str, int] = {
     "BLIND_RISK": 3,
     "WEAK_DUO": 4,
     "COLD_FORM": 5,
+    "STYLE_FIT": 102,
+    "STYLE_SHIELD": 102,
 }
 
 
@@ -421,6 +423,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     + ev_lift
                     + sample_pen
                 )
+                raw_base = base
                 if not same_role:
                     base = base * 0.72 if base > 0 else base - 4.0
                 fit_tags: list[str] = []
@@ -431,11 +434,17 @@ class StatisticalFallbackProvider(LLMProvider):
                 entry = {
                     "stat": stat,
                     "score": base,
+                    "base_score": base,
+                    "raw_base_score": raw_base,
                     "ally_threats": [],
                     "counters_hover": [],
                     "counters_pool": [],
                     "synergy_denial": [],
                     "comp_denial": [],
+                    "style_shield": [],
+                    "style_ban_bonus": 0.0,
+                    "short_reason": "",
+                    "partner_softened": False,
                     "fit_tags": fit_tags,
                     "pool_bonus": 0.0,
                     "hover_bonus": 0.0,
@@ -681,6 +690,86 @@ class StatisticalFallbackProvider(LLMProvider):
                 entry["delta"] = max(entry["delta"], delta)
                 _add_tag(entry, "POOL_PROTECT")
 
+        # Playstyle-Shield Bans: protect the player's longitudinal vulnerabilities (capped pool+style <= 15.0)
+        player_playstyle = context.get("player_playstyle")
+        if player_playstyle:
+            from draftsage.services.playstyle import (
+                resolve_role_playstyle_axes,
+                score_ban_playstyle_shield,
+            )
+
+            _, ps_conf = resolve_role_playstyle_axes(player_playstyle, role)
+            if ps_conf >= 0.35:
+                # Ensure relevant cross-role threats (BOT<->UTILITY partner, early gank junglers, divers) enter threat_scores
+                for r_name, r_stats in all_roles_meta.items():
+                    r_up = str(r_name or "").upper()
+                    same_r = r_up == role
+                    for stat in r_stats:
+                        cname = str(stat.get("champion_name", "") or "")
+                        low = cname.lower()
+                        if not cname or low in never_ban_lower or cname in threat_scores:
+                            continue
+                        raw_pr = stat.get("pick_rate")
+                        pr = 5.0 if raw_pr is None else float(raw_pr)
+                        wr = float(stat.get("win_rate", 50.0))
+                        br = float(stat.get("ban_rate", 5.0))
+                        shield = score_ban_playstyle_shield(
+                            cname,
+                            r_up,
+                            role,
+                            player_playstyle,
+                            has_self_hover=bool(self_intent_low),
+                            ally_has_peel=ally_has_peel,
+                            pick_rate=pr,
+                            min_pick_rate=min_pick_rate,
+                            eff_wr=wr,
+                            ban_rate=br,
+                        )
+                        if shield["is_style_shield"]:
+                            _ensure_entry(stat, same_role=same_r)
+
+                for entry in threat_scores.values():
+                    st = entry["stat"]
+                    cname = str(st.get("champion_name", "") or "")
+                    c_role = str(st.get("role") or (role if entry["same_role"] else "")).upper()
+                    raw_pr = st.get("pick_rate")
+                    pr = 5.0 if raw_pr is None else float(raw_pr)
+                    wr = float(st.get("win_rate", 50.0))
+                    br = float(st.get("ban_rate", 5.0))
+                    shield = score_ban_playstyle_shield(
+                        cname,
+                        c_role,
+                        role,
+                        player_playstyle,
+                        has_self_hover=bool(self_intent_low),
+                        ally_has_peel=ally_has_peel,
+                        pick_rate=pr,
+                        min_pick_rate=min_pick_rate,
+                        eff_wr=wr,
+                        ban_rate=br,
+                    )
+                    if not shield["is_style_shield"]:
+                        continue
+                    headroom = max(0.0, 15.0 - float(entry["pool_bonus"]))
+                    applied_bonus = min(headroom, float(shield["ban_bonus"]))
+                    if applied_bonus <= 0.0:
+                        continue
+                    entry["score"] += applied_bonus
+                    entry["style_ban_bonus"] = round(applied_bonus, 2)
+                    entry["short_reason"] = str(shield["short_reason"] or "")[:22]
+                    if shield["reason"]:
+                        entry["style_shield"].append(str(shield["reason"]))
+                    # Soften 0.72 off-role discount to 0.88 ONLY for BOTTOM <-> UTILITY partner threats
+                    if (
+                        not entry["same_role"]
+                        and not entry["partner_softened"]
+                        and shield["is_bot_partner_threat"]
+                        and float(entry["raw_base_score"]) > 0.0
+                    ):
+                        entry["score"] += float(entry["raw_base_score"]) * (0.88 - 0.72)
+                        entry["partner_softened"] = True
+                    _add_tag(entry, "STYLE_SHIELD")
+
         ranked = sorted(threat_scores.values(), key=lambda x: x["score"], reverse=True)
         return ranked
 
@@ -708,7 +797,8 @@ class StatisticalFallbackProvider(LLMProvider):
             pool_threats = list(dict.fromkeys(item["counters_pool"]))
             comp_denials = list(dict.fromkeys(item["comp_denial"]))
             synergy_denials = list(dict.fromkeys(item["synergy_denial"]))
-            all_threats = [*hover_threats, *ally_threats, *comp_denials, *pool_threats]
+            style_shields = list(dict.fromkeys(item.get("style_shield") or []))
+            all_threats = [*hover_threats, *ally_threats, *comp_denials, *style_shields, *pool_threats]
 
             stat_role = str(stat.get("role") or role).upper()
             wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {stat_role})" if wr_rank else "")
@@ -755,6 +845,11 @@ class StatisticalFallbackProvider(LLMProvider):
                 tag = "Comp Shield Ban"
                 rationale = (
                     f"{name} holds {wr_label} and severely threatens your hovered team comp ({comp_denials[0]})."
+                )
+            elif style_shields:
+                tag = "Playstyle Shield Ban"
+                rationale = (
+                    f"{name} holds {wr_label} — {style_shields[0].lower()}."
                 )
             elif pool_threats:
                 tag = "Pool Protector Ban"
@@ -1040,6 +1135,17 @@ class StatisticalFallbackProvider(LLMProvider):
                     ally_syn_by_cand.setdefault(cand_low, []).append((ally_name, a_low, s))
 
         now_ms = int(time.time() * 1000)
+        player_playstyle = context.get("player_playstyle")
+        style_fit_fn = None
+        if player_playstyle:
+            from draftsage.services.playstyle import (
+                resolve_role_playstyle_axes,
+                score_champion_playstyle_fit,
+            )
+
+            _, ps_conf = resolve_role_playstyle_axes(player_playstyle, role)
+            if ps_conf >= 0.35:
+                style_fit_fn = score_champion_playstyle_fit
         scored: list[dict[str, Any]] = []
         for stat in meta_stats:
             name = stat["champion_name"]
@@ -1997,6 +2103,35 @@ class StatisticalFallbackProvider(LLMProvider):
             elif is_rusty and mastery_pts >= 30_000 and len(fit_tags) < 3:
                 _add_fit_tag("RUSTY_MASTERY")
 
+            draft_suitability = float(readiness.get("draft_suitability", 1.0))
+            if style_fit_fn is not None:
+                style_res = style_fit_fn(
+                    name,
+                    role,
+                    player_playstyle,
+                    traits=traits,
+                    personal_games=personal_games,
+                    mastery_pts=mastery_pts,
+                    draft_suitability=draft_suitability,
+                    meta_wr=meta_wr,
+                )
+                raw_style_score = float(style_res["style_score"])
+                combined_personal = max(-7.0, min(9.5, comfort_score + raw_style_score))
+                style_score = round(combined_personal - comfort_score, 2)
+                style_raw_fit = float(style_res["raw_fit"])
+                is_style_fit = bool(style_res["is_style_fit"]) and style_score >= 1.5
+                style_tag = str(style_res["style_tag"])
+                style_note = str(style_res["style_note"])
+                if is_style_fit:
+                    _add_fit_tag("STYLE_FIT")
+            else:
+                combined_personal = comfort_score
+                style_score = 0.0
+                style_raw_fit = 0.0
+                is_style_fit = False
+                style_tag = ""
+                style_note = ""
+
             # 5. OP.GG Win Rate STRICTLY prioritized over Tier (with Bayesian low-sample PR shrinkage)
             effective_wr = meta_wr
             sample_penalty = 0.0
@@ -2044,7 +2179,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 + clamped_synergy_pts * 4.4
                 + comp_bonus
                 + harmony_bonus
-                + comfort_score
+                + combined_personal
             )
 
             # Assign primary strategic archetype tag (Comp Fix -> Counter -> Top Win Rate -> Synergy -> Comfort)
@@ -2118,6 +2253,11 @@ class StatisticalFallbackProvider(LLMProvider):
                     "mastery_pts": mastery_pts,
                     "mastery_level": mastery_level,
                     "comfort_score": round(comfort_score, 2),
+                    "style_score": style_score,
+                    "style_raw_fit": style_raw_fit,
+                    "is_style_fit": is_style_fit,
+                    "style_tag": style_tag,
+                    "style_note": style_note,
                     "raw_ev_delta": round(raw_ev_delta, 2),
                     "days_since_played": days_since_played,
                     "is_rusty": is_rusty,
@@ -2181,6 +2321,11 @@ class StatisticalFallbackProvider(LLMProvider):
                             "mastery_pts": 0,
                             "mastery_level": 0,
                             "comfort_score": 0.0,
+                            "style_score": 0.0,
+                            "style_raw_fit": 0.0,
+                            "is_style_fit": False,
+                            "style_tag": "",
+                            "style_note": "",
                             "raw_ev_delta": 0.0,
                             "days_since_played": None,
                             "is_rusty": False,
@@ -2735,6 +2880,11 @@ class StatisticalFallbackProvider(LLMProvider):
                 )
         elif not is_cold and not is_rusty and item["mastery_pts"] >= 10_000:
             parts.append(f"your active mastery pool ({item['mastery_pts']:,} mastery pts)")
+
+        s_note = str(item.get("style_note") or "").strip()
+        s_score = float(item.get("style_score", 0.0) or 0.0)
+        if s_note and abs(s_score) >= 2.0:
+            parts.append(s_note)
 
         item_fit_tags = item.get("fit_tags") or []
         if item["comp_penalty_warn"]:

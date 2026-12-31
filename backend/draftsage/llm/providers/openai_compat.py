@@ -172,3 +172,102 @@ class OpenAICompatibleProvider(LLMProvider):
             model_used=self.config.model or "openai-compat",
             usage=usage,
         )
+
+    async def generate_structured_json(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, TokenUsage]:
+        import re as _re
+
+        base_url = (self.config.base_url or "").rstrip("/")
+        if not base_url:
+            raise ProviderUnavailableError("OpenAI-compatible base_url is empty.")
+        api_key = self.secrets.get("OPENAI_API_KEY")
+        if not self._is_local_endpoint() and not api_key:
+            raise ProviderUnavailableError("OPENAI_API_KEY is required for remote endpoint.")
+
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        model_name = self.config.model or "qwen2.5:14b"
+        schema_str = json.dumps(json_schema, separators=(",", ":"))
+        body: dict[str, Any] = {
+            "model": model_name,
+            "max_tokens": 320,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": f"{system_instruction}\nJSON schema:{schema_str}",
+                },
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if not model_name.lower().startswith(
+            ("o1", "o3", "o4", "gpt-5", "gemini-4", "gemini-helium")
+        ):
+            body["temperature"] = 0.2
+
+        try:
+            client = self._get_http()
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers=headers,
+                json=body,
+                timeout=max(5.0, float(self.config.timeout_seconds)),
+            )
+        except Exception as exc:
+            raise ProviderUnavailableError(f"OpenAI-compatible connection failed: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise QuotaExhaustedError(f"OpenAI-compatible rate limit / quota exceeded: {resp.text[:300]}")
+        if resp.status_code >= 400:
+            if looks_like_quota_error(resp.text):
+                raise QuotaExhaustedError(f"OpenAI-compatible quota error: {resp.text[:300]}")
+            raise ProviderUnavailableError(
+                f"OpenAI-compatible HTTP {resp.status_code}: {resp.text[:300]}"
+            )
+
+        try:
+            data = resp.json()
+            choices = data.get("choices") if isinstance(data, dict) else None
+            content = (
+                choices[0].get("message", {}).get("content", "")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                else ""
+            )
+            cleaned = str(content or "").strip()
+            if cleaned.startswith("```"):
+                cleaned = _re.sub(r"^```(?:json)?\s*", "", cleaned, flags=_re.IGNORECASE)
+                cleaned = _re.sub(r"\s*```$", "", cleaned).strip()
+            if not cleaned:
+                raise ProviderUnavailableError("OpenAI-compatible endpoint returned empty message content.")
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                start = cleaned.find("{")
+                end = cleaned.rfind("}")
+                if 0 <= start < end:
+                    parsed = json.loads(cleaned[start : end + 1])
+                else:
+                    raise
+            if not isinstance(parsed, dict):
+                raise ProviderUnavailableError("OpenAI-compatible structured JSON output must be an object.")
+        except ProviderUnavailableError:
+            raise
+        except Exception as exc:
+            raise ProviderUnavailableError(
+                f"OpenAI-compatible structured JSON failed validation: {exc}"
+            ) from exc
+
+        raw_usage = data.get("usage") or {}
+        usage = TokenUsage(
+            input_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
+            output_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
+            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
+        )
+        return (parsed, self.provider_id, model_name, usage)
+

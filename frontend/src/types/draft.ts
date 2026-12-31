@@ -310,6 +310,40 @@ export interface RecentChampionPerf {
   recent_streak: string;
 }
 
+export interface PlaystyleAxes {
+  lane: number;
+  scale: number;
+  tf: number;
+  aggro: number;
+  surv: number;
+  macro: number;
+}
+
+export interface GameLengthBucket {
+  games: number;
+  wins: number;
+  win_rate: number;
+  avg_dpm: number;
+}
+
+export interface PlayerPlaystyleProfile {
+  archetype: string;
+  summary: string;
+  sample_games: number;
+  confidence: number;
+  axes: PlaystyleAxes;
+  by_role: Record<string, PlaystyleAxes>;
+  by_role_games: Record<string, number>;
+  duration_curve: Record<string, GameLengthBucket>;
+  highlights: string[];
+  preferred_traits: string[];
+  ban_vulnerabilities: string[];
+  data_fingerprint: string;
+  ai_refined: boolean;
+  ai_model: string;
+  updated_at: number;
+}
+
 export interface PlayerProfile {
   riot_id: string;
   game_name: string;
@@ -325,6 +359,8 @@ export interface PlayerProfile {
   comfort_pool: string[];
   data_source: string;
   synced_at: number;
+  playstyle?: PlayerPlaystyleProfile | null;
+  auto_detected?: boolean;
 }
 
 export interface SimulatorScenario {

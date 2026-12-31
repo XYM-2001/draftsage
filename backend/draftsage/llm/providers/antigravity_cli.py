@@ -1125,3 +1125,126 @@ class AntigravityCliProvider(LLMProvider):
             model_used=self._effective_model() or "antigravity-default",
             usage=usage,
         )
+
+    async def generate_structured_json(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, TokenUsage]:
+        """Run a one-shot `agy -p` call with a separate temp schema file so `_stream_proc` is untouched."""
+        binary = self._binary_path()
+        if not binary:
+            raise ProviderUnavailableError(
+                "Antigravity CLI (`agy`) is not installed on this machine."
+            )
+        if (
+            self._quota_cache_pct is not None
+            and (time.monotonic() - self._quota_cache_ts) < 120.0
+            and self._quota_cache_pct <= 0.5
+        ):
+            raise QuotaExhaustedError(
+                f"Antigravity CLI quota exhausted ({self._quota_cache_pct:.1f}% remaining); failing over."
+            )
+
+        effective_timeout = max(8.0, float(self.config.timeout_seconds))
+        deadline = time.monotonic() + effective_timeout + 1.0
+        combined_prompt = f"{_NO_TOOL_PREAMBLE}{system_instruction}\nReturn JSON only.\n{user_prompt}"
+
+        tmp_schema_path: Path | None = None
+        try:
+            scratch = self._get_scratch_dir()
+            fd, raw_tmp = tempfile.mkstemp(prefix="draftsage_schema_", suffix=".json", dir=str(scratch))
+            os.close(fd)
+            tmp_schema_path = Path(raw_tmp)
+            tmp_schema_path.write_text(
+                json.dumps(json_schema, separators=(",", ":")),
+                encoding="utf-8",
+            )
+
+            rc = 0
+            stdout_text = ""
+            stderr_text = ""
+            for cli_attempt in range(2):
+                use_fast = self._supports_effort or self._supports_disable_slash
+                cmd = self._build_cmd(
+                    binary, combined_prompt, tmp_schema_path, effective_timeout, use_fast
+                )
+                rc, stdout_text, stderr_text = await self._run_cli(cmd, effective_timeout, deadline)
+                if cli_attempt == 0 and rc != 0 and (deadline - time.monotonic()) > 0.5:
+                    err_low = stderr_text.lower()
+                    if self._apply_flag_or_model_fallback(err_low):
+                        continue
+                    if use_fast and any(
+                        tok in err_low
+                        for tok in (
+                            "unknown flag",
+                            "unknown option",
+                            "flag provided but not defined",
+                            "unrecognized",
+                            "unexpected argument",
+                        )
+                    ):
+                        self._supports_effort = False
+                        self._supports_disable_slash = False
+                        continue
+                break
+        finally:
+            if tmp_schema_path is not None:
+                try:
+                    tmp_schema_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        envelope: dict[str, Any] = {}
+        if stdout_text:
+            try:
+                parsed = json.loads(stdout_text)
+                if isinstance(parsed, dict):
+                    envelope = parsed
+            except json.JSONDecodeError:
+                envelope = {}
+
+        status = str(envelope.get("status", "")).upper()
+        error_msg = str(envelope.get("error", "") or stderr_text)
+        if rc != 0 or (status and status != "SUCCESS"):
+            if looks_like_quota_error(error_msg):
+                self._quota_cache_pct = 0.0
+                self._quota_cache_ts = time.monotonic()
+                raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {error_msg}")
+            raise ProviderUnavailableError(
+                f"Antigravity CLI failed (exit={rc}, status={status}): {error_msg}"
+            )
+
+        structured = envelope.get("structured_output")
+        if structured is None:
+            raw_response = str(envelope.get("response", "") or "")
+            if raw_response.strip():
+                try:
+                    structured = _parse_json_object(raw_response)
+                except json.JSONDecodeError as exc:
+                    raise ProviderUnavailableError(
+                        f"Antigravity CLI returned non-JSON response: {exc}"
+                    ) from exc
+
+        if not isinstance(structured, dict) or not structured:
+            raise ProviderUnavailableError("Antigravity CLI returned empty structured JSON object.")
+
+        raw_usage = envelope.get("usage") or {}
+        in_tok = int(raw_usage.get("input_tokens", 0) or 0)
+        out_tok = int(raw_usage.get("output_tokens", 0) or 0)
+        think_tok = int(raw_usage.get("thinking_tokens", 0) or 0)
+        tot_tok = int(raw_usage.get("total_tokens", 0) or 0)
+        usage = TokenUsage(
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            total_tokens=tot_tok or (in_tok + out_tok + think_tok),
+        )
+        return (
+            structured,
+            self.provider_id,
+            self._effective_model() or "antigravity-default",
+            usage,
+        )
+

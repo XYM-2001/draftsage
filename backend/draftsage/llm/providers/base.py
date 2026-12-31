@@ -53,6 +53,17 @@ class LLMProvider(ABC):
     ) -> LLMCallResult:
         """Generate a validated `DraftRecommendationPayload`."""
 
+    async def generate_structured_json(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, TokenUsage]:
+        """Generate an arbitrary schema-guided JSON object (e.g. background playstyle synthesis)."""
+        raise ProviderUnavailableError(
+            f"Provider '{self.provider_id}' does not support custom structured JSON generation."
+        )
+
     async def aclose(self) -> None:
         """Optional hook to release pooled HTTP clients or temp files on shutdown."""
         return None

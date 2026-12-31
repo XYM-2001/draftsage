@@ -249,3 +249,121 @@ class GeminiApiProvider(LLMProvider):
             model_used=model,
             usage=usage,
         )
+
+    async def generate_structured_json(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, TokenUsage]:
+        import json as _json
+        import re as _re
+
+        api_key = self.secrets.get("GEMINI_API_KEY")
+        if not api_key:
+            raise ProviderUnavailableError("GEMINI_API_KEY is not configured.")
+
+        effective_timeout = max(5.0, float(self.config.timeout_seconds))
+        model = normalize_gemini_model(self.config.model)
+        client = self._get_client(api_key)
+        gen_cfg: dict[str, Any] = {
+            "thinking_level": resolve_gemini_thinking_level(model, self.config.thinking_level),
+            "thinking_summaries": "none",
+            "max_output_tokens": 450,
+        }
+        resp_fmt: dict[str, Any] = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": json_schema,
+        }
+
+        async def _invoke(use_priority: bool, timeout_val: float) -> Any:
+            extra_kwargs: dict[str, Any] = {"service_tier": "priority"} if use_priority else {}
+            aio = getattr(client, "aio", None)
+            aio_interactions = getattr(aio, "interactions", None) if aio is not None else None
+            if aio_interactions is not None and hasattr(aio_interactions, "create"):
+                return await aio_interactions.create(
+                    model=model,
+                    system_instruction=system_instruction,
+                    input=user_prompt,
+                    generation_config=gen_cfg,
+                    response_format=resp_fmt,
+                    store=False,
+                    timeout=timeout_val,
+                    **extra_kwargs,
+                )
+            return await asyncio.to_thread(
+                client.interactions.create,
+                model=model,
+                system_instruction=system_instruction,
+                input=user_prompt,
+                generation_config=gen_cfg,
+                response_format=resp_fmt,
+                store=False,
+                **extra_kwargs,
+            )
+
+        started = time.monotonic()
+        use_priority = self.config.service_tier == "priority" and self._priority_supported
+        interaction: Any = None
+        for attempt in range(2):
+            wait_timeout = (
+                effective_timeout
+                if attempt == 0
+                else max(0.2, effective_timeout - (time.monotonic() - started))
+            )
+            try:
+                interaction = await asyncio.wait_for(
+                    _invoke(use_priority, wait_timeout),
+                    timeout=wait_timeout,
+                )
+                break
+            except asyncio.TimeoutError as exc:
+                raise ProviderUnavailableError(
+                    f"Gemini API timed out after {int(effective_timeout)}s."
+                ) from exc
+            except Exception as exc:
+                msg = str(exc)
+                low_msg = msg.lower()
+                if use_priority and (
+                    isinstance(exc, TypeError)
+                    or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                ):
+                    self._priority_supported = False
+                    use_priority = False
+                    if attempt == 0 and (effective_timeout - (time.monotonic() - started)) > 0.2:
+                        continue
+                if looks_like_quota_error(msg):
+                    raise QuotaExhaustedError(f"Gemini API quota/rate limit reached: {msg}") from exc
+                raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
+
+        output_text = getattr(interaction, "output_text", None)
+        if not output_text or not str(output_text).strip():
+            raise ProviderUnavailableError("Gemini API returned empty output_text.")
+        cleaned = str(output_text).strip()
+        if cleaned.startswith("```"):
+            cleaned = _re.sub(r"^```(?:json)?\s*", "", cleaned, flags=_re.IGNORECASE)
+            cleaned = _re.sub(r"\s*```$", "", cleaned).strip()
+        try:
+            parsed = _json.loads(cleaned)
+        except Exception as exc:
+            start = cleaned.find("{")
+            end = cleaned.rfind("}")
+            if 0 <= start < end:
+                parsed = _json.loads(cleaned[start : end + 1])
+            else:
+                raise ProviderUnavailableError(f"Gemini API returned invalid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ProviderUnavailableError("Gemini API structured JSON output must be an object.")
+
+        raw_usage = getattr(interaction, "usage", None)
+        usage = TokenUsage(
+            input_tokens=int(getattr(raw_usage, "total_input_tokens", 0) or getattr(raw_usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(raw_usage, "total_output_tokens", 0) or getattr(raw_usage, "output_tokens", 0) or 0),
+            thinking_tokens=int(getattr(raw_usage, "total_thought_tokens", 0) or getattr(raw_usage, "thinking_tokens", 0) or 0),
+            total_tokens=int(getattr(raw_usage, "total_tokens", 0) or 0),
+        )
+        if usage.total_tokens == 0:
+            usage.total_tokens = usage.input_tokens + usage.output_tokens + usage.thinking_tokens
+        return (parsed, self.provider_id, model, usage)
+

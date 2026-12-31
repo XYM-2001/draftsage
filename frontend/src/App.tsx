@@ -109,6 +109,8 @@ interface AiPushNotice {
 
 function getSignalBadgeClass(badge: string): string {
   if (/^rusty$/i.test(badge)) return "signal-badge signal-badge--muted";
+  if (/^style fit$/i.test(badge)) return "signal-badge signal-badge--style-fit";
+  if (/^style shield$/i.test(badge)) return "signal-badge signal-badge--style-shield";
   if (/mastery|hot streak|proven main/i.test(badge)) return "signal-badge signal-badge--mastery";
   if (/duo|2v2|wombo|gank synergy|win-con/i.test(badge)) return "signal-badge signal-badge--duo";
   if (/counter|anti-|hard cc|shield|deny|threat|channel stop|projectile deny|b1 power ban|flex threat/i.test(badge)) {
@@ -1493,7 +1495,14 @@ export default function App() {
       force_refresh: true,
     });
     setProfile(synced);
-    pushToast(`Synced Riot profile: ${synced.riot_id}`, "success");
+    const archetype = synced.playstyle?.archetype?.trim();
+    pushToast(
+      archetype
+        ? `Synced ${synced.riot_id} · ${archetype}`
+        : `Synced Riot profile: ${synced.riot_id}`,
+      "success"
+    );
+    return synced;
   };
 
   const handleCheckUpdates = async () => {
@@ -1689,10 +1698,43 @@ export default function App() {
           <span className="meta-pill">
             Recent {profile.recent_win_rate}% WR ({profile.total_recent_games}g)
           </span>
-          <span className="meta-pill">{profile.data_source}</span>
+          <span
+            className="meta-pill"
+            title={`Source: ${profile.data_source}${profile.auto_detected ? " (auto-detected from League Client)" : ""}`}
+          >
+            {profile.playstyle?.archetype
+              ? `${profile.playstyle.archetype} · ${profile.playstyle.sample_games}g`
+              : "Synced"}
+          </span>
         </div>
       </div>
       <div className="pool-body">
+        {profile.playstyle && profile.playstyle.confidence > 0 && (
+          <div className="playstyle-strip" aria-label="Learned Playstyle DNA">
+            <span className="playstyle-summary" title={profile.playstyle.summary}>
+              {profile.playstyle.summary}
+            </span>
+            <div className="playstyle-chips">
+              {profile.playstyle.highlights.slice(0, 3).map((hl) => (
+                <span key={hl} className="playstyle-chip">
+                  {hl}
+                </span>
+              ))}
+              {profile.playstyle.ai_refined && (
+                <span
+                  className="playstyle-ai-pill"
+                  title={
+                    profile.playstyle.ai_model
+                      ? `AI-refined playstyle summary (${profile.playstyle.ai_model})`
+                      : "AI-refined playstyle summary"
+                  }
+                >
+                  AI
+                </span>
+              )}
+            </div>
+          </div>
+        )}
         <div className="pool-chips">
           {profile.recent_champions.slice(0, 6).map((c) => {
             const m = profile.masteries.find((x) => x.champion_id === c.champion_id);
@@ -1722,7 +1764,7 @@ export default function App() {
     <section className="panel" aria-label="Link Riot Account">
       <div className="riot-link-strip">
         <p style={{ margin: 0 }}>
-          Link Riot ID for personal mastery &amp; form tie-breakers
+          Link Riot ID (no API key needed) to learn your playstyle
         </p>
         <button
           id="connect-riot-id-btn"

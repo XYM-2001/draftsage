@@ -573,6 +573,63 @@ class LLMRouter:
             if self._inflight.get(cache_key) is task:
                 self._inflight.pop(cache_key, None)
 
+    async def route_structured_json(
+        self,
+        system_instruction: str,
+        user_prompt: str,
+        json_schema: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, TokenUsage]:
+        """Try enabled non-fallback providers in priority order for structured JSON synthesis."""
+        ordered = [pid for pid in self._ordered_enabled_providers() if pid != "statistical_fallback"]
+        last_err: str = "No enabled remote LLM providers configured."
+
+        for pid in ordered:
+            provider = self._providers[pid]
+            if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
+                last_err = f"{pid}: simulated quota exhaustion."
+                continue
+            if self._is_soft_budget_exceeded(pid):
+                last_err = f"{pid}: soft token budget exceeded."
+                continue
+            if self._is_in_cooldown(pid):
+                last_err = self._exhausted_reason.get(pid, f"{pid}: quota cooldown.")
+                continue
+            if self._is_temporarily_unavailable(pid):
+                last_err = self._unavailable_reason.get(pid, f"{pid}: temporarily unavailable.")
+                continue
+
+            try:
+                ok, msg = await provider.check_availability()
+                if not ok:
+                    last_err = msg
+                    continue
+                data, used_pid, model_used, usage = await provider.generate_structured_json(
+                    system_instruction=system_instruction,
+                    user_prompt=user_prompt,
+                    json_schema=json_schema,
+                )
+                self._requests_served[used_pid] = self._requests_served.get(used_pid, 0) + 1
+                self._session_tokens[used_pid] = (
+                    self._session_tokens.get(used_pid, 0) + usage.total_tokens
+                )
+                return (data, used_pid, model_used, usage)
+            except QuotaExhaustedError as exc:
+                logger.warning("Structured JSON provider %s quota exhausted: %s", pid, exc)
+                self._mark_exhausted(pid, str(exc), cooldown_seconds=900)
+                last_err = str(exc)
+            except ProviderUnavailableError as exc:
+                msg = str(exc)
+                if "does not support" not in msg.lower():
+                    self._mark_unavailable(pid, msg)
+                last_err = msg
+            except Exception as exc:
+                logger.debug("Structured JSON provider %s error: %s", pid, exc)
+                last_err = str(exc)
+
+        raise ProviderUnavailableError(
+            f"All non-fallback LLM providers unavailable for structured JSON: {last_err}"
+        )
+
     def _record_failover(self, event: FailoverEvent) -> None:
         self._recent_failovers.append(event)
         self._recent_failovers = self._recent_failovers[-20:]

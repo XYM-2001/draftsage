@@ -239,7 +239,6 @@ class AppStateContainer:
         self.ws_manager = ConnectionManager()
         self.cache = SqliteCache(cache_path or default_data_dir(self.config.data_dir) / "cache.db")
         self.ddragon = DataDragonService(cache=self.cache)
-        self.riot = RiotApiClient(self.secrets, self.ddragon, cache=self.cache)
         self.opgg = OpggMcpClient(
             mcp_url=self.config.opgg.mcp_url,
             tier=self.config.opgg.tier,
@@ -248,6 +247,7 @@ class AppStateContainer:
             cache=self.cache,
             cache_ttl_seconds=self.config.opgg.cache_ttl_seconds,
         )
+        self.riot = RiotApiClient(self.secrets, self.ddragon, cache=self.cache, opgg=self.opgg)
         self.router = LLMRouter(
             config=self.config,
             secrets=self.secrets,
@@ -298,6 +298,11 @@ class AppStateContainer:
         self._reclaim_task: asyncio.Task[None] | None = None
         self._last_matchup_prewarm_key: str = ""
         self._live_sync_task: asyncio.Task[None] | None = None
+        self._was_in_active_game: bool = False
+        self._post_game_sync_task: asyncio.Task[Any] | None = None
+        self._auto_profile_sync_task: asyncio.Task[Any] | None = None
+        self._ai_playstyle_task: asyncio.Task[Any] | None = None
+        self._last_lcu_summoner_key: str = ""
         self._rec_generation: int = 0
         self.augment_scanner = AugmentScreenScanner()
         self.overlay_controller: Any = None
@@ -364,6 +369,20 @@ class AppStateContainer:
             live = await self.lcu_watcher.poll_once(emit=False)
             self.current_draft = live
             self.lcu_watcher._last_fingerprint = live.draft_fingerprint
+            ls = getattr(self.lcu_watcher, "local_summoner", None)
+            if ls and getattr(ls, "game_name", "") and getattr(ls, "tag_line", ""):
+                ls_plat = (getattr(ls, "platform", "") or self.config.riot.platform).lower()
+                ls_key = f"{ls_plat}:{ls.game_name.lower()}#{ls.tag_line.lower()}"
+                should_auto_sync = (
+                    not self.config.riot.game_name
+                    or self.current_profile is None
+                    or getattr(self.current_profile, "auto_detected", False)
+                    or self.current_profile.data_source == "demo_profile"
+                )
+                if should_auto_sync and (not self.config.riot.game_name or ls_key != self._last_lcu_summoner_key):
+                    self._schedule_auto_profile_sync(ls)
+                else:
+                    self._last_lcu_summoner_key = ls_key
             self.lcu_watcher.start()
             if live.gameflow_phase in {"InProgress", "Reconnect"}:
                 self._start_live_game_monitor()
@@ -371,9 +390,155 @@ class AppStateContainer:
             self._prewarm_task = asyncio.create_task(self._prewarm_opgg(), name="draftsage-opgg-prewarm")
         else:
             self._prewarm_task = None
+        if not self.is_match_busy():
+            self._schedule_ai_playstyle_refinement()
         if self.start_lcu and self.config.updates.enabled:
             self.updater.start_background_loop()
         gc.collect()
+
+    def _schedule_auto_profile_sync(self, summoner: Any) -> None:
+        game_name = str(getattr(summoner, "game_name", "") or "").strip() if summoner else ""
+        tag_line = str(getattr(summoner, "tag_line", "") or "").strip() if summoner else ""
+        if not game_name or not tag_line:
+            return
+        platform = (str(getattr(summoner, "platform", "") or "") or self.config.riot.platform).lower()
+        summoner_key = f"{platform}:{game_name.lower()}#{tag_line.lower()}"
+        self._last_lcu_summoner_key = summoner_key
+        existing = getattr(self, "_auto_profile_sync_task", None)
+        if existing and not existing.done():
+            existing.cancel()
+
+        async def _run() -> None:
+            try:
+                profile = await self.riot.get_player_profile(
+                    game_name=game_name,
+                    tag_line=tag_line,
+                    platform=platform,
+                    preferred_role=self.config.riot.preferred_role,
+                    match_count=self.config.riot.match_history_count,
+                    auto_detected=True,
+                )
+                if (
+                    profile.data_source == "demo_profile"
+                    and self.current_profile is not None
+                    and self.current_profile.data_source != "demo_profile"
+                ):
+                    return
+                if (
+                    self.config.riot.game_name
+                    and self.current_profile is not None
+                    and self.current_profile.data_source != "demo_profile"
+                    and not getattr(self.current_profile, "auto_detected", False)
+                ):
+                    return
+                self.current_profile = profile
+                await self.ws_manager.broadcast_model("player_profile", profile)
+                self._schedule_ai_playstyle_refinement()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Auto profile sync skipped for %s#%s: %s", game_name, tag_line, exc)
+
+        self._auto_profile_sync_task = asyncio.create_task(_run(), name="draftsage-auto-profile-sync")
+
+    def _schedule_post_game_sync(self) -> None:
+        existing = getattr(self, "_post_game_sync_task", None)
+        if existing and not existing.done():
+            existing.cancel()
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(15.0)
+                if self.is_match_busy():
+                    return
+                if self.config.riot.game_name and self.config.riot.tag_line:
+                    game_name = self.config.riot.game_name
+                    tag_line = self.config.riot.tag_line
+                    platform = self.config.riot.platform
+                    auto_detected = False
+                elif (
+                    self.current_profile is not None
+                    and self.current_profile.data_source != "demo_profile"
+                    and self.current_profile.game_name
+                    and self.current_profile.tag_line
+                ):
+                    game_name = self.current_profile.game_name
+                    tag_line = self.current_profile.tag_line
+                    platform = self.current_profile.platform or self.config.riot.platform
+                    auto_detected = bool(getattr(self.current_profile, "auto_detected", False))
+                else:
+                    ls = getattr(self.lcu_watcher, "local_summoner", None)
+                    if not (ls and getattr(ls, "game_name", "") and getattr(ls, "tag_line", "")):
+                        return
+                    game_name = ls.game_name
+                    tag_line = ls.tag_line
+                    platform = (getattr(ls, "platform", "") or self.config.riot.platform).lower()
+                    auto_detected = True
+
+                profile = await self.riot.get_player_profile(
+                    game_name=game_name,
+                    tag_line=tag_line,
+                    platform=platform,
+                    preferred_role=self.config.riot.preferred_role,
+                    match_count=self.config.riot.match_history_count,
+                    force_refresh=True,
+                    auto_detected=auto_detected,
+                )
+                self.current_profile = profile
+                await self.ws_manager.broadcast_model("player_profile", profile)
+                self._schedule_ai_playstyle_refinement()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Post-game profile sync skipped: %s", exc)
+
+        self._post_game_sync_task = asyncio.create_task(_run(), name="draftsage-post-game-sync")
+
+    def _schedule_ai_playstyle_refinement(self) -> None:
+        if self.is_match_busy():
+            return
+        profile = self.current_profile
+        if profile is None or profile.data_source == "demo_profile":
+            return
+        playstyle = getattr(profile, "playstyle", None)
+        if playstyle is None or playstyle.sample_games < 10:
+            return
+        if not self.agent.has_remote_llm_enabled():
+            return
+        if not profile.game_name or not profile.tag_line:
+            return
+        existing = getattr(self, "_ai_playstyle_task", None)
+        if existing and not existing.done():
+            return
+        player_key = f"{profile.platform.lower()}:{profile.game_name.lower()}#{profile.tag_line.lower()}"
+        playstyle_snapshot = playstyle.model_copy(deep=True)
+
+        async def _run() -> None:
+            try:
+                from draftsage.services.playstyle import refine_playstyle_with_ai
+
+                refined = await refine_playstyle_with_ai(
+                    playstyle_snapshot,
+                    self.router,
+                    cache=self.cache,
+                    player_key=player_key,
+                )
+                cur = self.current_profile
+                if cur is None:
+                    return
+                cur_key = f"{cur.platform.lower()}:{cur.game_name.lower()}#{cur.tag_line.lower()}"
+                if cur_key != player_key:
+                    return
+                cur_ps = getattr(cur, "playstyle", None)
+                if cur_ps is None or refined != cur_ps:
+                    cur.playstyle = refined
+                    await self.ws_manager.broadcast_model("player_profile", cur)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("AI playstyle refinement skipped: %s", exc)
+
+        self._ai_playstyle_task = asyncio.create_task(_run(), name="draftsage-ai-playstyle")
 
     async def _prewarm_opgg(self) -> None:
         try:
@@ -1143,6 +1308,9 @@ class AppStateContainer:
             getattr(self, "_scanner_close_task", None),
             getattr(self, "_reclaim_task", None),
             getattr(self, "_mayhem_ocr_task", None),
+            getattr(self, "_post_game_sync_task", None),
+            getattr(self, "_auto_profile_sync_task", None),
+            getattr(self, "_ai_playstyle_task", None),
             *list(getattr(self.agent, "_bg_warm_tasks", ())),
         ):
             if task and not task.done():
@@ -1356,10 +1524,35 @@ class AppStateContainer:
 
     async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
         """Handle live updates from the League Client watcher without ever blocking future polls."""
+        ls = getattr(self.lcu_watcher, "local_summoner", None)
+        if ls and getattr(ls, "game_name", "") and getattr(ls, "tag_line", ""):
+            ls_plat = (getattr(ls, "platform", "") or self.config.riot.platform).lower()
+            ls_key = f"{ls_plat}:{ls.game_name.lower()}#{ls.tag_line.lower()}"
+            if ls_key != self._last_lcu_summoner_key:
+                if (
+                    not self.config.riot.game_name
+                    or (self.current_profile is not None and getattr(self.current_profile, "auto_detected", False))
+                ):
+                    self._schedule_auto_profile_sync(ls)
+                else:
+                    self._last_lcu_summoner_key = ls_key
+
         entering_champ_select = draft.gameflow_phase == "ChampSelect"
         # Respect manual Simulator practice mode unless a real live Champ Select just started
         if self.current_draft.source == "simulator" and not entering_champ_select:
             return
+
+        if draft.gameflow_phase in {"InProgress", "Reconnect"}:
+            self._was_in_active_game = True
+        elif self._was_in_active_game and draft.gameflow_phase in {
+            "WaitingForStats",
+            "PreEndOfGame",
+            "EndOfGame",
+            "Lobby",
+            "None",
+        }:
+            self._was_in_active_game = False
+            self._schedule_post_game_sync()
 
         # Pre-warm OP.GG cache and primary LLM as soon as Matchmaking, ReadyCheck, or ChampSelect begins
         if draft.gameflow_phase in {"Matchmaking", "ReadyCheck", "ChampSelect"}:
@@ -1938,9 +2131,28 @@ def create_app(
 
     @app.post("/api/player/sync")
     async def sync_player(req: RiotSyncRequest) -> dict[str, Any]:
-        game_name = req.game_name or state.config.riot.game_name
-        tag_line = req.tag_line or state.config.riot.tag_line
-        platform_id = (req.platform or state.config.riot.platform).lower()
+        req_name = req.game_name.strip()
+        req_tag = req.tag_line.strip()
+        auto_detected = False
+        if req_name and req_tag:
+            game_name = req_name
+            tag_line = req_tag
+            platform_id = (req.platform or state.config.riot.platform).lower()
+        elif state.config.riot.game_name and state.config.riot.tag_line:
+            game_name = req_name or state.config.riot.game_name
+            tag_line = req_tag or state.config.riot.tag_line
+            platform_id = (req.platform or state.config.riot.platform).lower()
+        else:
+            ls = getattr(state.lcu_watcher, "local_summoner", None)
+            if ls and getattr(ls, "game_name", "") and getattr(ls, "tag_line", ""):
+                game_name = ls.game_name
+                tag_line = ls.tag_line
+                platform_id = (getattr(ls, "platform", "") or req.platform or state.config.riot.platform).lower()
+                auto_detected = True
+            else:
+                game_name = req_name or state.config.riot.game_name
+                tag_line = req_tag or state.config.riot.tag_line
+                platform_id = (req.platform or state.config.riot.platform).lower()
         role = req.preferred_role or state.config.riot.preferred_role
 
         try:
@@ -1951,20 +2163,54 @@ def create_app(
                 preferred_role=role,
                 match_count=state.config.riot.match_history_count,
                 force_refresh=req.force_refresh,
+                auto_detected=auto_detected,
             )
         except RiotApiError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        state.config.riot.game_name = game_name
-        state.config.riot.tag_line = tag_line
-        state.config.riot.platform = platform_id
-        state.config.riot.region = state.config.riot.resolved_region()
+        if not auto_detected:
+            state.config.riot.game_name = game_name
+            state.config.riot.tag_line = tag_line
+            state.config.riot.platform = platform_id
+            state.config.riot.region = state.config.riot.resolved_region()
         if role.upper() in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
             state.config.riot.preferred_role = role.upper()  # type: ignore[assignment]
 
         state.current_profile = profile
         await state.ws_manager.broadcast_model("player_profile", profile)
+        state._schedule_ai_playstyle_refinement()
         return profile.model_dump(mode="json")
+
+    @app.get("/api/player/playstyle")
+    async def get_player_playstyle() -> dict[str, Any]:
+        ls = getattr(state.lcu_watcher, "local_summoner", None)
+        return {
+            "playstyle": (
+                state.current_profile.playstyle.model_dump(mode="json")
+                if (state.current_profile and getattr(state.current_profile, "playstyle", None))
+                else None
+            ),
+            "auto_detected_summoner": (
+                {"game_name": ls.game_name, "tag_line": ls.tag_line, "platform": ls.platform}
+                if ls
+                else None
+            ),
+            "stored_matches_count": (
+                len(
+                    state.cache.get_player_matches(
+                        f"{state.current_profile.platform.lower()}:{state.current_profile.game_name.lower()}#{state.current_profile.tag_line.lower()}",
+                        limit=200,
+                    )
+                )
+                if (
+                    state.current_profile
+                    and state.current_profile.data_source != "demo_profile"
+                    and hasattr(state.cache, "get_player_matches")
+                )
+                else 0
+            ),
+            "data_source": state.current_profile.data_source if state.current_profile else "none",
+        }
 
     @app.get("/api/draft/state")
     async def get_draft_state() -> dict[str, Any]:

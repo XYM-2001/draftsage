@@ -1758,7 +1758,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.14"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.15"},
                 },
             )
 
@@ -1812,7 +1812,7 @@ class OpggMcpClient:
             "lang": "en_US",
             "position": "all",
             "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-            "client_app": "DraftSage/0.5.14",
+            "client_app": "DraftSage/0.5.15",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1903,7 +1903,7 @@ class OpggMcpClient:
                     "desired_output_fields": [
                         f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                     ],
-                    "client_app": "DraftSage/0.5.14",
+                    "client_app": "DraftSage/0.5.15",
                 }
                 if self.tier and self.tier != "all":
                     single_args["tier"] = self.tier
@@ -2202,7 +2202,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.14",
+            "client_app": "DraftSage/0.5.15",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2373,7 +2373,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.14",
+                        "client_app": "DraftSage/0.5.15",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2545,7 +2545,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.14",
+                        "client_app": "DraftSage/0.5.15",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2683,7 +2683,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.14",
+                        "client_app": "DraftSage/0.5.15",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2842,6 +2842,133 @@ class OpggMcpClient:
             ranking_priority=self.ranking_priority,
             min_pick_rate=0.0,
         )
+
+    async def get_summoner_profile_and_matches(
+        self,
+        game_name: str,
+        tag_line: str,
+        platform: str = "na1",
+        limit: int = 20,
+    ) -> dict[str, Any] | None:
+        """Fetch a player's own season-wide stats and recent matches from OP.GG MCP (zero Riot API key).
+
+        Strictly Riot-compliant: never requests `elo`, `previous_season_tiers`, or
+        `current_season_high_tiers`, and excludes Custom/Arena/Brawl match types.
+        """
+        gname = (game_name or "").strip()
+        tline = (tag_line or "").strip()
+        if not gname or not tline:
+            return None
+        if "127.0.0.1:1" in self.mcp_url or self.mcp_url.rstrip("/").endswith("/offline"):
+            return None
+
+        region_map: dict[str, str] = {
+            "na": "na1", "na1": "na1",
+            "euw": "euw1", "euw1": "euw1",
+            "eune": "eun1", "eun1": "eun1",
+            "oce": "oc1", "oc1": "oc1",
+            "lan": "la1", "la1": "la1",
+            "las": "la2", "la2": "la2",
+            "jp": "jp1", "jp1": "jp1",
+            "br": "br1", "br1": "br1",
+            "tr": "tr1", "tr1": "tr1",
+            "ru": "ru",
+            "sg": "sg2", "sg2": "sg2",
+            "tw": "tw2", "tw2": "tw2",
+            "vn": "vn2", "vn2": "vn2",
+            "kr": "kr",
+        }
+        plat_low = (platform or "na1").strip().lower()
+        region = region_map.get(plat_low, plat_low)
+        clamped_limit = max(5, min(int(limit or 20), 20))
+        excluded_types = {"CUSTOM", "CUSTOM_GAME", "ARENA", "CHERRY", "BRAWL"}
+
+        profile_fields = [
+            "data.summoner.puuid",
+            "data.summoner.ranked_most_champions.my_champion_stats[].{champion_name,game_second,id,lose,play,win}",
+            "data.summoner.ranked_most_champions.my_champion_stats[].basic.{assist,cs,damage_distribution,damage_participation,damage_to_champion,death,double_kill,gold,kill,kill_participation,lane_lead,lane_score,lane_score_count,op_score,penta_kill,quadra_kill,triple_kill,vision_score,vision_ward,ward_kill,ward_placed}",
+            "data.summoner.ranked_most_champions.my_champion_stats[].extend.{cc,cc_score,damage_self_mitigated,damage_taken,damage_to_objective,damage_to_turret,heal_to_team,jungle_cs_10_minute,lane_advantage_7_minute,lane_cs_10_minute,make_solo_kill,save_ally,shield_to_team,solo_kill,turret_kill}",
+            "data.summoner.recent_champion_stats",
+            "data.summoner.most_champions.champion_stats[].{assist,champion_name,damage_dealt_to_champions,damage_taken,death,double_kill,game_length_second,gold_earned,id,kill,lose,minion_kill,neutral_minion_kill,op_score,penta_kill,play,quadra_kill,triple_kill,vision_wards_bought_in_game,win}",
+        ]
+        match_fields = [
+            "data.game_history[].{created_at,game_length_second,game_map,game_type,id}",
+            "data.game_history[].participants[].{champion_id,champion_name,position,team_key}",
+            "data.game_history[].participants[].stats.{assist,death,gold_earned,kill,largest_multi_kill,minion_kill,neutral_minion_kill,op_score,op_score_rank,op_score_timeline,op_score_timeline_analysis,result,time_ccing_others,total_damage_dealt_to_champions,total_damage_taken,total_heal,vision_wards_bought_in_game,ward_place}",
+            "data.game_history[].teams[].key",
+            "data.game_history[].teams[].game_stat.{atakhan_kill,baron_kill,champion_kill,dragon_kill,gold_earned,horde_kill,inhibitor_kill,is_win,rift_herald_kill,tower_kill}",
+        ]
+
+        profile_task = self.call_tool(
+            "lol_get_summoner_profile",
+            {
+                "game_name": gname,
+                "tag_line": tline,
+                "region": region,
+                "lang": "en_US",
+                "desired_output_fields": profile_fields,
+                "client_app": "DraftSage/0.5.15",
+            },
+        )
+        matches_task = self.call_tool(
+            "lol_list_summoner_matches",
+            {
+                "game_name": gname,
+                "tag_line": tline,
+                "region": region,
+                "lang": "en_US",
+                "limit": clamped_limit,
+                "desired_output_fields": match_fields,
+                "client_app": "DraftSage/0.5.15",
+            },
+        )
+
+        # Do not poison self._live_fail_until on summoner lookup failures (e.g. typoed Riot ID).
+        profile_res, matches_res = await asyncio.gather(
+            profile_task,
+            matches_task,
+            return_exceptions=True,
+        )
+
+        puuid = ""
+        season_stats: list[dict[str, Any]] = []
+        if isinstance(profile_res, dict):
+            summ = (profile_res.get("data") or {}).get("summoner")
+            if isinstance(summ, dict):
+                puuid = str(summ.get("puuid") or "").strip()
+                rmc = summ.get("ranked_most_champions")
+                raw_ranked = rmc.get("my_champion_stats") if isinstance(rmc, dict) else None
+                if isinstance(raw_ranked, list):
+                    season_stats = [row for row in raw_ranked if isinstance(row, dict)]
+                if not season_stats:
+                    mc = summ.get("most_champions")
+                    raw_most = mc.get("champion_stats") if isinstance(mc, dict) else None
+                    if isinstance(raw_most, list):
+                        season_stats = [row for row in raw_most if isinstance(row, dict)]
+        elif isinstance(profile_res, Exception):
+            logger.debug("OP.GG summoner profile fetch failed (%s): %s", region, profile_res)
+
+        matches: list[dict[str, Any]] = []
+        if isinstance(matches_res, dict):
+            raw_hist = (matches_res.get("data") or {}).get("game_history")
+            if isinstance(raw_hist, list):
+                for row in raw_hist:
+                    if not isinstance(row, dict):
+                        continue
+                    gtype = str(row.get("game_type") or "").strip().upper()
+                    if gtype in excluded_types:
+                        continue
+                    matches.append(row)
+        elif isinstance(matches_res, Exception):
+            logger.debug("OP.GG summoner matches fetch failed (%s): %s", region, matches_res)
+
+        if not season_stats and not matches:
+            return None
+        return {
+            "puuid": puuid,
+            "season_stats": season_stats,
+            "matches": matches,
+        }
 
     @staticmethod
     def _parse_champion_analysis(
