@@ -146,7 +146,7 @@ _CORE_CHAMPIONS: tuple[tuple[int, str, str, tuple[str, ...], str, tuple[str, ...
     (45, "Veigar", "Veigar", ("MIDDLE", "BOTTOM"), "AP", ("burst_mage", "scaling", "anti_dash", "waveclear", "immobile", "hard_cc")),
     (8, "Vladimir", "Vladimir", ("MIDDLE", "TOP"), "AP", ("scaling", "sustain", "teamfight", "healing")),
     (34, "Anivia", "Anivia", ("MIDDLE",), "AP", ("control_mage", "waveclear", "anti_dive", "immobile", "hard_cc")),
-    (1, "Annie", "Annie", ("MIDDLE", "UTILITY"), "AP", ("burst_mage", "engage", "immobile", "hard_cc")),
+    (1, "Annie", "Annie", ("MIDDLE",), "AP", ("burst_mage", "engage", "immobile", "hard_cc")),
     (13, "Ryze", "Ryze", ("MIDDLE", "TOP"), "AP", ("scaling", "waveclear", "roam")),
     (518, "Neeko", "Neeko", ("MIDDLE", "UTILITY"), "AP", ("engage", "burst_mage", "teamfight", "hard_cc")),
     (142, "Zoe", "Zoe", ("MIDDLE",), "AP", ("poke", "pick", "immobile")),

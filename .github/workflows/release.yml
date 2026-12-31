@@ -40,9 +40,6 @@ jobs:
           - os: windows-latest
             artifact_name: DraftSage-windows-x64
             smoke_binary: dist/DraftSage/DraftSage.exe
-          - os: macos-latest
-            artifact_name: DraftSage-macos-arm64
-            smoke_binary: dist/DraftSage.app/Contents/MacOS/DraftSage
           - os: ubuntu-latest
             artifact_name: DraftSage-linux-x64
             smoke_binary: dist/DraftSage/DraftSage
@@ -72,7 +69,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          if [[ "${{ matrix.os }}" == windows-* || "${{ matrix.os }}" == macos-* ]]; then
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
             pip install -e ".[desktop]"
           else
             pip install -e .
@@ -138,7 +135,7 @@ jobs:
           TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path release_assets | Out-Null
-          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.4" }
+          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.14" }
 
           # Optional Authenticode signing of DraftSage.exe when cert secrets are configured
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
@@ -169,8 +166,104 @@ jobs:
           # Also package portable zip for users who prefer no installer
           Compress-Archive -Path "dist\DraftSage\*" -DestinationPath "release_assets\DraftSage-windows-x64-portable.zip" -Force
 
+      - name: Package Linux desktop bundle
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          mkdir -p release_assets
+          cp packaging/linux/draftsage.desktop dist/DraftSage/
+          cp packaging/assets/draftsage.png dist/DraftSage/
+          chmod +x dist/DraftSage/DraftSage
+          tar -czf "release_assets/DraftSage-linux-x64.tar.gz" -C dist DraftSage
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: release_assets/*
+
+  build-macos:
+    needs: verify
+    # Decoupled from Windows/Linux publishing because GitHub-hosted ARM64 Mac pools can queue/cancel under capacity limits.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build React War-Room UI
+        working-directory: frontend
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python backend, Native WebView & PyInstaller
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[desktop]"
+          pip install "pyinstaller>=6.10.0"
+
+      - name: Build native GUI desktop app
+        run: python packaging/build_exe.py
+
+      - name: Smoke-test compiled desktop app (Headless UI + Health + 12/12 Riot Compliance + ARAM Mayhem)
+        shell: python
+        run: |
+          import json, os, subprocess, time, urllib.request
+          from pathlib import Path
+
+          binary = Path("dist/DraftSage.app/Contents/MacOS/DraftSage")
+          assert binary.is_file(), f"Missing built desktop binary: {binary}"
+
+          env = os.environ.copy()
+          env["DRAFTSAGE_NO_OPEN"] = "1"
+          proc = subprocess.Popen(
+              [str(binary), "--host", "127.0.0.1", "--port", "18765", "--no-open"],
+              env=env,
+          )
+          try:
+              deadline = time.time() + 30
+              health = None
+              while time.time() < deadline:
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:18765/api/health", timeout=2) as r:
+                          health = json.loads(r.read().decode("utf-8"))
+                          break
+                  except Exception:
+                      time.sleep(0.5)
+              assert health and health.get("status") == "ok", f"Health check failed: {health}"
+
+              with urllib.request.urlopen("http://127.0.0.1:18765/", timeout=5) as r:
+                  html = r.read().decode("utf-8")
+                  assert "DraftSage" in html, "Bundled React index.html did not load"
+
+              with urllib.request.urlopen("http://127.0.0.1:18765/api/compliance/report", timeout=5) as r:
+                  report = json.loads(r.read().decode("utf-8"))
+                  assert report["passed"] is True, f"Compliance audit failed inside desktop app: {report}"
+                  print(f"Smoke test PASSED: {report['passed_count']}/{report['total_count']} compliance checks OK")
+
+              with urllib.request.urlopen("http://127.0.0.1:18765/api/opgg/meta?game_mode=aram_mayhem", timeout=10) as r:
+                  meta = json.loads(r.read().decode("utf-8"))
+                  assert meta.get("game_mode") == "aram_mayhem" and len(meta.get("champions", [])) >= 10
+                  print(f"Mayhem meta check PASSED: {len(meta['champions'])} champions")
+          finally:
+              proc.terminate()
+              try:
+                  proc.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+
       - name: Sign/Notarize macOS .app & build .dmg installer
-        if: startsWith(matrix.os, 'macos-')
         shell: bash
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -209,20 +302,10 @@ jobs:
             xcrun stapler staple "release_assets/DraftSage-macos-arm64.dmg"
           fi
 
-      - name: Package Linux desktop bundle
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        run: |
-          mkdir -p release_assets
-          cp packaging/linux/draftsage.desktop dist/DraftSage/
-          cp packaging/assets/draftsage.png dist/DraftSage/
-          chmod +x dist/DraftSage/DraftSage
-          tar -czf "release_assets/DraftSage-linux-x64.tar.gz" -C dist DraftSage
-
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact_name }}
+          name: DraftSage-macos-arm64
           path: release_assets/*
 
   publish-release:
@@ -265,3 +348,27 @@ jobs:
           ---
           *DraftSage isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.*"
           fi
+
+  attach-macos-release:
+    needs: [publish-release, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach macOS .dmg and refresh SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          if [ ! -f "artifacts/DraftSage-macos-arm64.dmg" ]; then
+            echo "Missing DraftSage-macos-arm64.dmg artifact."
+            exit 1
+          fi
+          (cd artifacts && sha256sum DraftSage-* > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+          gh release upload "$TAG" "artifacts/DraftSage-macos-arm64.dmg" "artifacts/SHA256SUMS.txt" -R "$REPO" --clobber

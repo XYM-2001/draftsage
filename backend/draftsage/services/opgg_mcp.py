@@ -1758,7 +1758,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.13"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.14"},
                 },
             )
 
@@ -1812,7 +1812,7 @@ class OpggMcpClient:
             "lang": "en_US",
             "position": "all",
             "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-            "client_app": "DraftSage/0.5.13",
+            "client_app": "DraftSage/0.5.14",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1831,7 +1831,7 @@ class OpggMcpClient:
             if parsed:
                 parsed_all[norm_role] = parsed
                 if self.cache:
-                    cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
+                    cache_key = f"opgg:lane_meta:v4:{opgg_pos}:{self.tier}"
                     cache_batch.append(
                         (
                             cache_key,
@@ -1872,7 +1872,7 @@ class OpggMcpClient:
             self._mem_lanes_dicts.pop(norm_role, None)
             return list(re_sorted)
 
-        cache_key = f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}"
+        cache_key = f"opgg:lane_meta:v4:{opgg_pos}:{self.tier}"
         if not force_refresh and self.cache:
             cached = self.cache.get(cache_key)
             if cached:
@@ -1903,7 +1903,7 @@ class OpggMcpClient:
                     "desired_output_fields": [
                         f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                     ],
-                    "client_app": "DraftSage/0.5.13",
+                    "client_app": "DraftSage/0.5.14",
                 }
                 if self.tier and self.tier != "all":
                     single_args["tier"] = self.tier
@@ -1965,19 +1965,25 @@ class OpggMcpClient:
             )
         }
 
+        # Exclude rows OP.GG marks `is_rip=true` (insufficient sample / no build page)
+        # while keeping valid `tier=0` (OP/S+) rows such as rank #1 Jungle Sion.
+        valid_rows = [
+            r for r in rows if isinstance(r, dict) and r.get("is_rip") is not True
+        ]
+        if not valid_rows:
+            return []
+
         # Compute exact lane match volume (`sum(play) / 2`) so pick_rate keeps 2-decimal precision
         # instead of OP.GG MCP's coarse 1% rounded `pick_rate` field (which rounds 0.6% up to 1.0%).
         total_plays = sum(
-            _opt_int(r.get("play"), 0) for r in rows if isinstance(r, dict) and _opt_int(r.get("play"), 0) > 0
+            _opt_int(r.get("play"), 0) for r in valid_rows if _opt_int(r.get("play"), 0) > 0
         )
         total_matches = total_plays / 2.0 if total_plays > 0 else 0.0
 
         results: list[ChampionMetaStats] = []
         seen: set[str] = set()
-        # Process EVERY row returned by OP.GG so high-win-rate Tier 2-5 picks are never dropped
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
+        # Process EVERY valid row returned by OP.GG so high-win-rate Tier 2-5 picks are never dropped
+        for row in valid_rows:
             name = str(
                 row.get("champion") or row.get("name") or row.get("champion_name") or ""
             ).strip()
@@ -2059,7 +2065,7 @@ class OpggMcpClient:
             cached_all: dict[str, list[ChampionMetaStats]] = {}
             for role in roles:
                 opgg_pos = _ROLE_TO_OPGG_POS[role]
-                cached = self.cache.get(f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}")
+                cached = self.cache.get(f"opgg:lane_meta:v4:{opgg_pos}:{self.tier}")
                 if cached:
                     stats = [ChampionMetaStats.model_validate(item) for item in cached]
                     for s in stats:
@@ -2196,7 +2202,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.13",
+            "client_app": "DraftSage/0.5.14",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2293,7 +2299,7 @@ class OpggMcpClient:
             opgg_pos = _ROLE_TO_OPGG_POS.get(norm_role)
             if opgg_pos:
                 try:
-                    cached = self.cache.get(f"opgg:lane_meta:v3:{opgg_pos}:{self.tier}")
+                    cached = self.cache.get(f"opgg:lane_meta:v4:{opgg_pos}:{self.tier}")
                     if isinstance(cached, list):
                         return {
                             str(item.get("champion_name", "")).lower(): float(item["win_rate"])
@@ -2367,7 +2373,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.13",
+                        "client_app": "DraftSage/0.5.14",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2539,7 +2545,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.13",
+                        "client_app": "DraftSage/0.5.14",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2677,7 +2683,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.13",
+                        "client_app": "DraftSage/0.5.14",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None

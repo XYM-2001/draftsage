@@ -420,7 +420,7 @@ export function SettingsDrawer({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-primary)" }}>Updates</span>
-                <span className="meta-pill">v{updateStatus?.current_version || "0.5.13"}</span>
+                <span className="meta-pill">v{updateStatus?.current_version || "0.5.14"}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button

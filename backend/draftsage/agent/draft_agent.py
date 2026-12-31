@@ -58,7 +58,7 @@ _DUO_PARTNER_ROLE: dict[str, str] = {
 
 DRAFT_SYSTEM_INSTRUCTION = """You are DraftSage, a Riot-compliant LoL Ban/Pick analyst.
 RULES:
-1. Never pick/ban taken or ally-hovered champs.
+1. Pick ONLY from cands (verified OP.GG role picks); never pick/ban taken or ally-hovered champs.
 2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`):
    - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive, waveclear, `melee`/channels/dashes.
    - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1; weigh `syn+`/`wr`/`rk`.
@@ -403,8 +403,9 @@ class DraftAdvisorAgent:
         role_meta_raw = list(all_roles_meta.get(role, []))
         opgg_source = role_meta_raw[0].data_source if role_meta_raw else "offline_meta_snapshot"
 
-        # 2. Build the COMPLETE candidate universe:
-        #    ALL OP.GG role champions + ALL user Riot masteries/recent picks + ALL Data Dragon role picks
+        # 2. Build candidate universe strictly from verified OP.GG champions for this role.
+        #    Keep `cross_role_lookup` ONLY for board matchup/synergy/ban-clue lookups — NEVER copy
+        #    a champion's main-lane OP.GG stats into a role where OP.GG has no build/entry (e.g. Mid Annie -> Support).
         candidate_map: dict[str, ChampionMetaStats] = {
             m.champion_name.lower(): m.model_copy() for m in role_meta_raw
         }
@@ -416,48 +417,22 @@ class DraftAdvisorAgent:
                 if key not in cross_role_lookup or entry.pick_rate > cross_role_lookup[key].pick_rate:
                     cross_role_lookup[key] = entry
 
-        user_champ_names = {m.champion_name for m in profile.masteries} | {
-            c.champion_name for c in profile.recent_champions
-        }
-        for cname in user_champ_names:
-            low = cname.lower()
-            if low in candidate_map:
-                continue
-            info = self.ddragon.get_by_name(cname)
-            played_in_role = any(
-                c.champion_name.lower() == low and c.primary_role.upper() == role
-                for c in profile.recent_champions
-            )
-            eligible = (info is not None and (not info.roles or role in info.roles)) or played_in_role
-            if not eligible:
-                continue
-            if low in cross_role_lookup:
-                candidate_map[low] = cross_role_lookup[low].model_copy(update={"role": role})
-            else:
-                candidate_map[low] = ChampionMetaStats(
-                    champion_name=info.name if info else cname,
-                    role=role,
-                    tier=3,
-                    win_rate=50.0,
-                    pick_rate=1.5,
-                    ban_rate=1.0,
-                    data_source=opgg_source,
-                )
-
-        for info in self.ddragon.list_by_role(role):
-            low = info.name.lower()
-            if low not in candidate_map:
-                if low in cross_role_lookup:
-                    candidate_map[low] = cross_role_lookup[low].model_copy(update={"role": role})
-                else:
+        # Pad from Data Dragon ONLY when running on sparse offline snapshots or if fewer than
+        # MIN_RECOMMENDATION_CHOICES verified role champions exist — using conservative neutral defaults.
+        if (opgg_source == "offline_meta_snapshot" and len(candidate_map) < 18) or len(
+            candidate_map
+        ) < MIN_RECOMMENDATION_CHOICES:
+            for info in self.ddragon.list_by_role(role):
+                low = info.name.lower()
+                if low not in candidate_map:
                     candidate_map[low] = ChampionMetaStats(
                         champion_name=info.name,
                         role=role,
-                        tier=3,
-                        win_rate=50.0,
-                        pick_rate=1.5,
+                        tier=4,
+                        win_rate=49.5,
+                        pick_rate=max(self.opgg.min_pick_rate, 1.0),
                         ban_rate=1.0,
-                        data_source=opgg_source,
+                        data_source="offline_meta_snapshot",
                     )
 
         full_lane_meta = sort_meta_stats(
@@ -1358,6 +1333,7 @@ class DraftAdvisorAgent:
             (d_info.name if (d_info := self.ddragon.get_by_name(u)) else u)
             for u in unavailable
         }
+        unavailable_low_set = {u.lower() for u in unavailable_canonical}
         payload.recommendations = canonical_recs
 
         # Enforce Riot Compliance validation (no banned/picked champs, >= 3 diverse options, no augment WR)
@@ -1376,6 +1352,25 @@ class DraftAdvisorAgent:
             if any(r.champion_name.lower() not in pool_allowed for r in payload.recommendations):
                 violations.append("ARAM recommendation included a champion outside your current/bench pool.")
 
+        # In Summoner's Rift Draft Pick turns, reject off-role / non-OP.GG champions (e.g., Mid Annie in Support)
+        role_pool_allowed: set[str] = set()
+        if game_mode == "draft" and turn_type == "pick":
+            role_pool_allowed = {
+                (d_info.name if (d_info := self.ddragon.get_by_name(m.champion_name)) else m.champion_name).lower()
+                for m in full_lane_meta
+                if m.champion_name
+            }
+            if len(role_pool_allowed - unavailable_low_set) >= MIN_RECOMMENDATION_CHOICES:
+                off_role_picks = [
+                    r.champion_name
+                    for r in payload.recommendations
+                    if r.champion_name.lower() not in role_pool_allowed
+                ]
+                if off_role_picks:
+                    violations.append(
+                        f"Draft pick recommendation included off-role / non-OP.GG {role} champion(s): {', '.join(off_role_picks)}."
+                    )
+
         compliance_notes: list[str] = []
         if violations:
             logger.warning("LLM output failed compliance post-check (%s); sanitizing via statistical engine.", violations)
@@ -1383,8 +1378,16 @@ class DraftAdvisorAgent:
             fallback = await self._fallback_engine.generate_recommendations(
                 system_instruction, user_prompt, context
             )
-            allowed_pool = set(pool_status_map.keys()) if (game_mode in {"aram", "aram_mayhem"} and pool_status_map) else None
-            unavailable_low_set = {u.lower() for u in unavailable_canonical}
+            if game_mode in {"aram", "aram_mayhem"} and pool_status_map:
+                allowed_pool: set[str] | None = set(pool_status_map.keys())
+            elif (
+                game_mode == "draft"
+                and turn_type == "pick"
+                and len(role_pool_allowed - unavailable_low_set) >= MIN_RECOMMENDATION_CHOICES
+            ):
+                allowed_pool = role_pool_allowed
+            else:
+                allowed_pool = None
             clean_recs = []
             seen: set[str] = set()
             for r in payload.recommendations:
@@ -1413,9 +1416,24 @@ class DraftAdvisorAgent:
                     continue
                 fb_rec.champion_name = fb_info.name
                 fb_low = fb_info.name.lower()
+                if allowed_pool is not None and fb_low not in allowed_pool:
+                    continue
                 if fb_low not in seen and fb_low not in unavailable_low_set:
                     clean_recs.append(fb_rec)
                     seen.add(fb_low)
+            if len(clean_recs) < MIN_RECOMMENDATION_CHOICES and allowed_pool is not None:
+                for fb_rec in fallback.payload.recommendations:
+                    if len(clean_recs) >= 4:
+                        break
+                    fb_raw = (fb_rec.champion_name or "").strip()
+                    fb_info = self.ddragon.get_by_name(fb_raw) if fb_raw else None
+                    if fb_info is None:
+                        continue
+                    fb_rec.champion_name = fb_info.name
+                    fb_low = fb_info.name.lower()
+                    if fb_low not in seen and fb_low not in unavailable_low_set:
+                        clean_recs.append(fb_rec)
+                        seen.add(fb_low)
             for i, rec in enumerate(clean_recs[:5], start=1):
                 rec.rank = i
             payload.recommendations = clean_recs[:5]
@@ -3007,10 +3025,12 @@ class DraftAdvisorAgent:
                 if m["champion_name"].lower() in shortlisted_lows
             ][:5]
         else:
+            available_lows = {m["champion_name"].lower() for m in available_meta}
             compact_recent = [
                 f"{c['champion_name']}({c['games']}g,{round(float(c['win_rate']))}%)"
                 for c in context["recent_champions"]
                 if c["champion_name"].lower() not in shortlisted_lows
+                and c["champion_name"].lower() in available_lows
                 and c.get("primary_role", "").upper() == context["role"]
             ][:3]
             compact_mastery = []

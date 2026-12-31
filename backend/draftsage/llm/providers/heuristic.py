@@ -1050,7 +1050,8 @@ class StatisticalFallbackProvider(LLMProvider):
             meta_wr = float(stat.get("win_rate", 50.0))
             meta_pr = float(stat.get("pick_rate", 5.0))
             wr_rank = int(stat.get("win_rate_rank", 0) or 0)
-            tier = int(stat.get("tier", 3) or 3)
+            raw_tier = stat.get("tier")
+            tier = 3 if raw_tier is None else int(raw_tier)
             rec = recent_map.get(low)
             mast = mastery_map.get(low)
 
@@ -2163,7 +2164,7 @@ class StatisticalFallbackProvider(LLMProvider):
                             "score": 45.0 + (wr - 49.0) * 6.0,
                             "meta_wr": wr,
                             "wr_rank": int(st.get("win_rate_rank", 0) or 0),
-                            "tier": int(st.get("tier", 3) or 3),
+                            "tier": 3 if st.get("tier") is None else int(st.get("tier")),
                             "damage_type": t_info.get("damage_type", ""),
                             "comp_bonus": 0.0,
                             "comp_reasons": [],
