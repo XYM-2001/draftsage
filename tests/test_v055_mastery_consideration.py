@@ -485,7 +485,8 @@ async def test_riot_api_requests_top_40_masteries_and_builds_12_comfort_pool(tmp
     profile = await client.get_player_profile("Player", "NA1", platform="na1", preferred_role="MIDDLE", force_refresh=True)
     mastery_calls = [(p, params) for p, params in captured_calls if "/champion-masteries/" in p]
     assert len(mastery_calls) == 1
-    assert mastery_calls[0][1] == {"count": 40}
+    assert "/top" not in mastery_calls[0][0]
+    assert mastery_calls[0][1] is None
     assert len(profile.masteries) == len(sample_champs)
     assert len(profile.comfort_pool) == 12
 

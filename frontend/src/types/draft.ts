@@ -300,6 +300,14 @@ export interface ProviderHealth {
   requests_served: number;
   cooldown_remaining_seconds: number;
   quota_note: string;
+  daily_requests_used?: number;
+  daily_tokens_used?: number;
+  monthly_tokens_used?: number;
+  monthly_usd_used?: number;
+  daily_request_cap?: number;
+  monthly_usd_cap?: number;
+  budget_blocked_reason?: string;
+  relay_configured?: boolean;
 }
 
 export interface ChampionMasterySummary {
@@ -402,6 +410,11 @@ export interface ProviderConfig {
   enabled: boolean;
   model: string;
   soft_token_budget: number;
+  daily_request_cap?: number;
+  daily_token_cap?: number;
+  monthly_request_cap?: number;
+  monthly_token_cap?: number;
+  monthly_usd_cap?: number;
   timeout_seconds: number;
   cli_binary?: string;
   base_url?: string;
@@ -765,6 +778,7 @@ export interface BootstrapPayload {
     riot_api_key_configured: boolean;
     gemini_api_key_configured: boolean;
     openai_api_key_configured: boolean;
+    gemini_relay_passcode_configured?: boolean;
   };
   providers: ProviderHealth[];
   failover_history: FailoverEvent[];

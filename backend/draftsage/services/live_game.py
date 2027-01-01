@@ -300,7 +300,7 @@ def count_enemy_comp_traits(
         )
         if is_ranged:
             counts["ranged"] += 1
-        if traits & {"assassin", "diver", "skirmisher", "burst"}:
+        if traits & {"assassin", "diver", "skirmisher"}:
             counts["assassin_dive"] += 1
         if (traits & {"enchanter", "healer", "sustain", "healing"}) or low in _HEALER_CHAMPIONS:
             counts["healer"] += 1

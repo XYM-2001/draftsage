@@ -52,6 +52,15 @@ def resolve_gemini_thinking_level(model: str, requested_level: str | None) -> st
     return level
 
 
+def _format_quota_error(msg: str) -> str:
+    low = (msg or "").lower()
+    if any(tok in low for tok in ("per day", "per_day", "rpd", "daily", "requestsperday")):
+        return f"Gemini API daily quota reached: {msg}"
+    if any(tok in low for tok in ("per minute", "per_minute", "rpm", "requestsperminute", "too many requests", "rate limit")):
+        return f"Gemini API rate limit (RPM) reached: {msg}"
+    return f"Gemini API quota/rate limit reached: {msg}"
+
+
 class GeminiApiProvider(LLMProvider):
     provider_id = "gemini_api"
     display_name = "Gemini API (Google AI Studio)"
@@ -65,12 +74,19 @@ class GeminiApiProvider(LLMProvider):
         self.config = config
         self.secrets = secrets
         self._client: Any | None = None
-        self._client_api_key: str = ""
+        self._client_key: tuple[str, str, str] = ("", "", "")
         self._priority_supported: bool = True
 
-    def _get_client(self, api_key: str) -> Any:
+    def _resolve_auth(self) -> tuple[str, str, str]:
+        api_key = self.secrets.get("GEMINI_API_KEY")
+        base_url = (self.config.base_url or "").strip().rstrip("/")
+        passcode = self.secrets.get("GEMINI_RELAY_PASSCODE")
+        return (api_key, base_url, passcode)
+
+    def _get_client(self, api_key: str, base_url: str = "", passcode: str = "") -> Any:
         """Reuse a persistent google-genai Client so HTTP/2 + TLS connections stay warm across turns."""
-        if self._client is not None and self._client_api_key == api_key:
+        cache_key = (api_key, base_url, passcode)
+        if self._client is not None and self._client_key == cache_key:
             return self._client
         if self._client is not None:
             try:
@@ -79,23 +95,40 @@ class GeminiApiProvider(LLMProvider):
                 pass
         from google import genai
 
-        self._client = genai.Client(api_key=api_key)
-        self._client_api_key = api_key
+        if base_url:
+            headers = (
+                {
+                    "X-DraftSage-Passcode": passcode,
+                    "Authorization": f"Bearer {passcode}",
+                }
+                if passcode
+                else {}
+            )
+            self._client = genai.Client(
+                api_key=api_key or "relay-proxy",
+                http_options={"base_url": base_url, "headers": headers},
+            )
+        else:
+            self._client = genai.Client(api_key=api_key)
+        self._client_key = cache_key
         return self._client
 
     async def prewarm(self) -> None:
-        api_key = self.secrets.get("GEMINI_API_KEY")
-        if not api_key:
+        api_key, base_url, passcode = self._resolve_auth()
+        if not api_key and not base_url:
             return
         try:
-            await asyncio.to_thread(self._get_client, api_key)
+            if base_url or passcode:
+                await asyncio.to_thread(self._get_client, api_key, base_url, passcode)
+            else:
+                await asyncio.to_thread(self._get_client, api_key)
         except Exception:
             pass
 
     async def aclose(self) -> None:
         client = self._client
         self._client = None
-        self._client_api_key = ""
+        self._client_key = ("", "", "")
         if client is not None:
             try:
                 aio = getattr(client, "aio", None)
@@ -110,12 +143,15 @@ class GeminiApiProvider(LLMProvider):
                 pass
 
     async def check_availability(self) -> tuple[bool, str]:
-        if not self.secrets.has_key("GEMINI_API_KEY"):
+        api_key, base_url, _ = self._resolve_auth()
+        if not api_key and not base_url:
             return (
                 False,
                 "Missing GEMINI_API_KEY. Set it in Settings or .env (https://aistudio.google.com/app/api-keys).",
             )
         model = normalize_gemini_model(self.config.model)
+        if base_url:
+            return (True, f"Ready (Relay · {model}).")
         return (True, f"Ready (Interactions API · {model}).")
 
     async def generate_recommendations(
@@ -124,8 +160,8 @@ class GeminiApiProvider(LLMProvider):
         user_prompt: str,
         context: dict[str, Any],
     ) -> LLMCallResult:
-        api_key = self.secrets.get("GEMINI_API_KEY")
-        if not api_key:
+        api_key, base_url, passcode = self._resolve_auth()
+        if not api_key and not base_url:
             raise ProviderUnavailableError(
                 "GEMINI_API_KEY is not configured. Get an API key at https://aistudio.google.com/app/api-keys."
             )
@@ -141,7 +177,11 @@ class GeminiApiProvider(LLMProvider):
 
         model = normalize_gemini_model(self.config.model)
         schema = compact_llm_json_schema()
-        client = self._get_client(api_key)
+        client = (
+            self._get_client(api_key, base_url, passcode)
+            if (base_url or passcode)
+            else self._get_client(api_key)
+        )
 
         thinking_level = resolve_gemini_thinking_level(model, self.config.thinking_level)
         gen_cfg: dict[str, Any] = {
@@ -203,16 +243,20 @@ class GeminiApiProvider(LLMProvider):
             except Exception as exc:
                 msg = str(exc)
                 low_msg = msg.lower()
-                if use_priority and (
-                    isinstance(exc, TypeError)
-                    or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                if (
+                    use_priority
+                    and not looks_like_quota_error(msg)
+                    and (
+                        isinstance(exc, TypeError)
+                        or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                    )
                 ):
                     self._priority_supported = False
                     use_priority = False
                     if attempt == 0 and (effective_timeout - (time.monotonic() - started)) > 0.2:
                         continue
                 if looks_like_quota_error(msg):
-                    raise QuotaExhaustedError(f"Gemini API quota/rate limit reached: {msg}") from exc
+                    raise QuotaExhaustedError(_format_quota_error(msg)) from exc
                 raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
 
         output_text = getattr(interaction, "output_text", None)
@@ -260,13 +304,17 @@ class GeminiApiProvider(LLMProvider):
         import json as _json
         import re as _re
 
-        api_key = self.secrets.get("GEMINI_API_KEY")
-        if not api_key:
+        api_key, base_url, passcode = self._resolve_auth()
+        if not api_key and not base_url:
             raise ProviderUnavailableError("GEMINI_API_KEY is not configured.")
 
         effective_timeout = max(5.0, float(self.config.timeout_seconds))
         model = normalize_gemini_model(self.config.model)
-        client = self._get_client(api_key)
+        client = (
+            self._get_client(api_key, base_url, passcode)
+            if (base_url or passcode)
+            else self._get_client(api_key)
+        )
         gen_cfg: dict[str, Any] = {
             "thinking_level": resolve_gemini_thinking_level(model, self.config.thinking_level),
             "thinking_summaries": "none",
@@ -326,16 +374,20 @@ class GeminiApiProvider(LLMProvider):
             except Exception as exc:
                 msg = str(exc)
                 low_msg = msg.lower()
-                if use_priority and (
-                    isinstance(exc, TypeError)
-                    or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                if (
+                    use_priority
+                    and not looks_like_quota_error(msg)
+                    and (
+                        isinstance(exc, TypeError)
+                        or any(tok in low_msg for tok in _PRIORITY_ERROR_TOKENS)
+                    )
                 ):
                     self._priority_supported = False
                     use_priority = False
                     if attempt == 0 and (effective_timeout - (time.monotonic() - started)) > 0.2:
                         continue
                 if looks_like_quota_error(msg):
-                    raise QuotaExhaustedError(f"Gemini API quota/rate limit reached: {msg}") from exc
+                    raise QuotaExhaustedError(_format_quota_error(msg)) from exc
                 raise ProviderUnavailableError(f"Gemini API request failed: {msg}") from exc
 
         output_text = getattr(interaction, "output_text", None)

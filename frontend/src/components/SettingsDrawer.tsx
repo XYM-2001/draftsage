@@ -58,6 +58,69 @@ const GEMINI_MODELS: { id: string; label: string }[] = [
   { id: "gemini-4-neon", label: "Gemini 4 Neon" },
 ];
 
+type BudgetPreset = "unlimited" | "free_safe" | "monthly_credit" | "custom";
+
+function inferBudgetPreset(dailyReqCap: number, monthlyUsdCap: number): BudgetPreset {
+  if (dailyReqCap === 0 && monthlyUsdCap === 0) return "unlimited";
+  if (dailyReqCap === 18 && monthlyUsdCap === 0) return "free_safe";
+  if (dailyReqCap === 0 && Math.abs(monthlyUsdCap - 9) < 0.001) return "monthly_credit";
+  return "custom";
+}
+
+function isSafeBaseUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  if (/\s/.test(trimmed)) return false;
+  const low = trimmed.toLowerCase();
+  if (low.startsWith("https://") && trimmed.length > 8 && trimmed[8] !== "/") return true;
+  return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(trimmed);
+}
+
+function formatGeminiUsageLine(health?: ProviderHealth): { text: string; warn: boolean } | null {
+  if (!health) return null;
+  const reqUsed = health.daily_requests_used ?? 0;
+  const reqCap = health.daily_request_cap ?? 0;
+  const tokUsed = health.daily_tokens_used ?? 0;
+  const usdUsed = health.monthly_usd_used ?? 0;
+  const usdCap = health.monthly_usd_cap ?? 0;
+  const relayOn = Boolean(health.relay_configured);
+  const blockReason = (health.budget_blocked_reason || "").trim();
+  const isExhausted = health.status === "exhausted";
+
+  const hasInfo =
+    reqUsed > 0 ||
+    tokUsed > 0 ||
+    usdUsed > 0 ||
+    reqCap > 0 ||
+    usdCap > 0 ||
+    relayOn ||
+    Boolean(blockReason) ||
+    isExhausted;
+  if (!hasInfo) return null;
+
+  const parts: string[] = [];
+  if (relayOn) parts.push("Relay");
+  if (reqCap > 0 || reqUsed > 0) {
+    parts.push(reqCap > 0 ? `Today ${reqUsed}/${reqCap} req` : `Today ${reqUsed} req`);
+  }
+  if (usdCap > 0 || usdUsed > 0) {
+    parts.push(
+      usdCap > 0
+        ? `$${usdUsed.toFixed(2)}/$${usdCap.toFixed(2)} mo`
+        : `$${usdUsed.toFixed(2)} mo`
+    );
+  }
+  const summary = parts.join(" · ");
+  if (blockReason) {
+    return { text: summary ? `${summary} — ${blockReason}` : blockReason, warn: true };
+  }
+  if (isExhausted) {
+    const r = (health.reason || "Quota limit active.").trim();
+    return { text: summary ? `${summary} — ${r}` : r, warn: true };
+  }
+  return summary ? { text: summary, warn: false } : null;
+}
+
 function formatEngineLabel(health?: ProviderHealth): string {
   if (!health) return "Instant Engine";
   if (health.provider_id === "antigravity_cli") return "Antigravity CLI";
@@ -90,13 +153,36 @@ export function SettingsDrawer({
   onInstallUpdate,
   onOpenCompliance,
 }: SettingsDrawerProps) {
+  const geminiCfg = config.llm.providers.gemini_api;
+  const initialDailyReqCap = geminiCfg?.daily_request_cap ?? 0;
+  const initialMonthlyUsdCap = geminiCfg?.monthly_usd_cap ?? 0;
+  const initialGeminiBaseUrl = geminiCfg?.base_url || "";
+  const hasConfiguredLimitsOrRelay = Boolean(
+    initialDailyReqCap > 0 ||
+      initialMonthlyUsdCap > 0 ||
+      (geminiCfg?.daily_token_cap ?? 0) > 0 ||
+      (geminiCfg?.monthly_request_cap ?? 0) > 0 ||
+      (geminiCfg?.monthly_token_cap ?? 0) > 0 ||
+      initialGeminiBaseUrl.trim()
+  );
+
   const [agyModel, setAgyModel] = useState(
     config.llm.providers.antigravity_cli?.model || "gemini-helium-low"
   );
-  const [geminiModel, setGeminiModel] = useState(
-    config.llm.providers.gemini_api?.model || "gemini-helium"
-  );
+  const [geminiModel, setGeminiModel] = useState(geminiCfg?.model || "gemini-helium");
   const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [limitsOpen, setLimitsOpen] = useState(hasConfiguredLimitsOrRelay);
+  const [budgetPreset, setBudgetPreset] = useState<BudgetPreset>(() =>
+    inferBudgetPreset(initialDailyReqCap, initialMonthlyUsdCap)
+  );
+  const [dailyReqCapInput, setDailyReqCapInput] = useState(
+    initialDailyReqCap > 0 ? String(initialDailyReqCap) : ""
+  );
+  const [monthlyUsdCapInput, setMonthlyUsdCapInput] = useState(
+    initialMonthlyUsdCap > 0 ? String(initialMonthlyUsdCap) : ""
+  );
+  const [geminiBaseUrl, setGeminiBaseUrl] = useState(initialGeminiBaseUrl);
+  const [relayPasscode, setRelayPasscode] = useState("");
 
   const [gameName, setGameName] = useState(config.riot.game_name);
   const [tagLine, setTagLine] = useState(config.riot.tag_line);
@@ -115,12 +201,15 @@ export function SettingsDrawer({
   const [feedbackTone, setFeedbackTone] = useState<"success" | "error">("success");
 
   const healthById = Object.fromEntries(providers.map((p) => [p.provider_id, p]));
+  const geminiHealth = healthById.gemini_api;
   const activeHealth =
     providers.find((p) => p.status === "active") ||
     providers.find((p) => p.provider_id === "antigravity_cli" && p.status === "ready") ||
     providers.find((p) => p.provider_id === "gemini_api" && p.status === "ready") ||
+    (geminiHealth && geminiHealth.status === "exhausted" ? geminiHealth : undefined) ||
     providers.find((p) => p.status === "ready") ||
     healthById.statistical_fallback;
+  const geminiUsageLine = formatGeminiUsageLine(geminiHealth);
 
   const agyConfig = config.llm.providers.antigravity_cli;
   const agyHealth = healthById.antigravity_cli;
@@ -147,7 +236,10 @@ export function SettingsDrawer({
     setTagLine(val.replace(/^#+/, ""));
   };
 
-  const handleClearSecret = async (envKey: "RIOT_API_KEY" | "GEMINI_API_KEY", label: string) => {
+  const handleClearSecret = async (
+    envKey: "RIOT_API_KEY" | "GEMINI_API_KEY" | "GEMINI_RELAY_PASSCODE",
+    label: string
+  ) => {
     setClearingKey(envKey);
     setFeedback("");
     try {
@@ -157,6 +249,7 @@ export function SettingsDrawer({
       });
       if (envKey === "RIOT_API_KEY") setRiotApiKey("");
       if (envKey === "GEMINI_API_KEY") setGeminiApiKey("");
+      if (envKey === "GEMINI_RELAY_PASSCODE") setRelayPasscode("");
       setFeedbackTone("success");
       setFeedback(`${label} cleared.`);
     } catch (err) {
@@ -175,20 +268,62 @@ export function SettingsDrawer({
       setGameName(normalized.name);
       setTagLine(normalized.tag);
 
+      const trimmedBaseUrl = geminiBaseUrl.trim();
+      if (!isSafeBaseUrl(trimmedBaseUrl)) {
+        throw new Error(
+          "Gemini Relay URL must start with https://, http://127.0.0.1, or http://localhost."
+        );
+      }
+
+      let nextDailyReqCap = initialDailyReqCap;
+      let nextMonthlyUsdCap = initialMonthlyUsdCap;
+      if (budgetPreset === "unlimited") {
+        nextDailyReqCap = 0;
+        nextMonthlyUsdCap = 0;
+      } else if (budgetPreset === "free_safe") {
+        nextDailyReqCap = 18;
+        nextMonthlyUsdCap = 0;
+      } else if (budgetPreset === "monthly_credit") {
+        nextDailyReqCap = 0;
+        nextMonthlyUsdCap = 9;
+      } else {
+        const parsedReq = dailyReqCapInput.trim() ? Number.parseInt(dailyReqCapInput.trim(), 10) : 0;
+        const parsedUsd = monthlyUsdCapInput.trim() ? Number.parseFloat(monthlyUsdCapInput.trim()) : 0;
+        nextDailyReqCap = Number.isFinite(parsedReq) && parsedReq > 0 ? parsedReq : 0;
+        nextMonthlyUsdCap = Number.isFinite(parsedUsd) && parsedUsd > 0 ? parsedUsd : 0;
+      }
+
       const secrets: Record<string, string> = {};
       if (riotApiKey.trim()) secrets.RIOT_API_KEY = riotApiKey.trim();
       if (geminiApiKey.trim()) secrets.GEMINI_API_KEY = geminiApiKey.trim();
+      if (relayPasscode.trim()) secrets.GEMINI_RELAY_PASSCODE = relayPasscode.trim();
 
       const nextProviders: Record<string, Partial<AppConfig["llm"]["providers"][string]>> = {};
       if (config.llm.providers.antigravity_cli) {
-        nextProviders.antigravity_cli = {
-          model: agyModel || config.llm.providers.antigravity_cli.model || "gemini-helium-low",
-        };
+        const nextAgyModel =
+          agyModel || config.llm.providers.antigravity_cli.model || "gemini-helium-low";
+        if (nextAgyModel !== config.llm.providers.antigravity_cli.model) {
+          nextProviders.antigravity_cli = { model: nextAgyModel };
+        }
       }
-      if (config.llm.providers.gemini_api) {
-        nextProviders.gemini_api = {
-          model: geminiModel || config.llm.providers.gemini_api.model || "gemini-helium",
-        };
+      if (geminiCfg) {
+        const geminiPatch: Partial<AppConfig["llm"]["providers"][string]> = {};
+        const nextGeminiModel = geminiModel || geminiCfg.model || "gemini-helium";
+        if (nextGeminiModel !== geminiCfg.model) {
+          geminiPatch.model = nextGeminiModel;
+        }
+        if (nextDailyReqCap !== initialDailyReqCap) {
+          geminiPatch.daily_request_cap = nextDailyReqCap;
+        }
+        if (Math.abs(nextMonthlyUsdCap - initialMonthlyUsdCap) > 1e-6) {
+          geminiPatch.monthly_usd_cap = nextMonthlyUsdCap;
+        }
+        if (trimmedBaseUrl !== initialGeminiBaseUrl.trim()) {
+          geminiPatch.base_url = trimmedBaseUrl;
+        }
+        if (Object.keys(geminiPatch).length > 0) {
+          nextProviders.gemini_api = geminiPatch;
+        }
       }
 
       const patch: ConfigUpdate = {
@@ -218,6 +353,8 @@ export function SettingsDrawer({
       await onSaveConfig(patch);
       setRiotApiKey("");
       setGeminiApiKey("");
+      setRelayPasscode("");
+      setGeminiBaseUrl(trimmedBaseUrl);
       setFeedbackTone("success");
       setFeedback(Object.keys(secrets).length > 0 ? "Settings and API keys saved." : "Settings saved.");
     } catch (err) {
@@ -323,6 +460,16 @@ export function SettingsDrawer({
                 </span>
               )}
             </div>
+            {geminiUsageLine && (
+              <div
+                id="gemini-usage-status-line"
+                className={`settings-usage-line${
+                  geminiUsageLine.warn ? " settings-usage-line--warn" : ""
+                }`}
+              >
+                {geminiUsageLine.text}
+              </div>
+            )}
 
             {showAgyModel && (
               <div className="field">
@@ -391,6 +538,114 @@ export function SettingsDrawer({
                 }
               />
             </div>
+
+            <details
+              className="settings-disclosure"
+              open={limitsOpen}
+              onToggle={(e) => setLimitsOpen(e.currentTarget.open)}
+            >
+              <summary className="settings-disclosure-summary">Limits &amp; Relay</summary>
+              <div className="settings-disclosure-body">
+                <div className="field">
+                  <label htmlFor="gemini-budget-preset">Budget Guard</label>
+                  <select
+                    id="gemini-budget-preset"
+                    value={budgetPreset}
+                    onChange={(e) => {
+                      const next = e.target.value as BudgetPreset;
+                      if (next === "custom") {
+                        if (budgetPreset === "free_safe") {
+                          setDailyReqCapInput("18");
+                          setMonthlyUsdCapInput("");
+                        } else if (budgetPreset === "monthly_credit") {
+                          setDailyReqCapInput("");
+                          setMonthlyUsdCapInput("9");
+                        }
+                      }
+                      setBudgetPreset(next);
+                    }}
+                  >
+                    <option value="unlimited">Unlimited</option>
+                    <option value="free_safe">Free Tier Safe (18 req/day)</option>
+                    <option value="monthly_credit">Monthly Credit ($9/mo)</option>
+                    <option value="custom">Custom</option>
+                  </select>
+                </div>
+
+                {budgetPreset === "custom" && (
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="gemini-daily-request-cap">Daily Requests</label>
+                      <input
+                        id="gemini-daily-request-cap"
+                        type="number"
+                        min={0}
+                        step={1}
+                        value={dailyReqCapInput}
+                        onChange={(e) => setDailyReqCapInput(e.target.value)}
+                        placeholder="0 = unlimited"
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="gemini-monthly-usd-cap">Monthly USD</label>
+                      <input
+                        id="gemini-monthly-usd-cap"
+                        type="number"
+                        min={0}
+                        step={0.5}
+                        value={monthlyUsdCapInput}
+                        onChange={(e) => setMonthlyUsdCapInput(e.target.value)}
+                        placeholder="0 = unlimited"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="field">
+                  <label htmlFor="gemini-base-url">Gemini Relay URL</label>
+                  <input
+                    id="gemini-base-url"
+                    type="url"
+                    value={geminiBaseUrl}
+                    onChange={(e) => setGeminiBaseUrl(e.target.value)}
+                    placeholder="https://... (optional)"
+                  />
+                </div>
+
+                <div className="field">
+                  <div className="secret-field-label">
+                    <label htmlFor="gemini-relay-passcode">
+                      Friend Passcode{" "}
+                      {secretsStatus.gemini_relay_passcode_configured ? "(Saved)" : "(Optional)"}
+                    </label>
+                    {secretsStatus.gemini_relay_passcode_configured && (
+                      <button
+                        id="clear-relay-passcode-btn"
+                        type="button"
+                        className="secret-clear-btn"
+                        disabled={clearingKey === "GEMINI_RELAY_PASSCODE"}
+                        onClick={() =>
+                          void handleClearSecret("GEMINI_RELAY_PASSCODE", "Friend passcode")
+                        }
+                      >
+                        {clearingKey === "GEMINI_RELAY_PASSCODE" ? "Clearing..." : "Clear"}
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="gemini-relay-passcode"
+                    type="password"
+                    value={relayPasscode}
+                    onChange={(e) => setRelayPasscode(e.target.value)}
+                    placeholder={
+                      secretsStatus.gemini_relay_passcode_configured
+                        ? "Leave blank to keep saved passcode"
+                        : "Relay passcode"
+                    }
+                  />
+                </div>
+              </div>
+            </details>
           </div>
 
           {/* Section 2: Riot Account (Optional) */}
@@ -507,7 +762,7 @@ export function SettingsDrawer({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-primary)" }}>Updates</span>
-                <span className="meta-pill">v{updateStatus?.current_version || "0.5.16"}</span>
+                <span className="meta-pill">v{updateStatus?.current_version || "0.5.17"}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button

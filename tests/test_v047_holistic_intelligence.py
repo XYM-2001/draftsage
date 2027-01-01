@@ -117,15 +117,15 @@ def test_parse_opgg_counters_page_extracts_full_table_and_shrinks_low_sample() -
     strong_names = [e.opponent for e in strong]
 
     assert "Sivir" in weak_names
-    assert "Miss Fortune" in weak_names
+    assert "Miss Fortune" not in weak_names  # 50.1% WR is winning, never a negative counter!
     assert "Vayne" in strong_names
     assert "Ezreal" in strong_names
 
     sivir_edge = next(e for e in weak if e.opponent == "Sivir")
     velkoz_edge = next((e for e in weak if e.opponent == "Vel'Koz"), None)
-    assert velkoz_edge is not None
-    # Sivir (2500 games) must have a stronger (more negative) delta than 40-game Vel'Koz outlier
-    assert sivir_edge.delta < velkoz_edge.delta
+    assert sivir_edge.delta < -4.0
+    # 40-game outlier shrinks toward 53.0% baseline (50.6% WR > 50%), so it must NOT enter weak_against!
+    assert velkoz_edge is None
 
 
 @pytest.mark.asyncio

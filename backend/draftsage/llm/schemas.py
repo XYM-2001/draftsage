@@ -284,6 +284,14 @@ class ProviderHealth(BaseModel):
     requests_served: int = 0
     cooldown_remaining_seconds: int = 0
     quota_note: str = ""
+    daily_requests_used: int = 0
+    daily_tokens_used: int = 0
+    monthly_tokens_used: int = 0
+    monthly_usd_used: float = 0.0
+    daily_request_cap: int = 0
+    monthly_usd_cap: float = 0.0
+    budget_blocked_reason: str = ""
+    relay_configured: bool = False
 
 
 class DraftRecommendationResponse(DraftRecommendationPayload):

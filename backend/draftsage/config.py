@@ -14,10 +14,26 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_SECRET_KEYS = frozenset({"RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"})
+ALLOWED_SECRET_KEYS = frozenset(
+    {"RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY", "GEMINI_RELAY_PASSCODE"}
+)
+_LOCAL_HTTP_BASE_URL_RE = re.compile(r"^http://(127\.0\.0\.1|localhost)(:\d+)?(/|$)", re.IGNORECASE)
+
+
+def is_safe_provider_base_url(url: str) -> bool:
+    """Return True when url is empty or uses https:// or localhost/127.0.0.1 http://."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return True
+    if any(ch.isspace() for ch in cleaned):
+        return False
+    low = cleaned.lower()
+    if low.startswith("https://") and len(cleaned) > len("https://") and not cleaned[8:].startswith("/"):
+        return True
+    return bool(_LOCAL_HTTP_BASE_URL_RE.match(cleaned))
 
 
 def is_frozen() -> bool:
@@ -166,12 +182,27 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
     model: str = ""
     soft_token_budget: int = Field(default=0, ge=0)
+    daily_request_cap: int = Field(default=0, ge=0)
+    daily_token_cap: int = Field(default=0, ge=0)
+    monthly_request_cap: int = Field(default=0, ge=0)
+    monthly_token_cap: int = Field(default=0, ge=0)
+    monthly_usd_cap: float = Field(default=0.0, ge=0.0)
     timeout_seconds: float = Field(default=35.0, ge=5.0, le=120.0)
     cli_binary: str = "agy"
     base_url: str = ""
     thinking_level: Literal["minimal", "low", "medium", "high"] = "minimal"
     service_tier: Literal["standard", "priority"] = "standard"
     use_opgg_mcp_directly: bool = False
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not is_safe_provider_base_url(cleaned):
+            raise ValueError(
+                "base_url must start with https://, http://127.0.0.1, or http://localhost."
+            )
+        return cleaned
 
 
 def default_providers() -> dict[str, ProviderConfig]:
@@ -180,6 +211,8 @@ def default_providers() -> dict[str, ProviderConfig]:
         agy_budget = max(0, int(raw_agy_budget)) if raw_agy_budget else 150000
     except ValueError:
         agy_budget = 150000
+    raw_gemini_base_url = os.getenv("DRAFTSAGE_GEMINI_BASE_URL", "").strip()
+    gemini_base_url = raw_gemini_base_url if is_safe_provider_base_url(raw_gemini_base_url) else ""
     return {
         "antigravity_cli": ProviderConfig(
             enabled=True,
@@ -198,7 +231,11 @@ def default_providers() -> dict[str, ProviderConfig]:
         "gemini_api": ProviderConfig(
             enabled=True,
             model=os.getenv("DRAFTSAGE_GEMINI_MODEL", "gemini-helium"),
-            soft_token_budget=500000,
+            base_url=gemini_base_url,
+            soft_token_budget=max(0, _safe_env_int("DRAFTSAGE_GEMINI_SOFT_TOKEN_BUDGET", 500000)),
+            daily_request_cap=max(0, _safe_env_int("DRAFTSAGE_GEMINI_DAILY_REQUEST_CAP", 0)),
+            monthly_token_cap=max(0, _safe_env_int("DRAFTSAGE_GEMINI_MONTHLY_TOKEN_CAP", 0)),
+            monthly_usd_cap=max(0.0, _safe_env_float("DRAFTSAGE_GEMINI_MONTHLY_USD_CAP", 0.0)),
             timeout_seconds=10.0,
             thinking_level="minimal",
             service_tier="standard",
@@ -291,6 +328,7 @@ class SecretStore:
             "riot_api_key_configured": self.has_key("RIOT_API_KEY"),
             "gemini_api_key_configured": self.has_key("GEMINI_API_KEY"),
             "openai_api_key_configured": self.has_key("OPENAI_API_KEY"),
+            "gemini_relay_passcode_configured": self.has_key("GEMINI_RELAY_PASSCODE"),
         }
 
 
@@ -348,6 +386,28 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         parsed = [p.strip() for p in order.split(",") if p.strip()]
         if parsed:
             cfg.llm.provider_order = parsed
+    gemini_cfg = cfg.llm.providers.get("gemini_api")
+    if gemini_cfg is not None:
+        if os.getenv("DRAFTSAGE_GEMINI_BASE_URL") is not None:
+            raw_base = os.getenv("DRAFTSAGE_GEMINI_BASE_URL", "").strip()
+            if is_safe_provider_base_url(raw_base):
+                gemini_cfg.base_url = raw_base
+        if os.getenv("DRAFTSAGE_GEMINI_DAILY_REQUEST_CAP"):
+            gemini_cfg.daily_request_cap = max(
+                0, _safe_env_int("DRAFTSAGE_GEMINI_DAILY_REQUEST_CAP", gemini_cfg.daily_request_cap)
+            )
+        if os.getenv("DRAFTSAGE_GEMINI_MONTHLY_TOKEN_CAP"):
+            gemini_cfg.monthly_token_cap = max(
+                0, _safe_env_int("DRAFTSAGE_GEMINI_MONTHLY_TOKEN_CAP", gemini_cfg.monthly_token_cap)
+            )
+        if os.getenv("DRAFTSAGE_GEMINI_MONTHLY_USD_CAP"):
+            gemini_cfg.monthly_usd_cap = max(
+                0.0, _safe_env_float("DRAFTSAGE_GEMINI_MONTHLY_USD_CAP", gemini_cfg.monthly_usd_cap)
+            )
+        if os.getenv("DRAFTSAGE_GEMINI_SOFT_TOKEN_BUDGET"):
+            gemini_cfg.soft_token_budget = max(
+                0, _safe_env_int("DRAFTSAGE_GEMINI_SOFT_TOKEN_BUDGET", gemini_cfg.soft_token_budget)
+            )
     if mcp_url := os.getenv("DRAFTSAGE_OPGG_MCP_URL"):
         cfg.opgg.mcp_url = mcp_url
     if tier := os.getenv("DRAFTSAGE_OPGG_TIER"):

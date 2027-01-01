@@ -54,6 +54,9 @@ def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
             init_clr = ws.receive_json()
             assert init_clr["type"] == "recommendation_cleared"
 
+            # Give gemini_api an offline local relay URL so a remote provider is eligible
+            # and simulated Antigravity exhaustion executes the full two-stage failover chain.
+            client.app.state.container.config.llm.providers["gemini_api"].base_url = "http://127.0.0.1:1/offline"
             # Enable simulated Antigravity exhaustion
             sim_resp = client.post(
                 "/api/providers/simulate-exhaustion",

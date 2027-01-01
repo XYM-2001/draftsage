@@ -165,10 +165,15 @@ class OpenAICompatibleProvider(LLMProvider):
             ) from exc
 
         raw_usage = data.get("usage") or {}
+        in_tok = int(raw_usage.get("prompt_tokens", 0) or 0)
+        out_tok = int(raw_usage.get("completion_tokens", 0) or 0)
+        total_tok = int(raw_usage.get("total_tokens", 0) or 0)
+        if total_tok == 0:
+            total_tok = in_tok + out_tok
         usage = TokenUsage(
-            input_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
-            output_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
-            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=total_tok,
         )
         return LLMCallResult(
             payload=payload,
@@ -270,10 +275,15 @@ class OpenAICompatibleProvider(LLMProvider):
             ) from exc
 
         raw_usage = data.get("usage") or {}
+        in_tok = int(raw_usage.get("prompt_tokens", 0) or 0)
+        out_tok = int(raw_usage.get("completion_tokens", 0) or 0)
+        total_tok = int(raw_usage.get("total_tokens", 0) or 0)
+        if total_tok == 0:
+            total_tok = in_tok + out_tok
         usage = TokenUsage(
-            input_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
-            output_tokens=int(raw_usage.get("completion_tokens", 0) or 0),
-            total_tokens=int(raw_usage.get("total_tokens", 0) or 0),
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            total_tokens=total_tok,
         )
         return (parsed, self.provider_id, model_name, usage)
 

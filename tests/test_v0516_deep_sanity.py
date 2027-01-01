@@ -202,7 +202,8 @@ def test_opgg_self_heal_and_non_sr_modes_excluded() -> None:
         {"game_id": "def", "game_type": "KIWI", "champion_name": "Jinx", "game_length_second": 900, "is_win": True},
         dd,
     )
-    assert kiwi is None
+    assert kiwi is not None and kiwi["queue_id"] == 2400 and kiwi["role"] == "ARAM"
+    assert compute_playstyle_profile([kiwi], ddragon=dd).sample_games == 0
 
     sr = extract_opgg_match_features(
         {

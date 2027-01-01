@@ -29,9 +29,11 @@ def _make_two_stage_client(tmp_path, llm_delay_s: float = 0.08) -> TestClient:
     cfg.lcu.enabled = False
     cfg.llm.provider_order = ["gemini_api", "statistical_fallback"]
     cfg.opgg.mcp_url = "http://127.0.0.1:1/offline-v030-test"
+    secrets = SecretStore()
+    secrets.set_runtime("GEMINI_API_KEY", "test-key")
     app = create_app(
         config=cfg,
-        secrets=SecretStore(),
+        secrets=secrets,
         cache_path=tmp_path / "v030_cache.db",
         start_lcu=False,
     )

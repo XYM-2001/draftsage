@@ -6,8 +6,36 @@ import json
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo
+
+    _PT_TZ = ZoneInfo("America/Los_Angeles")
+except Exception:
+    _PT_TZ = timezone.utc
+
+
+def pt_now(ts: float | None = None) -> datetime:
+    """Return current (or given epoch) timestamp in America/Los_Angeles (UTC fallback)."""
+    if ts is None:
+        return datetime.now(tz=_PT_TZ)
+    return datetime.fromtimestamp(ts, tz=_PT_TZ)
+
+
+def pt_day_month_keys(ts: float | None = None) -> tuple[str, str]:
+    """Return (YYYY-MM-DD, YYYY-MM) keys in America/Los_Angeles (UTC fallback)."""
+    dt = pt_now(ts)
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%Y-%m")
+
+
+def seconds_until_pt_midnight(ts: float | None = None) -> int:
+    """Return seconds remaining until the next America/Los_Angeles midnight."""
+    now_dt = pt_now(ts)
+    next_day = (now_dt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((next_day - now_dt).total_seconds()))
 
 
 class SqliteCache:
@@ -91,6 +119,26 @@ class SqliteCache:
                 )
                 """
             )
+            # Persistent LLM usage ledger (intentionally exempt from prune_expired()).
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS llm_usage_daily (
+                    day_key TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_usd REAL NOT NULL DEFAULT 0.0,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (day_key, provider_id, model)
+                )
+                """
+            )
+            cutoff_day = (pt_now() - timedelta(days=400)).strftime("%Y-%m-%d")
+            conn.execute("DELETE FROM llm_usage_daily WHERE day_key < ?", (cutoff_day,))
             conn.commit()
             self.prune_expired()
 
@@ -587,6 +635,108 @@ class SqliteCache:
                 conn.commit()
             except sqlite3.Error:
                 pass
+
+    def record_llm_usage(
+        self,
+        provider_id: str,
+        model: str,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        thinking_tokens: int = 0,
+        total_tokens: int = 0,
+        estimated_usd: float = 0.0,
+    ) -> None:
+        """Upsert persistent daily LLM usage counters keyed by PT day, provider, and model."""
+        pid = (provider_id or "").strip()
+        if not pid:
+            return
+        model_key = (model or "").strip() or "unknown"
+        day_key, _ = pt_day_month_keys()
+        now = time.time()
+        in_tok = max(0, int(input_tokens or 0))
+        out_tok = max(0, int(output_tokens or 0))
+        think_tok = max(0, int(thinking_tokens or 0))
+        tot_tok = max(0, int(total_tokens or 0))
+        if tot_tok == 0:
+            tot_tok = in_tok + out_tok + think_tok
+        usd = max(0.0, float(estimated_usd or 0.0))
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                conn.execute(
+                    """
+                    INSERT INTO llm_usage_daily (
+                        day_key, provider_id, model, requests, input_tokens,
+                        output_tokens, thinking_tokens, total_tokens, estimated_usd, updated_at
+                    )
+                    VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day_key, provider_id, model) DO UPDATE SET
+                        requests = requests + 1,
+                        input_tokens = input_tokens + excluded.input_tokens,
+                        output_tokens = output_tokens + excluded.output_tokens,
+                        thinking_tokens = thinking_tokens + excluded.thinking_tokens,
+                        total_tokens = total_tokens + excluded.total_tokens,
+                        estimated_usd = estimated_usd + excluded.estimated_usd,
+                        updated_at = excluded.updated_at
+                    """,
+                    (day_key, pid, model_key, in_tok, out_tok, think_tok, tot_tok, usd, now),
+                )
+                conn.commit()
+            except sqlite3.Error:
+                pass
+
+    def get_llm_usage_summary(self, provider_id: str) -> dict[str, Any]:
+        """Return persistent daily (PT) and monthly LLM usage totals for a provider."""
+        day_key, month_key = pt_day_month_keys()
+        empty = {
+            "day_key": day_key,
+            "month_key": month_key,
+            "daily_requests": 0,
+            "daily_tokens": 0,
+            "daily_usd": 0.0,
+            "monthly_requests": 0,
+            "monthly_tokens": 0,
+            "monthly_usd": 0.0,
+        }
+        pid = (provider_id or "").strip()
+        if not pid:
+            return empty
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                daily_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(requests), 0),
+                           COALESCE(SUM(total_tokens), 0),
+                           COALESCE(SUM(estimated_usd), 0.0)
+                    FROM llm_usage_daily
+                    WHERE provider_id = ? AND day_key = ?
+                    """,
+                    (pid, day_key),
+                ).fetchone()
+                monthly_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(requests), 0),
+                           COALESCE(SUM(total_tokens), 0),
+                           COALESCE(SUM(estimated_usd), 0.0)
+                    FROM llm_usage_daily
+                    WHERE provider_id = ? AND day_key LIKE ?
+                    """,
+                    (pid, f"{month_key}-%"),
+                ).fetchone()
+            except sqlite3.Error:
+                return empty
+        return {
+            "day_key": day_key,
+            "month_key": month_key,
+            "daily_requests": int(daily_row[0] or 0) if daily_row else 0,
+            "daily_tokens": int(daily_row[1] or 0) if daily_row else 0,
+            "daily_usd": round(float(daily_row[2] or 0.0), 6) if daily_row else 0.0,
+            "monthly_requests": int(monthly_row[0] or 0) if monthly_row else 0,
+            "monthly_tokens": int(monthly_row[1] or 0) if monthly_row else 0,
+            "monthly_usd": round(float(monthly_row[2] or 0.0), 6) if monthly_row else 0.0,
+        }
 
     def close(self) -> None:
         with self._lock:

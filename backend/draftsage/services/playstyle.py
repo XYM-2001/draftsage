@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 _SR_ROLES: frozenset[str] = frozenset({"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"})
 _SR_QUEUES: frozenset[int] = frozenset({400, 420, 430, 440, 480, 490, 700})
+ARAM_MAYHEM_QUEUE_IDS: frozenset[int] = frozenset({2400, 3270, 930})
+_ARAM_LIKE_QUEUES: frozenset[int] = frozenset({450}) | ARAM_MAYHEM_QUEUE_IDS
 _OPGG_SR_TYPES: frozenset[str] = frozenset(
     {"SOLORANKED", "FLEXRANKED", "NORMAL", "SWIFTPLAY", "CLASH", "DRAFT"}
 )
@@ -43,6 +45,10 @@ _OPGG_QUEUE_MAP: dict[str, int] = {
     "FLEXRANKED": 440,
     "RANKED_FLEX_SR": 440,
     "ARAM": 450,
+    "KIWI": 2400,
+    "KIWI_JADE": 2400,
+    "ARAM_MAYHEM": 2400,
+    "ARAM: MAYHEM": 2400,
     "NORMAL": 400,
     "DRAFT": 400,
     "QUICKPLAY": 490,
@@ -90,7 +96,7 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def _normalize_role(raw_role: Any, queue_id: int = 0) -> str:
-    if queue_id == 450:
+    if queue_id in _ARAM_LIKE_QUEUES:
         return "ARAM"
     r = str(raw_role or "").strip().upper()
     if r in {"TOP"}:
@@ -467,7 +473,7 @@ def extract_riot_match_features(
     metadata = metadata if isinstance(metadata, dict) else {}
 
     queue_id = _safe_int(info.get("queueId"), 0)
-    if queue_id in EXCLUDED_QUEUE_IDS or (queue_id not in _SR_QUEUES and queue_id != 450):
+    if queue_id in EXCLUDED_QUEUE_IDS or (queue_id not in _SR_QUEUES and queue_id not in _ARAM_LIKE_QUEUES):
         return None
     if bool(info.get("gameEndedInEarlySurrender")):
         return None
@@ -695,8 +701,8 @@ def extract_opgg_match_features(
         queue_id = _OPGG_QUEUE_MAP[game_type]
     elif game_type in _OPGG_SR_TYPES:
         queue_id = raw_qid if raw_qid in _SR_QUEUES else 400
-    elif not game_type and raw_qid in (_SR_QUEUES | {450}):
-        queue_id = raw_qid
+    elif not game_type and raw_qid in (_SR_QUEUES | _ARAM_LIKE_QUEUES):
+        queue_id = 2400 if raw_qid in ARAM_MAYHEM_QUEUE_IDS else raw_qid
     else:
         return None
     if queue_id in EXCLUDED_QUEUE_IDS:

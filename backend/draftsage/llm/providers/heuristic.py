@@ -255,6 +255,9 @@ _RED_FLAG_TAG_PRIORITY: dict[str, int] = {
     "BLIND_RISK": 3,
     "WEAK_DUO": 4,
     "COLD_FORM": 5,
+    "FIX_AD": 10,
+    "FIX_AP": 10,
+    "COUNTER_PICK": 12,
     "STYLE_FIT": 102,
     "STYLE_SHIELD": 102,
 }
@@ -504,7 +507,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     entry["score"] += add_pts
                     entry["hover_bonus"] += add_pts
                 entry["counters_hover"].append(
-                    f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
+                    f"Hard-counters your hovered {self_intent} ({100.0 - my_wr:.1f}% WR vs {self_intent})"
                 )
                 entry["counters_hover_seen"] = True
                 entry["delta"] = max(entry["delta"], delta)
@@ -522,19 +525,19 @@ class StatisticalFallbackProvider(LLMProvider):
                     opp_low = opp.lower()
                     if self_intent_low and opp_low == self_intent_low:
                         entry = _ensure_entry(stat, same_role=same_role)
-                        delta = abs(float(edge.get("delta", 2.0)))
-                        add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
-                        if add_pts > 0:
-                            entry["score"] += add_pts
-                            entry["hover_bonus"] += add_pts
                         if not entry["counters_hover_seen"]:
-                            my_wr = round(100.0 - float(edge.get("win_rate", 52.5)), 1)
-                            entry["counters_hover"].append(
-                                f"Hard-counters your hovered {self_intent} ({my_wr:.1f}% WR)"
-                            )
                             entry["counters_hover_seen"] = True
-                        entry["delta"] = max(entry["delta"], delta)
-                        _add_tag(entry, "HOVER_CTR")
+                            delta = abs(float(edge.get("delta", 2.0)))
+                            add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
+                            if add_pts > 0:
+                                entry["score"] += add_pts
+                                entry["hover_bonus"] += add_pts
+                            enemy_wr = float(edge.get("win_rate", 52.5))
+                            entry["counters_hover"].append(
+                                f"Hard-counters your hovered {self_intent} ({enemy_wr:.1f}% WR vs {self_intent})"
+                            )
+                            entry["delta"] = max(entry["delta"], delta)
+                            _add_tag(entry, "HOVER_CTR")
                     elif opp_low in ally_lower:
                         entry = _ensure_entry(stat, same_role=same_role)
                         if opp_low not in entry["ally_shield_seen"]:
@@ -544,8 +547,9 @@ class StatisticalFallbackProvider(LLMProvider):
                             if add_pts > 0:
                                 entry["score"] += add_pts
                                 entry["ally_shield_bonus"] += add_pts
+                            enemy_wr = float(edge.get("win_rate", 52.0))
                             entry["ally_threats"].append(
-                                f"Counters ally {opp} ({edge['win_rate']}% WR)"
+                                f"Counters ally {opp} ({enemy_wr:.1f}% WR vs {opp})"
                             )
                             entry["delta"] = max(entry["delta"], delta)
                             _add_tag(entry, "ALLY_SHIELD")
@@ -608,7 +612,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     entry["score"] += add_pts
                     entry["ally_shield_bonus"] += add_pts
                 entry["ally_threats"].append(
-                    f"Counters ally {ally_name} ({100.0 - ally_wr:.1f}% WR)"
+                    f"Counters ally {ally_name} ({100.0 - ally_wr:.1f}% WR vs {ally_name})"
                 )
                 entry["delta"] = max(entry["delta"], delta)
                 _add_tag(entry, "ALLY_SHIELD")
@@ -697,8 +701,9 @@ class StatisticalFallbackProvider(LLMProvider):
                 if add_pts > 0:
                     entry["score"] += add_pts
                     entry["pool_bonus"] += add_pts
+                enemy_wr = 100.0 - float(weak.get("win_rate", 47.0))
                 entry["counters_pool"].append(
-                    f"Counters your {stat['champion_name']} ({weak['win_rate']}% WR)"
+                    f"Counters your {stat['champion_name']} ({enemy_wr:.1f}% WR vs {stat['champion_name']})"
                 )
                 entry["delta"] = max(entry["delta"], delta)
                 _add_tag(entry, "POOL_PROTECT")
@@ -1073,6 +1078,11 @@ class StatisticalFallbackProvider(LLMProvider):
         ally_top_low = ally_roles.get("TOP", "").lower()
         ally_top_dmg = dmg_by_low.get(ally_top_low, "") if ally_top_low else ""
         has_real_riot_profile = bool(context.get("has_real_riot_profile", False))
+        has_real_masteries: bool | None = (
+            bool(context["has_real_masteries"])
+            if "has_real_masteries" in context and context["has_real_masteries"] is not None
+            else None
+        )
 
         raw_allies_rem = context.get("allies_remaining_to_pick")
         allies_remaining = -1 if raw_allies_rem is None else int(raw_allies_rem)
@@ -1237,7 +1247,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 raw_d = float(w.get("delta", -2.2))
                 enemy_wr = float(w.get("win_rate", 47.5))
                 cand_wr = round(100.0 - enemy_wr, 1)
-                if cand_wr <= 50.0 and raw_d >= 0.0:
+                if cand_wr <= 50.0 or raw_d >= 0.0:
                     continue
                 d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
                 w_mult, w_label, prio = _enemy_weight(e_low)
@@ -1257,7 +1267,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 raw_d = float(s_edge.get("delta", 2.0))
                 enemy_wr = float(s_edge.get("win_rate", 52.0))
                 cand_wr = round(100.0 - enemy_wr, 1)
-                if cand_wr >= 50.0 and raw_d <= 0.0:
+                if cand_wr >= 50.0 or raw_d <= 0.0:
                     continue
                 d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
                 w_mult, w_label, prio = _enemy_weight(e_low)
@@ -1317,7 +1327,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     raw_d = float(w.get("delta", -2.0))
                     enemy_wr = float(w.get("win_rate", 47.5))
                     cand_wr = round(100.0 - enemy_wr, 1)
-                    if cand_wr <= 50.0 and raw_d >= 0.0:
+                    if cand_wr <= 50.0 or raw_d >= 0.0:
                         continue
                     pw = predicted_weights[p_low]
                     d = abs(raw_d) if raw_d != 0.0 else max(0.5, cand_wr - 50.0)
@@ -1336,7 +1346,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     raw_d = float(s_edge.get("delta", 2.0))
                     enemy_wr = float(s_edge.get("win_rate", 52.0))
                     cand_wr = round(100.0 - enemy_wr, 1)
-                    if cand_wr >= 50.0 and raw_d <= 0.0:
+                    if cand_wr >= 50.0 or raw_d <= 0.0:
                         continue
                     pw = predicted_weights[p_low]
                     d = -(abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - cand_wr))
@@ -2111,6 +2121,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 meta_wr=meta_wr,
                 traits=traits,
                 has_real_riot_profile=has_real_riot_profile,
+                has_real_masteries=has_real_masteries,
                 weighted_counter_pts=weighted_counter_pts,
                 comp_bonus=comp_bonus,
                 fit_tags=fit_tags,
@@ -2177,7 +2188,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 meta_score = (effective_wr - 49.0) * 4.5 + (4 - tier) * 2.8
 
             # Clamp counter & synergy runaways so no single lane stat overrides catastrophic 4-AP/4-AD comp errors
-            clamped_counter_pts = max(-8.0, min(8.0, weighted_counter_pts))
+            clamped_counter_pts = max(-10.0, min(10.5, weighted_counter_pts))
             clamped_synergy_pts = max(-7.5, min(11.5, weighted_synergy_pts))
 
             # 6. Multi-Factor Harmony Bonus: reward well-rounded picks satisfying 3-4 pillars simultaneously!
@@ -2213,6 +2224,12 @@ class StatisticalFallbackProvider(LLMProvider):
                 + combined_personal
             )
 
+            comfort_meta_wr_ok = meta_wr >= 50.0 or (
+                personal_games >= 5
+                and personal_wr is not None
+                and personal_wr >= 54.0
+                and meta_wr >= 48.0
+            )
             # Assign primary strategic archetype tag (Comp Fix -> Counter -> Top Win Rate -> Synergy -> Comfort)
             if comp_bonus >= 15.0:
                 tag = "Comp Fix"
@@ -2229,7 +2246,7 @@ class StatisticalFallbackProvider(LLMProvider):
             elif (
                 (is_hot_streak or (is_proven_main and comfort_score >= 5.5))
                 and weighted_synergy_pts < 2.5
-                and meta_wr >= 50.0
+                and comfort_meta_wr_ok
                 and counter_delta >= -0.5
                 and comp_bonus >= -5.0
             ):
@@ -2247,7 +2264,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 comfort_score >= 3.5
                 and not is_rusty
                 and not is_cold_form
-                and meta_wr >= 50.0
+                and comfort_meta_wr_ok
                 and counter_delta >= -0.5
                 and comp_bonus >= -5.0
             ):
@@ -2552,6 +2569,7 @@ class StatisticalFallbackProvider(LLMProvider):
         meta_wr: float = 50.0,
         traits: set[str] | frozenset[str] = frozenset(),
         has_real_riot_profile: bool = False,
+        has_real_masteries: bool | None = None,
         weighted_counter_pts: float = 0.0,
         comp_bonus: float = 0.0,
         fit_tags: set[str] | list[str] | None = None,
@@ -2683,8 +2701,12 @@ class StatisticalFallbackProvider(LLMProvider):
                 or (personal_games >= 5 and personal_wr <= 40.0)
             )
         )
+        effective_has_real_masteries = (
+            has_real_riot_profile if has_real_masteries is None else bool(has_real_masteries)
+        )
         high_skill_novice = bool(
             has_real_riot_profile
+            and effective_has_real_masteries
             and "high_skill" in traits
             and mastery_pts < 20_000
             and personal_games < 5
@@ -3132,7 +3154,15 @@ class StatisticalFallbackProvider(LLMProvider):
                 elif (
                     (pick_item.get("is_hot_streak") or pick_item.get("is_proven_main"))
                     and "Comfort + Meta" not in used_tags
-                    and pick_item["meta_wr"] >= 50.0
+                    and (
+                        pick_item["meta_wr"] >= 50.0
+                        or (
+                            int(pick_item.get("personal_games", 0) or 0) >= 5
+                            and pick_item.get("personal_wr") is not None
+                            and float(pick_item["personal_wr"]) >= 54.0
+                            and pick_item["meta_wr"] >= 48.0
+                        )
+                    )
                     and pick_item["comp_bonus"] >= -5.0
                 ):
                     pick_item["tag"] = "Comfort + Meta"
@@ -3383,6 +3413,12 @@ class StatisticalFallbackProvider(LLMProvider):
                     bridge_notes.append(f"Top Mayhem augments to hunt: {top_aug_names}")
 
             # 4. Personal Readiness (Empirical Bayes WR edge, recency decay, KDA/streak; role-agnostic for ARAM)
+            has_real_riot_profile = bool(context.get("has_real_riot_profile", False))
+            has_real_masteries: bool | None = (
+                bool(context["has_real_masteries"])
+                if "has_real_masteries" in context and context["has_real_masteries"] is not None
+                else None
+            )
             readiness = cls.compute_personal_readiness(
                 mastery_pts=mastery_pts,
                 mastery_level=mastery_level,
@@ -3394,15 +3430,28 @@ class StatisticalFallbackProvider(LLMProvider):
                 target_role="ARAM",
                 meta_wr=meta_wr,
                 traits=traits,
+                has_real_riot_profile=has_real_riot_profile,
+                has_real_masteries=has_real_masteries,
                 comp_bonus=comp_bonus,
+                fit_tags=fit_tags,
                 ignore_role_mismatch=True,
                 now_ms=now_ms,
             )
             comfort_score = max(-4.5, min(6.5, float(readiness["comfort_score"]) * 0.8))
             is_rusty = bool(readiness["is_rusty"])
             is_cold_form = bool(readiness["is_cold_form"])
+            is_hot_streak = bool(readiness["is_hot_streak"])
+            is_proven_main = bool(readiness["is_proven_main"])
+            days_since_played = readiness["days_since_played"]
+            high_skill_novice = bool(readiness["high_skill_novice"])
             if is_cold_form:
                 _add_aram_tag("COLD_FORM")
+            elif is_hot_streak:
+                _add_aram_tag("COMFORT_HOT")
+            elif is_proven_main:
+                _add_aram_tag("MASTERY_COMFORT")
+            elif is_rusty:
+                _add_aram_tag("RUSTY_MASTERY")
 
             # Penalize trade_target slightly so real current + bench picks always rank first
             pool_priority = -8.0 if pool_status == "trade_target" else 0.0
@@ -3443,6 +3492,11 @@ class StatisticalFallbackProvider(LLMProvider):
                     "mastery_pts": mastery_pts,
                     "is_rusty": is_rusty,
                     "is_cold_form": is_cold_form,
+                    "is_hot_streak": is_hot_streak,
+                    "is_proven_main": is_proven_main,
+                    "days_since_played": days_since_played,
+                    "high_skill_novice": high_skill_novice,
+                    "my_tag": str(readiness["prompt_tag"]),
                     "synergy_notes": synergy_notes,
                     "bridge_notes": bridge_notes,
                     "recommended_augments": rec_augments,
@@ -3495,19 +3549,32 @@ class StatisticalFallbackProvider(LLMProvider):
             elif not item.get("is_cold_form") and not item.get("is_rusty") and item["mastery_pts"] >= 15_000:
                 parts.append(f"{item['mastery_pts']:,} mastery comfort")
 
-            base_tradeoff = (
-                "Cold recent form — rely on teammates or swap if a stronger bridge option is open."
-                if item.get("is_cold_form")
-                else (
-                    "Relies on strong Augment rolls at start and levels 7/11/15 (runes & Exhaust disabled in Mayhem)."
-                    if is_mayhem
-                    else (
-                        "Melee engage takes poke early — wait for Snowball/level-6 spikes before hard committing."
-                        if item["traits"].intersection({"tank", "frontline", "engage"})
-                        else "Squishy into heavy dive; position behind frontline and track enemy Snowball marks."
-                    )
+            if item.get("is_cold_form"):
+                base_tradeoff = (
+                    f"Cold recent form ({item['personal_wr']}% WR in {item['personal_games']}g)"
+                    " — rely on teammates or swap if a stronger bridge option is open."
+                    if item.get("personal_wr") is not None and item.get("personal_games")
+                    else "Cold recent form — rely on teammates or swap if a stronger bridge option is open."
                 )
-            )
+            elif item.get("is_rusty"):
+                days_ago = item.get("days_since_played")
+                if days_ago is not None:
+                    months = max(6, int(days_ago) // 30)
+                    base_tradeoff = f"Haven't played this champion in {months}+ months — watch for mechanical rust."
+                else:
+                    base_tradeoff = "Rusty high-mastery pick — watch for mechanical rust early."
+            elif is_mayhem:
+                base_tradeoff = (
+                    "Relies on strong Augment rolls at start and levels 7/11/15 (runes & Exhaust disabled in Mayhem)."
+                )
+            elif item["traits"].intersection({"tank", "frontline", "engage"}):
+                base_tradeoff = (
+                    "Melee engage takes poke early — wait for Snowball/level-6 spikes before hard committing."
+                )
+            else:
+                base_tradeoff = (
+                    "Squishy into heavy dive; position behind frontline and track enemy Snowball marks."
+                )
             if (
                 item["pool_status"] == "bench"
                 and current_entry is not None

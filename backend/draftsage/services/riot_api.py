@@ -28,6 +28,7 @@ from draftsage.config import PLATFORM_TO_REGION, SecretStore, account_region_for
 from draftsage.services.cache import SqliteCache
 from draftsage.services.ddragon import DataDragonService
 from draftsage.services.playstyle import (
+    ARAM_MAYHEM_QUEUE_IDS,
     PlayerPlaystyleProfile,
     _SR_QUEUES,
     compute_playstyle_profile,
@@ -38,6 +39,7 @@ from draftsage.services.playstyle import (
 logger = logging.getLogger(__name__)
 
 _SR_ROLES: frozenset[str] = frozenset({"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"})
+_ARAM_LIKE_QUEUES: frozenset[int] = frozenset({450}) | ARAM_MAYHEM_QUEUE_IDS
 
 
 def normalize_riot_id(game_name: str, tag_line: str = "") -> tuple[str, str]:
@@ -270,7 +272,8 @@ class RiotApiClient:
         window: int = 30,
     ) -> tuple[list[RecentChampionPerf], str, int, float]:
         """Aggregate RecentChampionPerf, inferred primary SR role, total games, and WR from stored matches."""
-        champ_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        champ_sr_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        champ_all_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
         role_counts: dict[str, int] = defaultdict(int)
         total_games = 0
         total_wins = 0
@@ -287,7 +290,7 @@ class RiotApiClient:
             won = bool(m.get("win", False))
             raw_role = str(m.get("role") or "").strip().upper()
             is_sr_queue = queue_id in _SR_QUEUES
-            is_aram_queue = queue_id == 450 or raw_role == "ARAM"
+            is_aram_queue = queue_id in _ARAM_LIKE_QUEUES or raw_role == "ARAM"
             if not is_sr_queue and not is_aram_queue:
                 continue
             if is_aram_queue:
@@ -307,19 +310,25 @@ class RiotApiClient:
             if cs_pm is None:
                 dur_min = max(float(m.get("game_duration_s") or 1800) / 60.0, 1.0)
                 cs_pm = float(stats.get("cs") or 0.0) / dur_min
-            champ_buckets[cid].append(
-                {
-                    "win": won,
-                    "kills": _safe_int(stats.get("kills"), 0),
-                    "deaths": _safe_int(stats.get("deaths"), 0),
-                    "assists": _safe_int(stats.get("assists"), 0),
-                    "cs_per_min": float(cs_pm or 0.0),
-                    "role": role,
-                }
-            )
+            entry = {
+                "win": won,
+                "kills": _safe_int(stats.get("kills"), 0),
+                "deaths": _safe_int(stats.get("deaths"), 0),
+                "assists": _safe_int(stats.get("assists"), 0),
+                "cs_per_min": float(cs_pm or 0.0),
+                "role": role,
+            }
+            champ_all_buckets[cid].append(entry)
+            if not is_aram_queue:
+                champ_sr_buckets[cid].append(entry)
 
         recent_champions: list[RecentChampionPerf] = []
-        for cid, games in champ_buckets.items():
+        for cid, all_games in champ_all_buckets.items():
+            sr_games = champ_sr_buckets.get(cid) or []
+            # If the champion has ANY SR match, preserve SR role and SR stats so
+            # 1 ARAM/Mayhem game never poisons primary_role or SR KDA/CS/WR.
+            # Only champions played exclusively in ARAM/Mayhem get primary_role="ARAM".
+            games = sr_games if sr_games else all_games
             info = self.ddragon.get_by_id(cid)
             n = len(games)
             wins = sum(1 for g in games if g["win"])
@@ -336,10 +345,13 @@ class RiotApiClient:
                 else:
                     break
             streak_label = f"{'W' if first_res else 'L'}{streak_len}"
-            top_role = max(
-                {g["role"] for g in games},
-                key=lambda r: sum(1 for g in games if g["role"] == r),
-            )
+            if sr_games:
+                top_role = max(
+                    {g["role"] for g in sr_games},
+                    key=lambda r: sum(1 for g in sr_games if g["role"] == r),
+                )
+            else:
+                top_role = "ARAM"
             recent_champions.append(
                 RecentChampionPerf(
                     champion_id=cid,
@@ -369,6 +381,99 @@ class RiotApiClient:
         recent_wr = round((total_wins / total_games) * 100.0, 1) if total_games else 0.0
         return recent_champions, inferred_role, total_games, recent_wr
 
+    def _parse_opgg_champ_stat_row(
+        self,
+        row: dict[str, Any],
+        preferred_role: str,
+        *,
+        force_aram: bool = False,
+    ) -> tuple[RecentChampionPerf, bool] | None:
+        """Parse one OP.GG champion stat row into `(RecentChampionPerf, has_explicit_sr_role)`."""
+        if not isinstance(row, dict):
+            return None
+        raw_cid = row.get("id") if row.get("id") is not None else row.get("champion_id")
+        cid = _safe_int(raw_cid, 0)
+        info = self.ddragon.get_by_id(cid) if cid > 0 else None
+        raw_name = row.get("champion_name") or row.get("name")
+        if not info and raw_name:
+            info = self.ddragon.get_by_name(str(raw_name))
+        if not info:
+            return None
+        raw_play = row.get("play") if row.get("play") is not None else row.get("games")
+        play = max(0, _safe_int(raw_play, 0))
+        if play <= 0:
+            return None
+        raw_wins = row.get("win") if row.get("win") is not None else row.get("wins")
+        wins = max(0, _safe_int(raw_wins, 0))
+        raw_losses = row.get("lose") if row.get("lose") is not None else row.get("losses")
+        losses = max(0, _safe_int(raw_losses, play - wins))
+        basic = row.get("basic") if isinstance(row.get("basic"), dict) else row
+        kills = float(basic.get("kill") or basic.get("kills") or 0.0)
+        deaths = float(basic.get("death") or basic.get("deaths") or 0.0)
+        assists = float(basic.get("assist") or basic.get("assists") or 0.0)
+        cs_total = float(
+            basic.get("cs")
+            or (float(basic.get("minion_kill") or 0.0) + float(basic.get("neutral_minion_kill") or 0.0))
+        )
+        raw_game_sec = row.get("game_second") or row.get("game_length_second") or 0.0
+        try:
+            game_sec = float(raw_game_sec)
+            if not math.isfinite(game_sec):
+                game_sec = 0.0
+        except (TypeError, ValueError):
+            game_sec = 0.0
+        if game_sec <= 0.0:
+            game_sec = float(play) * 1800.0
+        elif play >= 2 and game_sec < float(play) * 300.0:
+            game_sec = game_sec * float(play)
+        dur_min = max(game_sec / 60.0, float(play))
+        avg_k = kills / play
+        avg_d = deaths / play
+        avg_a = assists / play
+
+        has_explicit_sr_role = False
+        if force_aram:
+            role = "ARAM"
+        else:
+            raw_role = str(row.get("position") or row.get("role") or "").strip().upper()
+            role_alias = {
+                "MID": "MIDDLE",
+                "BOT": "BOTTOM",
+                "ADC": "BOTTOM",
+                "SUP": "UTILITY",
+                "SUPPORT": "UTILITY",
+                "JG": "JUNGLE",
+                "JGL": "JUNGLE",
+            }
+            norm_role = role_alias.get(raw_role, raw_role)
+            if norm_role == "ARAM":
+                role = "ARAM"
+            elif norm_role in _SR_ROLES:
+                role = norm_role
+                has_explicit_sr_role = True
+            elif info.roles and info.roles[0] in _SR_ROLES:
+                role = info.roles[0]
+            else:
+                role = preferred_role
+
+        perf = RecentChampionPerf(
+            champion_id=info.champion_id,
+            champion_name=info.name,
+            champion_key=info.key,
+            icon_url=info.icon_url,
+            games=play,
+            wins=wins,
+            losses=losses,
+            win_rate=round((wins / play) * 100.0, 1),
+            avg_kills=round(avg_k, 1),
+            avg_deaths=round(avg_d, 1),
+            avg_assists=round(avg_a, 1),
+            kda=round((avg_k + avg_a) / max(avg_d, 1.0), 2),
+            avg_cs_per_min=round(cs_total / dur_min, 1),
+            primary_role=role,
+        )
+        return perf, has_explicit_sr_role
+
     def _build_recent_from_season_stats(
         self,
         season_stats: list[dict[str, Any]],
@@ -379,50 +484,13 @@ class RiotApiClient:
         total_games = 0
         total_wins = 0
         for row in season_stats[:10]:
-            if not isinstance(row, dict):
+            parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=False)
+            if parsed is None:
                 continue
-            cid = _safe_int(row.get("id"), 0)
-            info = self.ddragon.get_by_id(cid) if cid > 0 else None
-            if not info and row.get("champion_name"):
-                info = self.ddragon.get_by_name(str(row["champion_name"]))
-            if not info:
-                continue
-            play = max(0, _safe_int(row.get("play"), 0))
-            if play <= 0:
-                continue
-            wins = max(0, _safe_int(row.get("win"), 0))
-            losses = max(0, _safe_int(row.get("lose"), play - wins))
-            basic = row.get("basic") if isinstance(row.get("basic"), dict) else row
-            kills = float(basic.get("kill") or 0.0)
-            deaths = float(basic.get("death") or 0.0)
-            assists = float(basic.get("assist") or 0.0)
-            cs_total = float(basic.get("cs") or (basic.get("minion_kill") or 0.0) + (basic.get("neutral_minion_kill") or 0.0))
-            game_sec = float(row.get("game_second") or row.get("game_length_second") or (play * 1800))
-            dur_min = max(game_sec / 60.0, float(play))
-            avg_k = kills / play
-            avg_d = deaths / play
-            avg_a = assists / play
-            total_games += play
-            total_wins += wins
-            role = info.roles[0] if info.roles else preferred_role
-            recent_champions.append(
-                RecentChampionPerf(
-                    champion_id=info.champion_id,
-                    champion_name=info.name,
-                    champion_key=info.key,
-                    icon_url=info.icon_url,
-                    games=play,
-                    wins=wins,
-                    losses=losses,
-                    win_rate=round((wins / play) * 100.0, 1),
-                    avg_kills=round(avg_k, 1),
-                    avg_deaths=round(avg_d, 1),
-                    avg_assists=round(avg_a, 1),
-                    kda=round((avg_k + avg_a) / max(avg_d, 1.0), 2),
-                    avg_cs_per_min=round(cs_total / dur_min, 1),
-                    primary_role=role,
-                )
-            )
+            perf, _ = parsed
+            total_games += perf.games
+            total_wins += perf.wins
+            recent_champions.append(perf)
         recent_champions.sort(key=lambda c: (c.games, c.win_rate), reverse=True)
         inferred_role = recent_champions[0].primary_role if recent_champions else preferred_role
         recent_wr = round((total_wins / total_games) * 100.0, 1) if total_games else 0.0
@@ -506,9 +574,16 @@ class RiotApiClient:
                 except Exception as exc:
                     logger.debug("OP.GG zero-key profile sync failed for %s: %s", riot_id, exc)
                     opgg_data = None
-                if isinstance(opgg_data, dict) and (opgg_data.get("matches") or opgg_data.get("season_stats")):
+                if isinstance(opgg_data, dict) and (
+                    opgg_data.get("matches")
+                    or opgg_data.get("season_stats")
+                    or opgg_data.get("recent_champion_stats")
+                    or opgg_data.get("all_mode_stats")
+                ):
                     season_stats = opgg_data.get("season_stats") or []
                     season_stats_ranked = bool(opgg_data.get("season_stats_ranked", True))
+                    recent_champ_stats = opgg_data.get("recent_champion_stats") or []
+                    all_mode_stats = opgg_data.get("all_mode_stats") or []
                     raw_matches = opgg_data.get("matches") or []
                     extracted: list[dict[str, Any]] = []
                     for row in raw_matches:
@@ -528,6 +603,7 @@ class RiotApiClient:
                         recent_champions, inferred_role, total_games, recent_wr = (
                             self._build_recent_from_matches(stored_matches, preferred_role, window=30)
                         )
+                        had_sr_matches = any(rc.primary_role in _SR_ROLES for rc in recent_champions)
                     else:
                         recent_champions, inferred_role, total_games, recent_wr = (
                             self._build_recent_from_season_stats(
@@ -535,6 +611,94 @@ class RiotApiClient:
                                 preferred_role,
                             )
                         )
+                        had_sr_matches = any(rc.primary_role in _SR_ROLES for rc in recent_champions)
+
+                    by_cid: dict[int, RecentChampionPerf] = {
+                        rc.champion_id: rc for rc in recent_champions
+                    }
+                    # 1. Merge ranked season_stats (higher sample count wins; ranked SR beats ARAM-only match role)
+                    if season_stats_ranked:
+                        for row in season_stats:
+                            parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=False)
+                            if parsed is None:
+                                continue
+                            sr_entry, has_explicit_sr_role = parsed
+                            cid = sr_entry.champion_id
+                            existing = by_cid.get(cid)
+                            if existing is None:
+                                by_cid[cid] = sr_entry
+                            elif existing.primary_role == "ARAM":
+                                by_cid[cid] = sr_entry
+                            elif sr_entry.games > existing.games:
+                                kept_role = (
+                                    sr_entry.primary_role
+                                    if has_explicit_sr_role
+                                    else existing.primary_role
+                                )
+                                by_cid[cid] = sr_entry.model_copy(
+                                    update={
+                                        "primary_role": kept_role,
+                                        "recent_streak": existing.recent_streak or sr_entry.recent_streak,
+                                    }
+                                )
+
+                    # 2. Merge recent_champion_stats (preserving SR role & higher sample count)
+                    for row in recent_champ_stats:
+                        parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=False)
+                        if parsed is None:
+                            continue
+                        rec_entry, has_explicit_sr_role = parsed
+                        cid = rec_entry.champion_id
+                        existing = by_cid.get(cid)
+                        if existing is None:
+                            by_cid[cid] = rec_entry
+                        elif existing.primary_role in _SR_ROLES:
+                            if rec_entry.primary_role in _SR_ROLES and rec_entry.games > existing.games:
+                                kept_role = (
+                                    rec_entry.primary_role
+                                    if has_explicit_sr_role
+                                    else existing.primary_role
+                                )
+                                by_cid[cid] = rec_entry.model_copy(
+                                    update={
+                                        "primary_role": kept_role,
+                                        "recent_streak": existing.recent_streak or rec_entry.recent_streak,
+                                    }
+                                )
+                        elif rec_entry.primary_role in _SR_ROLES or rec_entry.games > existing.games:
+                            by_cid[cid] = rec_entry
+
+                    if not had_sr_matches and season_stats_ranked:
+                        sr_only = sorted(
+                            (rc for rc in by_cid.values() if rc.primary_role in _SR_ROLES),
+                            key=lambda c: (c.games, c.win_rate),
+                            reverse=True,
+                        )
+                        if sr_only:
+                            inferred_role = sr_only[0].primary_role
+
+                    # 3. Merge unranked/all-mode stats strictly as supplemental ARAM/Mayhem experience
+                    #    (primary_role="ARAM" — never enters SR comfort_pool, role_counts, or playstyle).
+                    all_mode_source = all_mode_stats or (season_stats if not season_stats_ranked else [])
+                    for row in all_mode_source:
+                        parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=True)
+                        if parsed is None:
+                            continue
+                        aram_entry, _ = parsed
+                        cid = aram_entry.champion_id
+                        existing = by_cid.get(cid)
+                        if existing is None:
+                            by_cid[cid] = aram_entry
+                        elif existing.primary_role == "ARAM" and aram_entry.games > existing.games:
+                            by_cid[cid] = aram_entry.model_copy(
+                                update={"recent_streak": existing.recent_streak or aram_entry.recent_streak}
+                            )
+
+                    recent_champions = sorted(
+                        by_cid.values(),
+                        key=lambda c: (c.games, c.win_rate),
+                        reverse=True,
+                    )
 
                     comfort_pool: list[str] = []
                     for rc in recent_champions:
@@ -613,12 +777,20 @@ class RiotApiClient:
         canon_tag_line = str(account.get("tagLine") or tag_line).strip() or tag_line
         canon_riot_id = f"{canon_game_name}#{canon_tag_line}"
 
-        # 2. CHAMPION-MASTERY-V4: Top 40 masteries by PUUID (single call, captures off-role/secondary mains)
-        raw_masteries = await self._get(
-            platform_host,
-            f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
-            params={"count": 40},
-        )
+        # 2. CHAMPION-MASTERY-V4: Full mastery list by PUUID (single call, covers all ~170 champions for ARAM/Mayhem)
+        raw_masteries: Any = []
+        try:
+            raw_masteries = await self._get(
+                platform_host,
+                f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Champion mastery fetch failed for %s; continuing with empty masteries: %s",
+                canon_riot_id,
+                exc,
+            )
+            raw_masteries = []
         masteries: list[ChampionMasterySummary] = []
         for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
             if not isinstance(entry, dict):

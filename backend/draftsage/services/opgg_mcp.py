@@ -1334,12 +1334,11 @@ def parse_opgg_counters_page(
         abs_delta = adj_wr - 50.0
         rel_delta = adj_wr - base_wr
 
-        # Classify from queried champion's perspective:
-        # - weak_against: opponent beats this champion (abs_delta <= -0.5 OR rel_delta <= -1.2)
-        # - strong_against: this champion beats opponent (abs_delta >= 0.5 OR rel_delta >= 1.2)
-        if abs_delta <= -0.5 or rel_delta <= -1.2:
-            # Effective counter strength blends absolute win-rate deficit + baseline shift
-            eff_delta = min(abs_delta, rel_delta * 0.85) if abs_delta < 0 else rel_delta * 0.75
+        # Classify strictly by absolute 50% win-rate polarity so a matchup with
+        # WR > 50% never enters weak_against and WR < 50% never enters strong_against.
+        # Use rel_delta only to refine eff_delta magnitude without flipping sign.
+        if abs_delta <= -0.5:
+            eff_delta = min(abs_delta, rel_delta * 0.85) if rel_delta < 0 else abs_delta
             weak.append(
                 MatchupEdge(
                     opponent=opp_name,
@@ -1348,8 +1347,8 @@ def parse_opgg_counters_page(
                     games=play,
                 )
             )
-        elif abs_delta >= 0.5 or rel_delta >= 1.2:
-            eff_delta = max(abs_delta, rel_delta * 0.85) if abs_delta > 0 else rel_delta * 0.75
+        elif abs_delta >= 0.5:
+            eff_delta = max(abs_delta, rel_delta * 0.85) if rel_delta > 0 else abs_delta
             strong.append(
                 MatchupEdge(
                     opponent=opp_name,
@@ -1758,7 +1757,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.16"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.17"},
                 },
             )
 
@@ -1812,7 +1811,7 @@ class OpggMcpClient:
             "lang": "en_US",
             "position": "all",
             "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-            "client_app": "DraftSage/0.5.16",
+            "client_app": "DraftSage/0.5.17",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1903,7 +1902,7 @@ class OpggMcpClient:
                     "desired_output_fields": [
                         f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                     ],
-                    "client_app": "DraftSage/0.5.16",
+                    "client_app": "DraftSage/0.5.17",
                 }
                 if self.tier and self.tier != "all":
                     single_args["tier"] = self.tier
@@ -2202,7 +2201,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.16",
+            "client_app": "DraftSage/0.5.17",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2223,9 +2222,22 @@ class OpggMcpClient:
         except Exception as exc:
             logger.debug("OP.GG champion analysis fallback for %s: %s", champion_name, exc)
 
+        has_full_live_counters = (len(full_strong) + len(full_weak)) >= 8
         if mcp_raw is not None or full_strong or full_weak:
             if mcp_raw is not None:
-                merged = self._parse_champion_analysis(champion_name, norm_role, mcp_raw, base)
+                lane_wrs_by_role = {
+                    opgg_lane: self._lookup_lane_win_rates(_OPGG_POS_TO_ROLE[opgg_lane])
+                    for opgg_lane in synergy_lanes
+                    if opgg_lane in _OPGG_POS_TO_ROLE
+                }
+                merged = self._parse_champion_analysis(
+                    champion_name,
+                    norm_role,
+                    mcp_raw,
+                    base,
+                    allow_counter_fallback=not has_full_live_counters,
+                    lane_wrs_by_role=lane_wrs_by_role,
+                )
             else:
                 merged = (
                     base.model_copy(deep=True)
@@ -2241,22 +2253,24 @@ class OpggMcpClient:
                     )
                 )
 
-            # Merge full 35–60+ OP.GG matchup table FIRST (exact high-volume data), then MCP, then curated fallback
+            # Merge full 35–60+ OP.GG matchup table FIRST (exact high-volume data), then MCP,
+            # and fall back to _OFFLINE_META only when live counter data is unavailable/sparse.
             strong_by_opp: dict[str, MatchupEdge] = {}
             weak_by_opp: dict[str, MatchupEdge] = {}
             for edge in full_strong:
                 strong_by_opp[edge.opponent.lower()] = edge
             for edge in full_weak:
                 weak_by_opp[edge.opponent.lower()] = edge
-            for edge in merged.strong_against:
-                low = edge.opponent.lower()
-                if low not in strong_by_opp and low not in weak_by_opp:
-                    strong_by_opp[low] = edge
-            for edge in merged.weak_against:
-                low = edge.opponent.lower()
-                if low not in weak_by_opp and low not in strong_by_opp:
-                    weak_by_opp[low] = edge
-            if base is not None:
+            if mcp_raw is not None:
+                for edge in merged.strong_against:
+                    low = edge.opponent.lower()
+                    if low not in strong_by_opp and low not in weak_by_opp:
+                        strong_by_opp[low] = edge
+                for edge in merged.weak_against:
+                    low = edge.opponent.lower()
+                    if low not in weak_by_opp and low not in strong_by_opp:
+                        weak_by_opp[low] = edge
+            if base is not None and not has_full_live_counters:
                 for edge in base.strong_against:
                     low = edge.opponent.lower()
                     if low not in strong_by_opp and low not in weak_by_opp:
@@ -2373,7 +2387,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.16",
+                        "client_app": "DraftSage/0.5.17",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2545,7 +2559,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.16",
+                        "client_app": "DraftSage/0.5.17",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2683,7 +2697,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.16",
+                        "client_app": "DraftSage/0.5.17",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2910,7 +2924,7 @@ class OpggMcpClient:
                 "region": region,
                 "lang": "en_US",
                 "desired_output_fields": profile_fields,
-                "client_app": "DraftSage/0.5.16",
+                "client_app": "DraftSage/0.5.17",
             },
         )
         matches_task = self.call_tool(
@@ -2922,7 +2936,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "limit": clamped_limit,
                 "desired_output_fields": match_fields,
-                "client_app": "DraftSage/0.5.16",
+                "client_app": "DraftSage/0.5.17",
             },
         )
 
@@ -2936,22 +2950,30 @@ class OpggMcpClient:
         puuid = ""
         season_stats: list[dict[str, Any]] = []
         season_stats_ranked = False
+        recent_champion_stats: list[dict[str, Any]] = []
+        all_mode_stats: list[dict[str, Any]] = []
         if isinstance(profile_res, dict):
             summ = (profile_res.get("data") or {}).get("summoner")
             if isinstance(summ, dict):
                 puuid = str(summ.get("puuid") or "").strip()
+                mc = summ.get("most_champions")
+                raw_most = mc.get("champion_stats") if isinstance(mc, dict) else None
+                if isinstance(raw_most, list):
+                    all_mode_stats = [row for row in raw_most if isinstance(row, dict)]
+                raw_recent = summ.get("recent_champion_stats")
+                if isinstance(raw_recent, dict):
+                    raw_recent = raw_recent.get("champion_stats") or raw_recent.get("my_champion_stats")
+                if isinstance(raw_recent, list):
+                    recent_champion_stats = [row for row in raw_recent if isinstance(row, dict)]
                 rmc = summ.get("ranked_most_champions")
                 raw_ranked = rmc.get("my_champion_stats") if isinstance(rmc, dict) else None
                 if isinstance(raw_ranked, list):
                     season_stats = [row for row in raw_ranked if isinstance(row, dict)]
                     if season_stats:
                         season_stats_ranked = True
-                if not season_stats:
-                    mc = summ.get("most_champions")
-                    raw_most = mc.get("champion_stats") if isinstance(mc, dict) else None
-                    if isinstance(raw_most, list):
-                        season_stats = [row for row in raw_most if isinstance(row, dict)]
-                        season_stats_ranked = False
+                if not season_stats and all_mode_stats:
+                    season_stats = list(all_mode_stats)
+                    season_stats_ranked = False
         elif isinstance(profile_res, Exception):
             logger.debug("OP.GG summoner profile fetch failed (%s): %s", region, profile_res)
 
@@ -2969,12 +2991,14 @@ class OpggMcpClient:
         elif isinstance(matches_res, Exception):
             logger.debug("OP.GG summoner matches fetch failed (%s): %s", region, matches_res)
 
-        if not season_stats and not matches:
+        if not season_stats and not recent_champion_stats and not all_mode_stats and not matches:
             return None
         return {
             "puuid": puuid,
             "season_stats": season_stats,
             "season_stats_ranked": season_stats_ranked,
+            "recent_champion_stats": recent_champion_stats,
+            "all_mode_stats": all_mode_stats,
             "matches": matches,
         }
 
@@ -2984,6 +3008,9 @@ class OpggMcpClient:
         role: str,
         data: dict[str, Any],
         fallback: ChampionMetaStats | None,
+        *,
+        allow_counter_fallback: bool = True,
+        lane_wrs_by_role: dict[str, dict[str, float]] | None = None,
     ) -> ChampionMetaStats:
         raw_summary = data.get("summary") if isinstance(data, dict) else None
         summary_root = raw_summary if isinstance(raw_summary, dict) else {}
@@ -3122,30 +3149,45 @@ class OpggMcpClient:
                 seen_weak.add(opp_low)
                 weak.append(edge)
 
-        if not strong and fallback:
-            strong = list(fallback.strong_against)
-        if not weak and fallback:
-            weak = list(fallback.weak_against)
+        if allow_counter_fallback:
+            if not strong and fallback:
+                strong = list(fallback.strong_against)
+            if not weak and fallback:
+                weak = list(fallback.weak_against)
+
+        norm_lane_wrs: dict[str, dict[str, float]] = {}
+        if lane_wrs_by_role:
+            for lk, lmap in lane_wrs_by_role.items():
+                if not isinstance(lmap, dict):
+                    continue
+                ok = _ROLE_TO_OPGG_POS.get(str(lk).upper(), str(lk).strip().lower())
+                norm_lane_wrs[ok] = {str(k).lower(): float(v) for k, v in lmap.items()}
 
         synergies: list[SynergyEdge] = []
         raw_syn = data.get("synergies")
-        syn_rows: list[dict[str, Any]] = []
+        syn_rows: list[tuple[str, dict[str, Any]]] = []
         if isinstance(raw_syn, dict):
-            for lane_list in raw_syn.values():
+            for lane_key, lane_list in raw_syn.items():
                 if isinstance(lane_list, list):
-                    syn_rows.extend(r for r in lane_list if isinstance(r, dict))
+                    norm_lane = _ROLE_TO_OPGG_POS.get(str(lane_key).upper(), str(lane_key).strip().lower())
+                    syn_rows.extend((norm_lane, r) for r in lane_list if isinstance(r, dict))
         elif isinstance(raw_syn, list):
-            syn_rows.extend(r for r in raw_syn if isinstance(r, dict))
+            for r in raw_syn:
+                if isinstance(r, dict):
+                    raw_pos = str(r.get("synergy_position") or "").strip()
+                    norm_lane = _ROLE_TO_OPGG_POS.get(raw_pos.upper(), raw_pos.lower()) if raw_pos else ""
+                    syn_rows.append((norm_lane, r))
 
         seen_ally: set[str] = set()
-        for entry in syn_rows:
+        for lane_key, entry in syn_rows:
             ally = entry.get("synergy_champion_name") or entry.get("champion_name")
             if not ally:
                 continue
             ally_str = str(ally)
-            if ally_str.lower() in seen_ally or ally_str.lower() == champion_name.lower():
+            ally_low = ally_str.lower()
+            if ally_low in seen_ally or ally_low == champion_name.lower():
                 continue
-            seen_ally.add(ally_str.lower())
+            seen_ally.add(ally_low)
             play = _opt_int(entry.get("play"), 0)
             win = entry.get("win")
             win_val = _opt_float(win, -1.0)
@@ -3153,12 +3195,22 @@ class OpggMcpClient:
                 s_wr = (win_val / float(play)) * 100.0
             else:
                 s_wr = _parse_pct(entry.get("win_rate"), 50.0)
+            wr_b: float | None = None
+            if norm_lane_wrs:
+                if lane_key and lane_key in norm_lane_wrs:
+                    wr_b = norm_lane_wrs[lane_key].get(ally_low)
+                elif not lane_key:
+                    for lw_map in norm_lane_wrs.values():
+                        if ally_low in lw_map:
+                            wr_b = lw_map[ally_low]
+                            break
+            expected_wr = (wr + wr_b - 50.0) if (has_baseline and wr_b is not None) else 50.0
             s_shrink = (float(play) / (float(play) + 200.0)) if play > 0 else 1.0
             synergies.append(
                 SynergyEdge(
                     ally=ally_str,
                     win_rate=round(s_wr, 1),
-                    synergy_delta=round((s_wr - 50.0) * s_shrink, 1),
+                    synergy_delta=round((s_wr - expected_wr) * s_shrink, 1),
                 )
             )
 

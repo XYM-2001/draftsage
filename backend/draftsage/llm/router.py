@@ -30,10 +30,56 @@ from draftsage.llm.providers.gemini_api import GeminiApiProvider
 from draftsage.llm.providers.heuristic import StatisticalFallbackProvider
 from draftsage.llm.providers.openai_compat import OpenAICompatibleProvider
 from draftsage.llm.schemas import FailoverEvent, ProviderHealth, TokenUsage
+from draftsage.services.cache import pt_day_month_keys, seconds_until_pt_midnight
 
 logger = logging.getLogger(__name__)
 
 FailoverCallback = Callable[[FailoverEvent], Awaitable[None]]
+
+
+def _estimate_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    thinking_tokens: int,
+) -> float:
+    """Estimate call cost in USD using current per-1M token pricing."""
+    low = (model or "").strip().lower()
+    in_tok = max(0, int(input_tokens or 0))
+    out_total = max(0, int(output_tokens or 0)) + max(0, int(thinking_tokens or 0))
+    if "flash-lite" in low or "3.5-flash-lite" in low:
+        in_rate, out_rate = 0.30, 2.50
+    elif "gemini-4-neon" in low or "gemini-4-carbon" in low:
+        in_rate, out_rate = 2.50, 15.00
+    elif "gemini-helium" in low or "gemini-4-helium" in low or "gemini-4-hydrogen" in low:
+        in_rate, out_rate = 1.50, 7.50
+    else:
+        in_rate, out_rate = 1.50, 7.50
+    return round((in_tok * in_rate + out_total * out_rate) / 1_000_000.0, 6)
+
+
+def _quota_cooldown_seconds(message: str) -> int:
+    """Differentiate short RPM rate limits (60s) from daily RPD / quota exhaustion cooldowns."""
+    low = (message or "").lower()
+    if any(tok in low for tok in ("per day", "per_day", "rpd", "daily", "requestsperday")):
+        return max(60, min(86400, seconds_until_pt_midnight()))
+    if any(tok in low for tok in ("monthly", "insufficient_quota", "credit", "budget")):
+        return 900
+    if any(
+        tok in low
+        for tok in (
+            "per minute",
+            "per_minute",
+            "rpm",
+            "requestsperminute",
+            "rate limit",
+            "ratelimit",
+            "too many requests",
+            "429",
+        )
+    ):
+        return 60
+    return 900
 
 
 class LLMRouter:
@@ -47,6 +93,7 @@ class LLMRouter:
         cache_ttl_seconds: float = 600.0,
         cache_max_entries: int = 64,
         enable_response_cache: bool = False,
+        cache: Any | None = None,
     ) -> None:
         self.config = config
         self.secrets = secrets
@@ -54,11 +101,15 @@ class LLMRouter:
         self._cache_ttl_seconds = cache_ttl_seconds
         self._cache_max_entries = cache_max_entries
         self.enable_response_cache = enable_response_cache
+        self.cache = cache
 
         self._session_tokens: dict[str, int] = {}
         self._session_tokens_saved: dict[str, int] = {}
         self._cache_hits: dict[str, int] = {}
         self._requests_served: dict[str, int] = {}
+        self._daily_usage_mem: dict[tuple[str, str], dict[str, Any]] = {}
+        self._monthly_usage_mem: dict[tuple[str, str], dict[str, Any]] = {}
+        self._emitted_budget_events: set[tuple[str, str, str]] = set()
         self._exhausted_until: dict[str, float] = {}
         self._exhausted_reason: dict[str, str] = {}
         self._unavailable_until: dict[str, float] = {}
@@ -134,14 +185,116 @@ class LLMRouter:
             self._unavailable_until.pop(provider_id, None)
             self._unavailable_reason.pop(provider_id, None)
             self._session_tokens[provider_id] = 0
+            self._emitted_budget_events = {
+                k for k in self._emitted_budget_events if k[0] != provider_id
+            }
         else:
             self._exhausted_until.clear()
             self._exhausted_reason.clear()
             self._unavailable_until.clear()
             self._unavailable_reason.clear()
             self._session_tokens.clear()
+            self._emitted_budget_events.clear()
             self.config.llm.simulate_antigravity_exhausted = False
         self._response_cache.clear()
+
+    def _record_usage(self, provider_id: str, model: str, usage: TokenUsage) -> None:
+        """Record remote call tokens and estimated USD into memory and persistent SQLite."""
+        in_tok = max(0, int(usage.input_tokens or 0))
+        out_tok = max(0, int(usage.output_tokens or 0))
+        think_tok = max(0, int(usage.thinking_tokens or 0))
+        tot_tok = max(0, int(usage.total_tokens or 0))
+        if tot_tok == 0:
+            tot_tok = in_tok + out_tok + think_tok
+        self._session_tokens[provider_id] = self._session_tokens.get(provider_id, 0) + tot_tok
+        if provider_id == "statistical_fallback":
+            return
+        est_usd = _estimate_usd(model, in_tok, out_tok, think_tok)
+        day_key, month_key = pt_day_month_keys()
+        day_bucket = self._daily_usage_mem.setdefault(
+            (day_key, provider_id), {"requests": 0, "tokens": 0, "usd": 0.0}
+        )
+        day_bucket["requests"] += 1
+        day_bucket["tokens"] += tot_tok
+        day_bucket["usd"] = round(float(day_bucket["usd"]) + est_usd, 6)
+        month_bucket = self._monthly_usage_mem.setdefault(
+            (month_key, provider_id), {"requests": 0, "tokens": 0, "usd": 0.0}
+        )
+        month_bucket["requests"] += 1
+        month_bucket["tokens"] += tot_tok
+        month_bucket["usd"] = round(float(month_bucket["usd"]) + est_usd, 6)
+
+        recorder = getattr(self.cache, "record_llm_usage", None) if self.cache is not None else None
+        if callable(recorder):
+            try:
+                recorder(
+                    provider_id,
+                    model,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    thinking_tokens=think_tok,
+                    total_tokens=tot_tok,
+                    estimated_usd=est_usd,
+                )
+            except Exception as exc:
+                logger.debug("Failed to persist LLM usage for %s: %s", provider_id, exc)
+
+    def _get_usage_summary(self, provider_id: str) -> dict[str, Any]:
+        """Return PT daily and monthly usage summary from SQLite (or in-memory mirror)."""
+        getter = getattr(self.cache, "get_llm_usage_summary", None) if self.cache is not None else None
+        if callable(getter):
+            try:
+                summary = getter(provider_id)
+                if isinstance(summary, dict):
+                    return summary
+            except Exception:
+                pass
+        day_key, month_key = pt_day_month_keys()
+        day_bucket = self._daily_usage_mem.get((day_key, provider_id), {})
+        month_bucket = self._monthly_usage_mem.get((month_key, provider_id), {})
+        return {
+            "day_key": day_key,
+            "month_key": month_key,
+            "daily_requests": int(day_bucket.get("requests", 0)),
+            "daily_tokens": int(day_bucket.get("tokens", 0)),
+            "daily_usd": round(float(day_bucket.get("usd", 0.0)), 6),
+            "monthly_requests": int(month_bucket.get("requests", 0)),
+            "monthly_tokens": int(month_bucket.get("tokens", 0)),
+            "monthly_usd": round(float(month_bucket.get("usd", 0.0)), 6),
+        }
+
+    def _budget_block_reason(self, provider_id: str) -> str:
+        """Return non-empty reason if any persistent hard cap or session soft budget is reached."""
+        if provider_id == "statistical_fallback":
+            return ""
+        pcfg = self.config.llm.providers.get(provider_id)
+        if not pcfg:
+            return ""
+        has_hard_cap = (
+            pcfg.daily_request_cap > 0
+            or pcfg.daily_token_cap > 0
+            or pcfg.monthly_request_cap > 0
+            or pcfg.monthly_token_cap > 0
+            or pcfg.monthly_usd_cap > 0
+        )
+        if has_hard_cap:
+            summary = self._get_usage_summary(provider_id)
+            if pcfg.daily_request_cap > 0 and summary["daily_requests"] >= pcfg.daily_request_cap:
+                return f"Daily request cap reached ({summary['daily_requests']:,}/{pcfg.daily_request_cap:,} req today)."
+            if pcfg.daily_token_cap > 0 and summary["daily_tokens"] >= pcfg.daily_token_cap:
+                return f"Daily token cap reached ({summary['daily_tokens']:,}/{pcfg.daily_token_cap:,} tokens today)."
+            if pcfg.monthly_request_cap > 0 and summary["monthly_requests"] >= pcfg.monthly_request_cap:
+                return f"Monthly request cap reached ({summary['monthly_requests']:,}/{pcfg.monthly_request_cap:,} req this month)."
+            if pcfg.monthly_token_cap > 0 and summary["monthly_tokens"] >= pcfg.monthly_token_cap:
+                return f"Monthly token cap reached ({summary['monthly_tokens']:,}/{pcfg.monthly_token_cap:,} tokens this month)."
+            if pcfg.monthly_usd_cap > 0 and summary["monthly_usd"] >= pcfg.monthly_usd_cap:
+                return f"Monthly budget cap reached (${summary['monthly_usd']:.2f}/${pcfg.monthly_usd_cap:.2f})."
+        if self._is_soft_budget_exceeded(provider_id):
+            return (
+                f"Soft token budget reached "
+                f"({self._session_tokens.get(provider_id, 0):,}/{pcfg.soft_token_budget:,} tokens)."
+            )
+        return ""
 
     def _is_soft_budget_exceeded(self, provider_id: str) -> bool:
         pcfg = self.config.llm.providers.get(provider_id)
@@ -236,6 +389,9 @@ class LLMRouter:
             cache_hits = self._cache_hits.get(pid, 0)
             served = self._requests_served.get(pid, 0)
             cooldown = max(0, int(self._exhausted_until.get(pid, 0.0) - now))
+            usage_summary = self._get_usage_summary(pid) if pid != "statistical_fallback" else None
+            budget_reason = self._budget_block_reason(pid)
+            relay_configured = bool(pid == "gemini_api" and (pcfg.base_url or "").strip())
 
             if not pcfg.enabled:
                 status = "disabled"
@@ -243,9 +399,9 @@ class LLMRouter:
             elif pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
                 status = "exhausted"
                 reason = "Simulated Antigravity quota exhaustion (testing auto-failover to Gemini API)."
-            elif self._is_soft_budget_exceeded(pid):
+            elif budget_reason:
                 status = "exhausted"
-                reason = f"Soft token budget reached ({tokens_used:,}/{pcfg.soft_token_budget:,} tokens)."
+                reason = budget_reason
             elif cooldown > 0:
                 status = "exhausted"
                 reason = self._exhausted_reason.get(pid, "Quota exhausted (cooldown active).")
@@ -279,6 +435,14 @@ class LLMRouter:
                     requests_served=served,
                     cooldown_remaining_seconds=cooldown,
                     quota_note=provider.quota_note,
+                    daily_requests_used=int(usage_summary["daily_requests"]) if usage_summary else 0,
+                    daily_tokens_used=int(usage_summary["daily_tokens"]) if usage_summary else 0,
+                    monthly_tokens_used=int(usage_summary["monthly_tokens"]) if usage_summary else 0,
+                    monthly_usd_used=float(usage_summary["monthly_usd"]) if usage_summary else 0.0,
+                    daily_request_cap=int(pcfg.daily_request_cap),
+                    monthly_usd_cap=float(pcfg.monthly_usd_cap),
+                    budget_blocked_reason=budget_reason,
+                    relay_configured=relay_configured,
                 )
             )
         return statuses
@@ -303,7 +467,7 @@ class LLMRouter:
             if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
                 continue
             if (
-                self._is_soft_budget_exceeded(pid)
+                self._budget_block_reason(pid)
                 or self._is_in_cooldown(pid)
                 or self._is_temporarily_unavailable(pid)
             ):
@@ -311,6 +475,37 @@ class LLMRouter:
             pcfg = self.config.llm.providers.get(pid)
             return pid, (pcfg.model if pcfg else "")
         return None
+
+    def _provider_has_credentials(self, pid: str, provider: LLMProvider) -> bool:
+        """Return True if a remote provider has required API key, relay URL, or CLI binary."""
+        if pid == "gemini_api":
+            if not isinstance(provider, GeminiApiProvider):
+                return True
+            pcfg = self.config.llm.providers.get(pid)
+            base_url = (pcfg.base_url if pcfg else "").strip()
+            return self.secrets.has_key("GEMINI_API_KEY") or bool(base_url)
+        if pid == "antigravity_sdk":
+            if not isinstance(provider, AntigravitySdkProvider):
+                return True
+            return self.secrets.has_key("GEMINI_API_KEY")
+        if pid == "openai_compatible":
+            pcfg = self.config.llm.providers.get(pid)
+            base_url = (pcfg.base_url if pcfg else "").strip()
+            if not base_url:
+                return False
+            low_url = base_url.lower()
+            is_local = "localhost" in low_url or "127.0.0.1" in low_url
+            if not is_local:
+                is_local_fn = getattr(provider, "_is_local_endpoint", None)
+                if callable(is_local_fn):
+                    is_local = bool(is_local_fn())
+            return is_local or self.secrets.has_key("OPENAI_API_KEY")
+        if pid == "antigravity_cli":
+            bin_fn = getattr(provider, "_binary_path", None)
+            if callable(bin_fn) and not bin_fn():
+                return False
+            return True
+        return True
 
     def _has_backup_remote_provider(self, ordered: list[str], after_idx: int) -> bool:
         """Return True if a later remote provider is eligible and has required credentials/binary."""
@@ -320,7 +515,7 @@ class LLMRouter:
             if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
                 continue
             if (
-                self._is_soft_budget_exceeded(pid)
+                self._budget_block_reason(pid)
                 or self._is_in_cooldown(pid)
                 or self._is_temporarily_unavailable(pid)
             ):
@@ -328,31 +523,13 @@ class LLMRouter:
             provider = self._providers.get(pid)
             if provider is None:
                 continue
-            if pid in {"gemini_api", "antigravity_sdk"}:
-                if not self.secrets.has_key("GEMINI_API_KEY"):
-                    continue
+            if self._provider_has_credentials(pid, provider):
                 return True
-            if pid == "openai_compatible":
-                pcfg = self.config.llm.providers.get(pid)
-                base_url = (pcfg.base_url if pcfg else "").strip()
-                if not base_url:
-                    continue
-                low_url = base_url.lower()
-                is_local = "localhost" in low_url or "127.0.0.1" in low_url
-                if not is_local:
-                    is_local_fn = getattr(provider, "_is_local_endpoint", None)
-                    if callable(is_local_fn):
-                        is_local = bool(is_local_fn())
-                if is_local or self.secrets.has_key("OPENAI_API_KEY"):
-                    return True
-                continue
-            if pid == "antigravity_cli":
-                bin_fn = getattr(provider, "_binary_path", None)
-                if callable(bin_fn) and not bin_fn():
-                    continue
-                return True
-            return True
         return False
+
+    def has_eligible_remote_provider(self) -> bool:
+        """Return True if at least one remote provider is enabled, credentialed, and within budget/cooldown."""
+        return self._has_backup_remote_provider(self._ordered_enabled_providers(), -1)
 
     async def route_recommendation(
         self,
@@ -463,24 +640,24 @@ class LLMRouter:
                         await self.on_failover(evt)
                     continue
 
-                # Proactive soft token budget check
-                if self._is_soft_budget_exceeded(pid):
-                    pcfg = self.config.llm.providers[pid]
-                    detail = (
-                        f"{provider.display_name} reached configured soft token budget "
-                        f"({self._session_tokens.get(pid, 0):,}/{pcfg.soft_token_budget:,}). "
-                        f"Auto-switching to {next_pid}."
-                    )
-                    evt = FailoverEvent(
-                        from_provider=pid,
-                        to_provider=next_pid,
-                        reason="soft_budget_exceeded",
-                        detail=detail,
-                    )
-                    failover_events.append(evt)
-                    self._record_failover(evt)
-                    if self.on_failover:
-                        await self.on_failover(evt)
+                # Proactive persistent hard cap / session soft token budget check
+                budget_reason = self._budget_block_reason(pid)
+                if budget_reason:
+                    day_key, _ = pt_day_month_keys()
+                    dedup_key = (pid, day_key, "soft_budget_exceeded")
+                    if dedup_key not in self._emitted_budget_events:
+                        self._emitted_budget_events.add(dedup_key)
+                        detail = f"{provider.display_name}: {budget_reason} Auto-switching to {next_pid}."
+                        evt = FailoverEvent(
+                            from_provider=pid,
+                            to_provider=next_pid,
+                            reason="soft_budget_exceeded",
+                            detail=detail,
+                        )
+                        failover_events.append(evt)
+                        self._record_failover(evt)
+                        if self.on_failover:
+                            await self.on_failover(evt)
                     continue
 
                 # Cooldown check from earlier quota exhaustion
@@ -532,9 +709,7 @@ class LLMRouter:
                     )
                     self._active_provider_id = pid
                     self._requests_served[pid] = self._requests_served.get(pid, 0) + 1
-                    self._session_tokens[pid] = (
-                        self._session_tokens.get(pid, 0) + result.usage.total_tokens
-                    )
+                    self._record_usage(pid, result.model_used, result.usage)
                     if effective_cache and pid != "statistical_fallback" and user_prompt:
                         pcfg = self.config.llm.providers.get(pid)
                         actual_key = self._make_cache_key(
@@ -547,8 +722,15 @@ class LLMRouter:
                     return result, failover_events
 
                 except QuotaExhaustedError as exc:
-                    logger.warning("Provider %s quota exhausted: %s. Failing over to %s.", pid, exc, next_pid)
-                    self._mark_exhausted(pid, str(exc), cooldown_seconds=900)
+                    cooldown = _quota_cooldown_seconds(str(exc))
+                    logger.warning(
+                        "Provider %s quota exhausted (%ss cooldown): %s. Failing over to %s.",
+                        pid,
+                        cooldown,
+                        exc,
+                        next_pid,
+                    )
+                    self._mark_exhausted(pid, str(exc), cooldown_seconds=cooldown)
                     evt = FailoverEvent(
                         from_provider=pid,
                         to_provider=next_pid,
@@ -626,8 +808,9 @@ class LLMRouter:
             if pid in {"antigravity_cli", "antigravity_sdk"} and self.config.llm.simulate_antigravity_exhausted:
                 last_err = f"{pid}: simulated quota exhaustion."
                 continue
-            if self._is_soft_budget_exceeded(pid):
-                last_err = f"{pid}: soft token budget exceeded."
+            budget_reason = self._budget_block_reason(pid)
+            if budget_reason:
+                last_err = f"{pid}: {budget_reason}"
                 continue
             if self._is_in_cooldown(pid):
                 last_err = self._exhausted_reason.get(pid, f"{pid}: quota cooldown.")
@@ -647,13 +830,12 @@ class LLMRouter:
                     json_schema=json_schema,
                 )
                 self._requests_served[used_pid] = self._requests_served.get(used_pid, 0) + 1
-                self._session_tokens[used_pid] = (
-                    self._session_tokens.get(used_pid, 0) + usage.total_tokens
-                )
+                self._record_usage(used_pid, model_used, usage)
                 return (data, used_pid, model_used, usage)
             except QuotaExhaustedError as exc:
-                logger.warning("Structured JSON provider %s quota exhausted: %s", pid, exc)
-                self._mark_exhausted(pid, str(exc), cooldown_seconds=900)
+                cooldown = _quota_cooldown_seconds(str(exc))
+                logger.warning("Structured JSON provider %s quota exhausted (%ss cooldown): %s", pid, cooldown, exc)
+                self._mark_exhausted(pid, str(exc), cooldown_seconds=cooldown)
                 last_err = str(exc)
             except ProviderUnavailableError as exc:
                 msg = str(exc)

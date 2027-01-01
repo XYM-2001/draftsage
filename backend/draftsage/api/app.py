@@ -32,6 +32,7 @@ from draftsage.agent.draft_agent import DraftAdvisorAgent
 from draftsage.compliance.audit import run_compliance_audit
 from draftsage.compliance.policy import RIOT_LEGAL_DISCLAIMER
 from draftsage.config import (
+    ALLOWED_SECRET_KEYS,
     AppConfig,
     SecretStore,
     account_region_for_platform,
@@ -260,6 +261,7 @@ class AppStateContainer:
             secrets=self.secrets,
             on_failover=self._handle_failover,
             enable_response_cache=True,
+            cache=self.cache,
         )
         self.agent = DraftAdvisorAgent(self.ddragon, self.opgg, self.router)
         self.simulator = DraftSimulator(self.ddragon)
@@ -575,7 +577,7 @@ class AppStateContainer:
         playstyle = getattr(profile, "playstyle", None)
         if playstyle is None or playstyle.sample_games < 10:
             return
-        if not self.agent.has_remote_llm_enabled():
+        if not self.router.has_eligible_remote_provider():
             return
         if not profile.game_name or not profile.tag_line:
             return
@@ -664,9 +666,16 @@ class AppStateContainer:
         """Silently warm OP.GG counters/synergies for revealed picks & bans while waiting for your turn."""
         if draft.game_mode != "draft":
             return
+        self_slot = next((s for s in draft.my_team if s.is_self), None)
+        self_intent = (
+            (self_slot.intent_champion_id, (self_slot.intent_champion_name or "").strip().lower())
+            if self_slot and not self_slot.locked_in
+            else (0, "")
+        )
         prewarm_sig = json.dumps(
             {
                 "role": draft.local_role,
+                "self_intent_champion": self_intent,
                 "their_picks": sorted(
                     (s.cell_id, s.champion_id, s.banned_champion_id)
                     for s in draft.their_team
@@ -1486,7 +1495,7 @@ class AppStateContainer:
             or draft.game_mode != "draft"
             or draft.time_left_ms <= 0
             or not self.config.notifications.auto_push_on_turn
-            or not self.agent.has_remote_llm_enabled()
+            or not self.router.has_eligible_remote_provider()
         ):
             return
         session_key = f"{draft.local_cell_id}:{draft.local_role}:{draft.my_side}"
@@ -1646,7 +1655,7 @@ class AppStateContainer:
             gen = self._rec_generation
             draft = self.current_draft.model_copy(deep=True)
             profile = await self._ensure_profile()
-            will_run_llm = bool(run_llm and self.agent.has_remote_llm_enabled())
+            will_run_llm = bool(run_llm and self.router.has_eligible_remote_provider())
 
             instant_rec, precomputed_prep, precomputed_scored = await self.agent.recommend_non_llm_with_prep(
                 draft=draft,
@@ -2150,6 +2159,21 @@ def create_app(
         prev_order = list(state.config.llm.provider_order)
         prev_openai = state.config.llm.providers.get("openai_compatible")
         prev_openai_sig = (prev_openai.base_url, prev_openai.model) if prev_openai else ("", "")
+        prev_gemini = state.config.llm.providers.get("gemini_api")
+        prev_gemini_sig = (
+            (
+                prev_gemini.base_url,
+                prev_gemini.model,
+                prev_gemini.daily_request_cap,
+                prev_gemini.daily_token_cap,
+                prev_gemini.monthly_request_cap,
+                prev_gemini.monthly_token_cap,
+                prev_gemini.monthly_usd_cap,
+                prev_gemini.soft_token_budget,
+            )
+            if prev_gemini
+            else None
+        )
 
         merged = state.config.model_dump(mode="json")
         for section in ("riot", "opgg", "lcu", "llm", "notifications", "updates", "overlay"):
@@ -2200,15 +2224,14 @@ def create_app(
             state.updater.start_background_loop(initial_delay_seconds=1.0)
 
         saved_secrets: dict[str, str] = {}
-        allowed_secret_keys = ("RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY")
         if req.clear_secrets:
             for raw_key in req.clear_secrets:
                 env_key = str(raw_key or "").strip().upper()
-                if env_key in allowed_secret_keys:
+                if env_key in ALLOWED_SECRET_KEYS:
                     state.secrets.set_runtime(env_key, "")
                     saved_secrets[env_key] = ""
         if req.secrets:
-            for env_key in allowed_secret_keys:
+            for env_key in ALLOWED_SECRET_KEYS:
                 if env_key in req.secrets and req.secrets[env_key] is not None:
                     val = req.secrets[env_key].strip()
                     if val:
@@ -2232,9 +2255,26 @@ def create_app(
         await state.router.arebuild_providers()
 
         # Immediately clear prior cooldowns whenever the user enters a new API key or changes provider setup
+        new_gemini = state.config.llm.providers.get("gemini_api")
+        new_gemini_sig = (
+            (
+                new_gemini.base_url,
+                new_gemini.model,
+                new_gemini.daily_request_cap,
+                new_gemini.daily_token_cap,
+                new_gemini.monthly_request_cap,
+                new_gemini.monthly_token_cap,
+                new_gemini.monthly_usd_cap,
+                new_gemini.soft_token_budget,
+            )
+            if new_gemini
+            else None
+        )
         if saved_secrets.get("GEMINI_API_KEY"):
             state.router.reset_exhaustion("gemini_api")
             state.router.reset_exhaustion("antigravity_sdk")
+        elif "GEMINI_RELAY_PASSCODE" in saved_secrets or new_gemini_sig != prev_gemini_sig:
+            state.router.reset_exhaustion("gemini_api")
         new_openai = state.config.llm.providers.get("openai_compatible")
         new_openai_sig = (new_openai.base_url, new_openai.model) if new_openai else ("", "")
         if saved_secrets.get("OPENAI_API_KEY") or new_openai_sig != prev_openai_sig:

@@ -539,6 +539,7 @@ async def test_background_llm_error_clears_preliminary_and_broadcasts_status_and
 
     # 3) Unexpected exception inside background agent.recommend clears is_preliminary and broadcasts stop + provider_status
     broadcasts.clear()
+    state.router.reset_exhaustion()
 
     async def _explode(*_a: Any, **_kw: Any) -> Any:
         raise RuntimeError("unexpected agent failure")

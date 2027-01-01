@@ -366,7 +366,9 @@ async def test_lcu_auto_push_is_non_blocking_for_subsequent_swaps(tmp_path):
     cfg.llm.provider_order = ["gemini_api", "statistical_fallback"]
     cfg.llm.providers["antigravity_cli"].enabled = False
     cfg.llm.providers["gemini_api"].enabled = True
-    container = AppStateContainer(config=cfg, secrets=SecretStore(), cache_path=tmp_path / "c.db", start_lcu=False)
+    secrets = SecretStore()
+    secrets.set_runtime("GEMINI_API_KEY", "test-key")
+    container = AppStateContainer(config=cfg, secrets=secrets, cache_path=tmp_path / "c.db", start_lcu=False)
 
     started = asyncio.Event()
     cancelled = {"flag": False}
