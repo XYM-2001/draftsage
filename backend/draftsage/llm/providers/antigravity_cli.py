@@ -95,6 +95,7 @@ class AntigravityCliProvider(LLMProvider):
         self.config = config
         self._quota_cache_pct: float | None = None
         self._quota_cache_ts: float = 0.0
+        self._quota_refresh_task: asyncio.Task[float | None] | None = None
         self._schema_path: Path | None = None
         self._scratch_dir: Path | None = None
         self._supports_effort: bool = True
@@ -102,6 +103,7 @@ class AntigravityCliProvider(LLMProvider):
         self._model_override: str | None = None
         self._supports_stream_json: bool = True
         self._stream_lock = asyncio.Lock()
+        self._stream_gen: int = 0
         self._stream_proc: asyncio.subprocess.Process | None = None
         self._stream_stderr_task: asyncio.Task[None] | None = None
         self._stream_drain_task: asyncio.Task[None] | None = None
@@ -313,23 +315,17 @@ class AntigravityCliProvider(LLMProvider):
 
     async def stop_warm_worker(self) -> None:
         """Stop any idle or in-flight persistent `agy` stream worker cleanly."""
+        self._stream_gen += 1
+        stop_gen = self._stream_gen
         self._cancel_idle_reaper()
         if self._stream_lock.locked():
             proc = self._stream_proc
             drain_task = self._stream_drain_task
             stderr_task = self._stream_stderr_task
-            self._stream_proc = None
-            self._stream_drain_task = None
-            self._stream_stderr_task = None
-            self._stream_turns = 0
-            self._stream_last_used = 0.0
-            self._stream_prev_usage = (0, 0, 0, 0)
             if drain_task is not None and drain_task is not asyncio.current_task() and not drain_task.done():
                 drain_task.cancel()
-                try:
-                    await drain_task
-                except BaseException:
-                    pass
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
             if proc is not None:
                 stdin = getattr(proc, "stdin", None)
                 if stdin is not None:
@@ -338,18 +334,23 @@ class AntigravityCliProvider(LLMProvider):
                     except Exception:
                         pass
                 await self._terminate_process(proc)
-            if stderr_task is not None and not stderr_task.done():
-                stderr_task.cancel()
-                try:
-                    await stderr_task
-                except BaseException:
-                    pass
+            async with self._stream_lock:
+                if self._stream_proc is proc or self._stream_gen == stop_gen:
+                    await self._stop_stream_worker_locked()
             return
 
         async with self._stream_lock:
             await self._stop_stream_worker_locked()
 
     async def aclose(self) -> None:
+        q_task = self._quota_refresh_task
+        self._quota_refresh_task = None
+        if q_task is not None and not q_task.done():
+            q_task.cancel()
+            try:
+                await q_task
+            except BaseException:
+                pass
         await self.stop_warm_worker()
         if self._schema_path is not None:
             try:
@@ -408,12 +409,9 @@ class AntigravityCliProvider(LLMProvider):
             return level
         return "low"
 
-    async def _check_remaining_quota_pct(self, binary: str, force: bool = False) -> float | None:
-        """Query `agy usage --json` (cached 120s) to check remaining Antigravity quota."""
+    async def _fetch_quota_pct(self, binary: str) -> float | None:
+        """Execute `agy usage --json` and update cached remaining quota percentage."""
         now = time.monotonic()
-        if not force and (now - self._quota_cache_ts) < 120.0:
-            return self._quota_cache_pct
-
         result_pct: float | None = None
         proc: Any | None = None
         try:
@@ -471,6 +469,25 @@ class AntigravityCliProvider(LLMProvider):
         self._quota_cache_pct = result_pct
         self._quota_cache_ts = now
         return result_pct
+
+    async def _check_remaining_quota_pct(self, binary: str, force: bool = False) -> float | None:
+        """Query `agy usage --json` (cached 120s) non-blockingly using stale-while-revalidate."""
+        now = time.monotonic()
+        if force:
+            return await self._fetch_quota_pct(binary)
+        if self._quota_cache_ts > 0.0 and (now - self._quota_cache_ts) < 120.0:
+            return self._quota_cache_pct
+        task = self._quota_refresh_task
+        if task is None or task.done():
+            try:
+                loop = asyncio.get_running_loop()
+                self._quota_refresh_task = loop.create_task(
+                    self._fetch_quota_pct(binary),
+                    name="draftsage-agy-quota-refresh",
+                )
+            except RuntimeError:
+                pass
+        return self._quota_cache_pct
 
     async def check_availability(self) -> tuple[bool, str]:
         binary = self._binary_path()
@@ -618,7 +635,9 @@ class AntigravityCliProvider(LLMProvider):
         self,
         binary: str,
         schema_path: Path,
+        expected_gen: int | None = None,
     ) -> Any | None:
+        gen = self._stream_gen if expected_gen is None else expected_gen
         use_fast = self._supports_effort or self._supports_disable_slash
         cmd = self._build_stream_cmd(binary, schema_path, use_fast)
         proc = await asyncio.create_subprocess_exec(
@@ -631,6 +650,9 @@ class AntigravityCliProvider(LLMProvider):
             limit=4 * 1024 * 1024,
             **self._subprocess_kwargs(),
         )
+        if self._stream_gen != gen:
+            await self._terminate_process(proc)
+            return None
         if getattr(proc, "stdin", None) is None or getattr(proc, "stdout", None) is None:
             await self._terminate_process(proc)
             self._supports_stream_json = False
@@ -665,6 +687,7 @@ class AntigravityCliProvider(LLMProvider):
             return
 
         async with self._stream_lock:
+            gen = self._stream_gen
             now = time.monotonic()
             if (
                 self._stream_proc is not None
@@ -677,10 +700,13 @@ class AntigravityCliProvider(LLMProvider):
             try:
                 schema_path = self._get_schema_path()
                 for attempt in range(2):
-                    proc = await self._start_stream_worker(binary, schema_path)
-                    if proc is None:
+                    proc = await self._start_stream_worker(binary, schema_path, expected_gen=gen)
+                    if proc is None or self._stream_gen != gen:
                         return
                     await asyncio.sleep(0.18)
+                    if self._stream_gen != gen:
+                        await self._stop_stream_worker_locked()
+                        return
                     if getattr(proc, "returncode", None) is None:
                         return
                     if self._stream_stderr_task is not None and not self._stream_stderr_task.done():
@@ -713,8 +739,10 @@ class AntigravityCliProvider(LLMProvider):
         effective_timeout: float,
         deadline: float,
         turn_type: str = "pick",
+        allow_eof_retry: bool = False,
     ) -> tuple[int, dict[str, Any], str, tuple[int, int, int, int]] | None:
         async with self._stream_lock:
+            gen = self._stream_gen
             need_restart = False
             drain_task = self._stream_drain_task
             if drain_task is not None:
@@ -734,6 +762,10 @@ class AntigravityCliProvider(LLMProvider):
                         need_restart = True
                 self._stream_drain_task = None
 
+            if self._stream_gen != gen:
+                await self._stop_stream_worker_locked()
+                return None
+
             now = time.monotonic()
             need_restart = (
                 need_restart
@@ -744,7 +776,7 @@ class AntigravityCliProvider(LLMProvider):
             )
             if need_restart:
                 await self._stop_stream_worker_locked()
-                proc = await self._start_stream_worker(binary, schema_path)
+                proc = await self._start_stream_worker(binary, schema_path, expected_gen=gen)
                 if proc is None:
                     return None
             else:
@@ -766,11 +798,13 @@ class AntigravityCliProvider(LLMProvider):
                 agent_text_parts: list[str] = []
                 step_usage: dict[str, Any] | None = None
                 wrote_prompt = False
+                saw_eof_or_pipe = False
                 try:
                     proc.stdin.write(payload_line.encode("utf-8"))
                     await asyncio.wait_for(proc.stdin.drain(), timeout=2.0)
                     wrote_prompt = True
                 except (BrokenPipeError, ConnectionResetError):
+                    saw_eof_or_pipe = True
                     result_env = None
 
                 if wrote_prompt:
@@ -781,6 +815,7 @@ class AntigravityCliProvider(LLMProvider):
                             raise asyncio.TimeoutError()
                         raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
                         if not raw_line:
+                            saw_eof_or_pipe = True
                             break
                         line_str = raw_line.decode("utf-8", errors="ignore").strip()
                         if not line_str:
@@ -830,6 +865,7 @@ class AntigravityCliProvider(LLMProvider):
                             break
 
                 if result_env is None:
+                    stopped_by_caller = self._stream_gen != gen
                     if self._stream_stderr_task is not None and not self._stream_stderr_task.done():
                         try:
                             await asyncio.wait_for(self._stream_stderr_task, timeout=0.3)
@@ -854,6 +890,8 @@ class AntigravityCliProvider(LLMProvider):
                         self._quota_cache_pct = 0.0
                         self._quota_cache_ts = time.monotonic()
                         raise QuotaExhaustedError(f"Antigravity CLI quota exhausted: {stderr_text}")
+                    if allow_eof_retry and (saw_eof_or_pipe or stopped_by_caller):
+                        return None
                     raise ProviderUnavailableError(
                         f"Antigravity CLI stream ended unexpectedly (exit={rc}): "
                         f"{stderr_text or 'no result event returned'}"
@@ -1001,6 +1039,7 @@ class AntigravityCliProvider(LLMProvider):
                     effective_timeout,
                     deadline,
                     turn_type=turn_type,
+                    allow_eof_retry=(stream_attempt == 0),
                 )
                 if stream_res is None:
                     if (

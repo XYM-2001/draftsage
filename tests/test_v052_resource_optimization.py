@@ -164,6 +164,7 @@ def test_websocket_overlay_channel_filtering_and_bootstrap_patch(tmp_path: Path)
         assert boot["ddragon_patch"] == state.ddragon.patch
 
         with client.websocket_connect("/ws/draft?channel=overlay") as overlay_ws:
+            assert overlay_ws.receive_json()["type"] == "live_game_state"
             initial = overlay_ws.receive_json()
             assert initial["type"] == "mayhem_overlay_state"
 
@@ -176,6 +177,8 @@ def test_websocket_overlay_channel_filtering_and_bootstrap_patch(tmp_path: Path)
                 main_init = main_ws.receive_json()
                 assert main_init["type"] == "draft_state"
                 assert main_ws.receive_json()["type"] == "provider_status"
+                assert main_ws.receive_json()["type"] == "live_game_state"
+                assert main_ws.receive_json()["type"] == "recommendation_cleared"
 
                 client.portal.call(state.ws_manager.broadcast, "draft_state", {"phase": "BAN_PICK"})
                 client.portal.call(state.ws_manager.broadcast, "recommendation_pushed", {"role": "MIDDLE"})

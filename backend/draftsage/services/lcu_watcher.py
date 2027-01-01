@@ -175,6 +175,7 @@ class LockfileInfo:
     port: int
     password: str
     protocol: str = "https"
+    lockfile_path: Path | None = None
 
     @property
     def base_url(self) -> str:
@@ -200,10 +201,12 @@ _REGION_TO_PLATFORM: dict[str, str] = {
     "NA1": "na1",
     "EUW": "euw1",
     "EUW1": "euw1",
+    "EUN": "eun1",
     "EUNE": "eun1",
     "EUN1": "eun1",
     "KR": "kr",
     "KR1": "kr",
+    "OC": "oc1",
     "OCE": "oc1",
     "OC1": "oc1",
     "JP": "jp1",
@@ -217,8 +220,16 @@ _REGION_TO_PLATFORM: dict[str, str] = {
     "TR": "tr1",
     "TR1": "tr1",
     "RU": "ru",
+    "RU1": "ru",
+    "ME": "me1",
+    "ME1": "me1",
+    "SEA": "sg2",
     "SG": "sg2",
     "SG2": "sg2",
+    "PH": "ph2",
+    "PH2": "ph2",
+    "TH": "th2",
+    "TH2": "th2",
     "TW": "tw2",
     "TW2": "tw2",
     "VN": "vn2",
@@ -228,7 +239,7 @@ _REGION_TO_PLATFORM: dict[str, str] = {
 _SETTINGS_REGION_RE = re.compile(r'^\s*region\s*:\s*["\']?([A-Za-z0-9_]+)["\']?', re.MULTILINE)
 
 
-def _infer_platform_from_settings(lockfile_path: str = "", tag_line: str = "") -> str:
+def _infer_platform_from_settings(lockfile_path: str | Path = "", tag_line: str = "") -> str:
     """Infer Riot platform (e.g. 'na1') from LeagueClientSettings.yaml beside the lockfile or tagLine hint."""
     candidates: list[Path] = []
     if lockfile_path:
@@ -236,20 +247,39 @@ def _infer_platform_from_settings(lockfile_path: str = "", tag_line: str = "") -
         candidates.append(Path(lockfile_path).parent / "LeagueClientSettings.yaml")
     sys_name = platform.system().lower()
     if sys_name == "windows":
-        for drive in ("C", "D", "E"):
+        for drive in ("C", "D", "E", "F", "G"):
             candidates.append(Path(f"{drive}:/Riot Games/League of Legends/Config/LeagueClientSettings.yaml"))
             candidates.append(Path(f"{drive}:/Riot Games/League of Legends/LeagueClientSettings.yaml"))
+        if local_app := os.getenv("LOCALAPPDATA"):
+            candidates.append(Path(local_app) / "Riot Games/League of Legends/Config/LeagueClientSettings.yaml")
+            candidates.append(Path(local_app) / "Riot Games/League of Legends/LeagueClientSettings.yaml")
+        installs_meta = Path("C:/ProgramData/Riot Games/RiotClientInstalls.json")
+        try:
+            if installs_meta.is_file():
+                data = json.loads(installs_meta.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    for key in ("rc_live", "rc_default", "rc_beta"):
+                        val = data.get(key)
+                        if isinstance(val, str) and val:
+                            lol_dir = Path(val).resolve().parents[1] / "League of Legends"
+                            candidates.append(lol_dir / "Config" / "LeagueClientSettings.yaml")
+                            candidates.append(lol_dir / "LeagueClientSettings.yaml")
+        except Exception:
+            pass
     elif sys_name == "darwin":
-        candidates.append(Path("/Applications/League of Legends.app/Contents/LoL/Config/LeagueClientSettings.yaml"))
-        candidates.append(Path("/Applications/League of Legends.app/Contents/LoL/LeagueClientSettings.yaml"))
+        for app_root in (
+            Path("/Applications/League of Legends.app/Contents/LoL"),
+            Path.home() / "Applications/League of Legends.app/Contents/LoL",
+        ):
+            candidates.append(app_root / "Config" / "LeagueClientSettings.yaml")
+            candidates.append(app_root / "LeagueClientSettings.yaml")
 
     for cfg_path in candidates:
         try:
             if not cfg_path.is_file():
                 continue
             text = cfg_path.read_text(encoding="utf-8", errors="ignore")
-            m = _SETTINGS_REGION_RE.search(text)
-            if m:
+            for m in _SETTINGS_REGION_RE.finditer(text):
                 mapped = _REGION_TO_PLATFORM.get(m.group(1).strip().upper(), "")
                 if mapped:
                     return mapped
@@ -291,6 +321,7 @@ def _parse_lockfile_path(path: Path) -> LockfileInfo | None:
                 port=int(parts[2]),
                 password=parts[3],
                 protocol=parts[4] or "https",
+                lockfile_path=path,
             )
     except (OSError, ValueError):
         return None
@@ -1558,7 +1589,12 @@ class LcuWatcher:
             puuid = str(data.get("puuid") or "").strip()
             if not game_name:
                 return
-            plat = _infer_platform_from_settings(self.lockfile_path, tag_line=tag_line)
+            discovered_path = (
+                client.lockfile.lockfile_path
+                if client.lockfile.lockfile_path is not None
+                else self.lockfile_path
+            )
+            plat = _infer_platform_from_settings(discovered_path, tag_line=tag_line)
             self.local_summoner = LocalSummonerInfo(
                 game_name=game_name,
                 tag_line=tag_line,

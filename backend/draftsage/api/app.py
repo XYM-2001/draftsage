@@ -15,9 +15,10 @@ import hashlib
 import json
 import logging
 import math
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +34,7 @@ from draftsage.compliance.policy import RIOT_LEGAL_DISCLAIMER
 from draftsage.config import (
     AppConfig,
     SecretStore,
+    account_region_for_platform,
     bundle_root,
     default_data_dir,
     load_config,
@@ -64,7 +66,7 @@ from draftsage.services.live_game import (
 )
 from draftsage.services.mayhem_advisor import MayhemAugmentEvaluation, evaluate_augment_offer
 from draftsage.services.opgg_mcp import OpggMcpClient
-from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError
+from draftsage.services.riot_api import PlayerProfile, RiotApiClient, RiotApiError, normalize_riot_id
 from draftsage.services.updater import AutoUpdater, UpdateStatus
 
 logger = logging.getLogger(__name__)
@@ -161,14 +163,18 @@ class ConnectionManager:
         if not targets:
             return
         raw = json.dumps({"type": event_type, "payload": payload}, separators=(",", ":"))
-        stale: list[WebSocket] = []
-        for ws in targets:
+
+        async def _send_one(ws: WebSocket) -> WebSocket | None:
             try:
-                await ws.send_text(raw)
+                await asyncio.wait_for(ws.send_text(raw), timeout=3.0)
+                return None
             except Exception:
-                stale.append(ws)
-        for ws in stale:
-            self.disconnect(ws)
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in targets))
+        for ws in results:
+            if ws is not None:
+                self.disconnect(ws)
 
     async def close_all(self) -> None:
         for ws in list(self._connections.keys()):
@@ -196,6 +202,7 @@ class MayhemOverlayState(BaseModel):
     already_seen: list[str] = Field(default_factory=list)
     command_line_headliner: bool = False
     detection_confidence: float = 0.0
+    last_ocr_scan_at: float = 0.0
     last_scan_latency_ms: int = 0
     last_scan_error: str = ""
     evaluation: MayhemAugmentEvaluation | None = None
@@ -286,7 +293,10 @@ class AppStateContainer:
         self.last_locked_queue_name: str = ""
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
+        self._sync_lock = asyncio.Lock()
+        self._shutting_down: bool = False
         self._bg_llm_task: asyncio.Task[None] | None = None
+        self._profile_rec_refresh_task: asyncio.Task[Any] | None = None
         self._mayhem_prewarm_task: asyncio.Task[None] | None = None
         self._matchup_prewarm_task: asyncio.Task[None] | None = None
         self._pending_matchup_prewarm_draft: DraftState | None = None
@@ -396,6 +406,64 @@ class AppStateContainer:
             self.updater.start_background_loop()
         gc.collect()
 
+    @staticmethod
+    def _profile_identity_fp(profile: PlayerProfile | None) -> tuple[bool, str, str]:
+        if profile is None:
+            return (False, "", "")
+        is_real = profile.data_source != "demo_profile"
+        pk = f"{profile.platform.lower()}:{profile.game_name.lower()}#{profile.tag_line.lower()}"
+        ps = getattr(profile, "playstyle", None)
+        fp = str(getattr(ps, "data_fingerprint", "") or "") if ps is not None else ""
+        return (is_real, pk, fp)
+
+    def _on_profile_changed(
+        self,
+        old_profile: PlayerProfile | None,
+        new_profile: PlayerProfile | None,
+    ) -> None:
+        if self._shutting_down:
+            return
+        old_real, old_pk, old_fp = self._profile_identity_fp(old_profile)
+        new_real, new_pk, new_fp = self._profile_identity_fp(new_profile)
+        changed = (not old_real and new_real) or (old_pk != new_pk) or (old_fp != new_fp)
+        if not changed:
+            return
+        self._cancel_ban_prefetch()
+        if (
+            self.current_draft.source == "lcu"
+            and self.current_draft.gameflow_phase == "ChampSelect"
+            and (self.current_draft.phase or "").upper() == "PLANNING"
+        ):
+            self._schedule_ban_prefetch(self.current_draft)
+        if (
+            self.current_draft
+            and self.current_draft.is_my_turn
+            and self.latest_recommendation is not None
+        ):
+            old_task = self._profile_rec_refresh_task
+            if old_task and not old_task.done():
+                old_task.cancel()
+            auto_flag = self.latest_recommendation.auto_pushed
+
+            async def _refresh() -> None:
+                try:
+                    await self.push_instant_then_background_llm(
+                        auto_pushed=auto_flag,
+                        run_llm=True,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Profile-change recommendation refresh skipped: %s", exc)
+
+            try:
+                loop = asyncio.get_running_loop()
+                self._profile_rec_refresh_task = loop.create_task(
+                    _refresh(), name="draftsage-profile-rec-refresh"
+                )
+            except RuntimeError:
+                pass
+
     def _schedule_auto_profile_sync(self, summoner: Any) -> None:
         game_name = str(getattr(summoner, "game_name", "") or "").strip() if summoner else ""
         tag_line = str(getattr(summoner, "tag_line", "") or "").strip() if summoner else ""
@@ -431,8 +499,10 @@ class AppStateContainer:
                     and not getattr(self.current_profile, "auto_detected", False)
                 ):
                     return
+                old_profile = self.current_profile
                 self.current_profile = profile
                 await self.ws_manager.broadcast_model("player_profile", profile)
+                self._on_profile_changed(old_profile, profile)
                 self._schedule_ai_playstyle_refinement()
             except asyncio.CancelledError:
                 raise
@@ -484,8 +554,10 @@ class AppStateContainer:
                     force_refresh=True,
                     auto_detected=auto_detected,
                 )
+                old_profile = self.current_profile
                 self.current_profile = profile
                 await self.ws_manager.broadcast_model("player_profile", profile)
+                self._on_profile_changed(old_profile, profile)
                 self._schedule_ai_playstyle_refinement()
             except asyncio.CancelledError:
                 raise
@@ -531,8 +603,35 @@ class AppStateContainer:
                     return
                 cur_ps = getattr(cur, "playstyle", None)
                 if cur_ps is None or refined != cur_ps:
+                    old_ps_fp = str(getattr(cur_ps, "data_fingerprint", "") or "") if cur_ps is not None else ""
+                    new_ps_fp = str(getattr(refined, "data_fingerprint", "") or "")
                     cur.playstyle = refined
+                    plat_l = cur.platform.lower()
+                    riot_id_l = f"{cur.game_name}#{cur.tag_line}".lower()
+                    for prefix in ("riot:profile", "opgg:profile"):
+                        ck = f"{prefix}:{plat_l}:{riot_id_l}"
+                        existing_cached = self.cache.get(ck)
+                        if isinstance(existing_cached, dict):
+                            existing_cached["playstyle"] = refined.model_dump(mode="json")
+                            self.cache.set(ck, existing_cached, ttl_seconds=1800)
                     await self.ws_manager.broadcast_model("player_profile", cur)
+                    if old_ps_fp != new_ps_fp:
+                        self._cancel_ban_prefetch()
+                        if (
+                            self.current_draft.source == "lcu"
+                            and self.current_draft.gameflow_phase == "ChampSelect"
+                            and (self.current_draft.phase or "").upper() == "PLANNING"
+                        ):
+                            self._schedule_ban_prefetch(self.current_draft)
+                        if (
+                            self.current_draft
+                            and self.current_draft.is_my_turn
+                            and self.latest_recommendation is not None
+                        ):
+                            await self.push_instant_then_background_llm(
+                                auto_pushed=self.latest_recommendation.auto_pushed,
+                                run_llm=True,
+                            )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -848,26 +947,27 @@ class AppStateContainer:
         self.current_live_game = live
         if live.in_game and live.champion_name and (live.is_mayhem or live.normalized_mode == "aram"):
             self._schedule_mayhem_prewarm(live.champion_name)
-            if live.champion_name.lower() != self.overlay_state.champion_name.lower():
-                if self.overlay_state.champion_name:
-                    self._ocr_candidate_slots = None
-                    self._ocr_candidate_streak = 0
-                    self._ocr_miss_streak = 0
-                    self._overlay_dismissed_signature = None
-                    self.overlay_state.visible = False
-                    self.overlay_state.source = "idle"
-                    self.overlay_state.offered = ["", "", ""]
-                    self.overlay_state.rarity = "auto"
-                    self.overlay_state.refreshes_available = [True, True, True]
-                    self.overlay_state.picked_augments = []
-                    self.overlay_state.already_seen = []
-                    self.overlay_state.command_line_headliner = False
-                    self.overlay_state.detection_confidence = 0.0
-                    self.overlay_state.evaluation = None
-                    self._sync_overlay_window()
-                self.overlay_state.champion_name = live.champion_name
-                self.overlay_state.champion_icon_url = live.icon_url
-                await self._broadcast_overlay_state()
+            async with self._overlay_lock:
+                if live.champion_name.lower() != self.overlay_state.champion_name.lower():
+                    if self.overlay_state.champion_name:
+                        self._ocr_candidate_slots = None
+                        self._ocr_candidate_streak = 0
+                        self._ocr_miss_streak = 0
+                        self._overlay_dismissed_signature = None
+                        self.overlay_state.visible = False
+                        self.overlay_state.source = "idle"
+                        self.overlay_state.offered = ["", "", ""]
+                        self.overlay_state.rarity = "auto"
+                        self.overlay_state.refreshes_available = [True, True, True]
+                        self.overlay_state.picked_augments = []
+                        self.overlay_state.already_seen = []
+                        self.overlay_state.command_line_headliner = False
+                        self.overlay_state.detection_confidence = 0.0
+                        self.overlay_state.evaluation = None
+                        self._sync_overlay_window()
+                    self.overlay_state.champion_name = live.champion_name
+                    self.overlay_state.champion_icon_url = live.icon_url
+                    await self._broadcast_overlay_state()
             if (live.is_mayhem or live.normalized_mode == "aram_mayhem") and self.config.overlay.enabled and self.config.overlay.auto_scan_ocr:
                 self._start_mayhem_ocr_loop()
             elif not (live.is_mayhem or live.normalized_mode == "aram_mayhem"):
@@ -892,13 +992,21 @@ class AppStateContainer:
             )
 
     def notify_overlay_user_hidden(self) -> None:
-        self.overlay_state.visible = False
-        sig = tuple(s.strip().lower() for s in self.overlay_state.offered if s.strip())
-        if sig:
-            self._overlay_dismissed_signature = sig
+        def _apply() -> None:
+            self.overlay_state.visible = False
+            sig = tuple(s.strip().lower() for s in self.overlay_state.offered if s.strip())
+            if sig:
+                self._overlay_dismissed_signature = sig
+            asyncio.create_task(self._broadcast_overlay_state())
+
         loop = getattr(self, "_main_loop", None)
         if loop is not None and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self._broadcast_overlay_state(), loop)
+            loop.call_soon_threadsafe(_apply)
+        else:
+            self.overlay_state.visible = False
+            sig = tuple(s.strip().lower() for s in self.overlay_state.offered if s.strip())
+            if sig:
+                self._overlay_dismissed_signature = sig
 
     def _sync_overlay_window(self) -> None:
         self.overlay_state.auto_show_on_augment = self.config.overlay.auto_show_on_augment
@@ -1015,6 +1123,7 @@ class AppStateContainer:
         manual_trigger: bool = False,
     ) -> MayhemOverlayState:
         self.overlay_state.ocr_backend = scan.backend
+        self.overlay_state.last_ocr_scan_at = time.time()
         self.overlay_state.last_scan_latency_ms = scan.latency_ms
         self.overlay_state.last_scan_error = scan.error
 
@@ -1244,6 +1353,8 @@ class AppStateContainer:
                         self.overlay_state.already_seen.append(old_name)
                     if req.augment_name.strip():
                         self.overlay_state.offered[idx] = req.augment_name.strip()
+                    else:
+                        self.overlay_state.offered[idx] = ""
                     if req.refreshes_available is not None and len(req.refreshes_available) == 3:
                         self.overlay_state.refreshes_available = list(req.refreshes_available)
                     else:
@@ -1289,9 +1400,19 @@ class AppStateContainer:
             return self.overlay_state
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
+        bg_tasks_to_await: list[asyncio.Task[Any]] = []
+        if self._bg_llm_task and not self._bg_llm_task.done():
+            bg_tasks_to_await.append(self._bg_llm_task)
         self._cancel_background_llm()
+        if self._ban_prefetch_task and not self._ban_prefetch_task.done():
+            bg_tasks_to_await.append(self._ban_prefetch_task)
         self._cancel_ban_prefetch()
+        if self._live_sync_task and not self._live_sync_task.done():
+            bg_tasks_to_await.append(self._live_sync_task)
         self._stop_live_game_monitor()
+        if self._mayhem_ocr_task and not self._mayhem_ocr_task.done():
+            bg_tasks_to_await.append(self._mayhem_ocr_task)
         self._stop_mayhem_ocr_loop()
         if self.overlay_controller is not None:
             try:
@@ -1311,10 +1432,25 @@ class AppStateContainer:
             getattr(self, "_post_game_sync_task", None),
             getattr(self, "_auto_profile_sync_task", None),
             getattr(self, "_ai_playstyle_task", None),
+            getattr(self, "_profile_rec_refresh_task", None),
             *list(getattr(self.agent, "_bg_warm_tasks", ())),
         ):
-            if task and not task.done():
+            if task is not None and not task.done():
                 task.cancel()
+                if task not in bg_tasks_to_await:
+                    bg_tasks_to_await.append(task)
+        if bg_tasks_to_await:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*bg_tasks_to_await, return_exceptions=True),
+                    timeout=2.0,
+                )
+            except asyncio.TimeoutError:
+                pass
+        try:
+            await self.ws_manager.close_all()
+        except Exception:
+            pass
         try:
             await self.router.stop_warm_workers()
         except Exception:
@@ -1417,6 +1553,8 @@ class AppStateContainer:
         precomputed_scored: list[dict[str, Any]] | None = None,
     ) -> None:
         """Run the configured LLM completely decoupled in the background and push when ready."""
+        finished_cleanly = False
+        failed_handled = False
         try:
             fn = self.agent.recommend_with_llm
             if getattr(fn, "__func__", None) is DraftAdvisorAgent.recommend_with_llm:
@@ -1437,6 +1575,7 @@ class AppStateContainer:
                 )
             # Drop stale AI answers if a newer draft turn, swap, or manual Analyze superseded this run
             if gen != self._rec_generation:
+                finished_cleanly = True
                 return
             # Strict turn-only guard: never broadcast an auto-pushed AI answer after your turn has ended
             if auto_pushed and (
@@ -1445,14 +1584,17 @@ class AppStateContainer:
             ):
                 if gen == self._rec_generation and self.latest_recommendation is not None:
                     self.latest_recommendation.is_preliminary = False
+                finished_cleanly = True
                 return
             # Re-sanitize against any simultaneous teammate bans/picks that landed while LLM was running
             ai_rec = await self.agent.sanitize_live_unavailable(
                 ai_rec, self.current_draft, profile
             )
             if gen != self._rec_generation:
+                finished_cleanly = True
                 return
             self.latest_recommendation = ai_rec
+            finished_cleanly = True
             await self.ws_manager.broadcast_model("recommendation_pushed", ai_rec)
             statuses = await self.router.get_provider_statuses()
             await self.ws_manager.broadcast(
@@ -1461,6 +1603,7 @@ class AppStateContainer:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            failed_handled = True
             logger.warning("Background LLM refinement failed (%s); keeping instant non-LLM recommendation.", exc)
             if gen == self._rec_generation:
                 if self.latest_recommendation is not None:
@@ -1470,6 +1613,21 @@ class AppStateContainer:
                     statuses = await self.router.get_provider_statuses()
                     await self.ws_manager.broadcast(
                         "provider_status", [s.model_dump(mode="json") for s in statuses]
+                    )
+                except Exception:
+                    pass
+        finally:
+            if (
+                not finished_cleanly
+                and not failed_handled
+                and not self._shutting_down
+                and gen == self._rec_generation
+            ):
+                if self.latest_recommendation is not None:
+                    self.latest_recommendation.is_preliminary = False
+                try:
+                    await asyncio.shield(
+                        self.ws_manager.broadcast("ai_refinement_stopped", {"reason": "cancelled"})
                     )
                 except Exception:
                     pass
@@ -1483,41 +1641,42 @@ class AppStateContainer:
         """Immediately push a full-data non-LLM recommendation (<50ms), then let the LLM run
         in the background and push its AI answer as soon as it finishes.
         """
-        self._cancel_background_llm()
-        gen = self._rec_generation
-        draft = self.current_draft.model_copy(deep=True)
-        profile = await self._ensure_profile()
-        will_run_llm = bool(run_llm and self.agent.has_remote_llm_enabled())
+        async with self._recommend_lock:
+            self._cancel_background_llm()
+            gen = self._rec_generation
+            draft = self.current_draft.model_copy(deep=True)
+            profile = await self._ensure_profile()
+            will_run_llm = bool(run_llm and self.agent.has_remote_llm_enabled())
 
-        instant_rec, precomputed_prep, precomputed_scored = await self.agent.recommend_non_llm_with_prep(
-            draft=draft,
-            profile=profile,
-            turn_override=turn_override,
-            auto_pushed=auto_pushed,
-            refining_with_ai=will_run_llm,
-        )
-        # Guard in case another update preempted us during an OP.GG fetch
-        if gen != self._rec_generation:
-            return instant_rec
-
-        self.latest_recommendation = instant_rec
-        await self.ws_manager.broadcast_model("recommendation_pushed", instant_rec)
-
-        if will_run_llm:
-            self._bg_llm_task = asyncio.create_task(
-                self._run_background_llm(
-                    gen=gen,
-                    draft=draft,
-                    profile=profile,
-                    turn_override=turn_override,
-                    auto_pushed=auto_pushed,
-                    precomputed_prep=precomputed_prep,
-                    precomputed_scored=precomputed_scored,
-                ),
-                name=f"draftsage-bg-llm-{gen}",
+            instant_rec, precomputed_prep, precomputed_scored = await self.agent.recommend_non_llm_with_prep(
+                draft=draft,
+                profile=profile,
+                turn_override=turn_override,
+                auto_pushed=auto_pushed,
+                refining_with_ai=will_run_llm,
             )
+            # Guard in case another update preempted us during an OP.GG fetch
+            if gen != self._rec_generation:
+                return instant_rec
 
-        return instant_rec
+            self.latest_recommendation = instant_rec
+            await self.ws_manager.broadcast_model("recommendation_pushed", instant_rec)
+
+            if will_run_llm and gen == self._rec_generation:
+                self._bg_llm_task = asyncio.create_task(
+                    self._run_background_llm(
+                        gen=gen,
+                        draft=draft,
+                        profile=profile,
+                        turn_override=turn_override,
+                        auto_pushed=auto_pushed,
+                        precomputed_prep=precomputed_prep,
+                        precomputed_scored=precomputed_scored,
+                    ),
+                    name=f"draftsage-bg-llm-{gen}",
+                )
+
+            return instant_rec
 
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast_model("provider_failover", event)
@@ -1637,7 +1796,7 @@ class AppStateContainer:
             # Active Ban/Pick turn (or pick-order swap into turn): push instant non-LLM now, run LLM in background!
             await self.push_instant_then_background_llm(auto_pushed=True, run_llm=True)
         elif draft.game_mode == "draft" and draft.is_my_turn and self.latest_recommendation is not None:
-            # Simultaneous Ban or Double-Pick guard: if a teammate just banned/picked a champion shown
+            # Simultaneous Ban or Double-Pick guard: if a teammate just banned/picked/hovered a champion shown
             # in our active recommendation card, swap it out in <5ms WITHOUT canceling any in-flight LLM!
             live_unavail = {
                 b.champion_name.lower()
@@ -1654,6 +1813,19 @@ class AppStateContainer:
                     for s in draft.my_team
                     if s.intent_champion_name
                 }
+            elif self.latest_recommendation.turn_type == "pick":
+                self_slot_live = next((s for s in draft.my_team if s.is_self), None)
+                self_intent_low = (
+                    (self_slot_live.intent_champion_name if self_slot_live and not self_slot_live.locked_in else "") or ""
+                ).lower()
+                live_unavail |= {
+                    s.intent_champion_name.lower()
+                    for s in draft.my_team
+                    if not s.is_self
+                    and not s.champion_name
+                    and s.intent_champion_name
+                    and s.intent_champion_name.lower() != self_intent_low
+                }
             if live_unavail and any(
                 r.champion_name.lower() in live_unavail
                 for r in self.latest_recommendation.recommendations
@@ -1662,8 +1834,9 @@ class AppStateContainer:
                 sanitized = await self.agent.sanitize_live_unavailable(
                     self.latest_recommendation, draft, profile
                 )
-                self.latest_recommendation = sanitized
-                await self.ws_manager.broadcast_model("recommendation_pushed", sanitized)
+                if sanitized is not self.latest_recommendation:
+                    self.latest_recommendation = sanitized
+                    await self.ws_manager.broadcast_model("recommendation_pushed", sanitized)
         elif not draft.is_my_turn:
             # Strictly only give recommendations when it is actually the user's turn to Ban or Pick
             self._cancel_background_llm()
@@ -1757,6 +1930,7 @@ class ConfigUpdateRequest(BaseModel):
     updates: dict[str, Any] | None = None
     overlay: dict[str, Any] | None = None
     secrets: dict[str, str] | None = None
+    clear_secrets: list[str] | None = None
     persist: bool = True
     persist_secrets: bool = True
 
@@ -1786,6 +1960,7 @@ class RiotSyncRequest(BaseModel):
     platform: str = "na1"
     preferred_role: str = "MIDDLE"
     force_refresh: bool = True
+    persist: bool = False
 
 
 class ProviderOrderRequest(BaseModel):
@@ -1823,7 +1998,7 @@ class MayhemEvaluateRequest(BaseModel):
     offered: list[str] = Field(default_factory=list, max_length=3)
     rarity: str = Field(default="auto", pattern="^(auto|silver|gold|prismatic)$")
     refreshes_available: list[bool] | None = Field(default=None, min_length=3, max_length=3)
-    already_seen: list[str] = Field(default_factory=list)
+    already_seen: list[str] | None = None
     command_line_headliner: bool = False
     force_refresh: bool = False
     picked_augments: list[str] | None = None
@@ -1884,7 +2059,7 @@ def create_app(
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -2025,12 +2200,19 @@ def create_app(
             state.updater.start_background_loop(initial_delay_seconds=1.0)
 
         saved_secrets: dict[str, str] = {}
+        allowed_secret_keys = ("RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY")
+        if req.clear_secrets:
+            for raw_key in req.clear_secrets:
+                env_key = str(raw_key or "").strip().upper()
+                if env_key in allowed_secret_keys:
+                    state.secrets.set_runtime(env_key, "")
+                    saved_secrets[env_key] = ""
         if req.secrets:
-            for env_key in ("RIOT_API_KEY", "GEMINI_API_KEY", "OPENAI_API_KEY"):
+            for env_key in allowed_secret_keys:
                 if env_key in req.secrets and req.secrets[env_key] is not None:
                     val = req.secrets[env_key].strip()
-                    state.secrets.set_runtime(env_key, val)
                     if val:
+                        state.secrets.set_runtime(env_key, val)
                         saved_secrets[env_key] = val
 
         if (
@@ -2050,12 +2232,12 @@ def create_app(
         await state.router.arebuild_providers()
 
         # Immediately clear prior cooldowns whenever the user enters a new API key or changes provider setup
-        if "GEMINI_API_KEY" in saved_secrets:
+        if saved_secrets.get("GEMINI_API_KEY"):
             state.router.reset_exhaustion("gemini_api")
             state.router.reset_exhaustion("antigravity_sdk")
         new_openai = state.config.llm.providers.get("openai_compatible")
         new_openai_sig = (new_openai.base_url, new_openai.model) if new_openai else ("", "")
-        if "OPENAI_API_KEY" in saved_secrets or new_openai_sig != prev_openai_sig:
+        if saved_secrets.get("OPENAI_API_KEY") or new_openai_sig != prev_openai_sig:
             state.router.reset_exhaustion("openai_compatible")
         if state.config.llm.provider_order != prev_order:
             for pid in state.config.llm.provider_order:
@@ -2131,16 +2313,21 @@ def create_app(
 
     @app.post("/api/player/sync")
     async def sync_player(req: RiotSyncRequest) -> dict[str, Any]:
-        req_name = req.game_name.strip()
-        req_tag = req.tag_line.strip()
+        req_name, req_tag = normalize_riot_id(req.game_name, req.tag_line)
         auto_detected = False
-        if req_name and req_tag:
+        if req_name or req_tag:
+            # Never mix a newly typed game_name with an old config.riot.tag_line
+            if not req_name or not req_tag:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Please provide both Riot Name and Tag (e.g. Name#TAG).",
+                )
             game_name = req_name
             tag_line = req_tag
             platform_id = (req.platform or state.config.riot.platform).lower()
         elif state.config.riot.game_name and state.config.riot.tag_line:
-            game_name = req_name or state.config.riot.game_name
-            tag_line = req_tag or state.config.riot.tag_line
+            game_name = state.config.riot.game_name
+            tag_line = state.config.riot.tag_line
             platform_id = (req.platform or state.config.riot.platform).lower()
         else:
             ls = getattr(state.lcu_watcher, "local_summoner", None)
@@ -2150,40 +2337,64 @@ def create_app(
                 platform_id = (getattr(ls, "platform", "") or req.platform or state.config.riot.platform).lower()
                 auto_detected = True
             else:
-                game_name = req_name or state.config.riot.game_name
-                tag_line = req_tag or state.config.riot.tag_line
-                platform_id = (req.platform or state.config.riot.platform).lower()
+                raise HTTPException(
+                    status_code=400,
+                    detail="No Riot ID configured or detected — enter Riot Name and Tag (e.g. Name#TAG).",
+                )
         role = req.preferred_role or state.config.riot.preferred_role
 
-        try:
-            profile = await state.riot.get_player_profile(
-                game_name=game_name,
-                tag_line=tag_line,
-                platform=platform_id,
-                preferred_role=role,
-                match_count=state.config.riot.match_history_count,
-                force_refresh=req.force_refresh,
-                auto_detected=auto_detected,
-            )
-        except RiotApiError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        async with state._sync_lock:
+            try:
+                profile = await state.riot.get_player_profile(
+                    game_name=game_name,
+                    tag_line=tag_line,
+                    platform=platform_id,
+                    preferred_role=role,
+                    match_count=state.config.riot.match_history_count,
+                    force_refresh=req.force_refresh,
+                    auto_detected=auto_detected,
+                )
+            except RiotApiError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if not auto_detected:
-            state.config.riot.game_name = game_name
-            state.config.riot.tag_line = tag_line
-            state.config.riot.platform = platform_id
-            state.config.riot.region = state.config.riot.resolved_region()
-        if role.upper() in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
-            state.config.riot.preferred_role = role.upper()  # type: ignore[assignment]
+            if profile.data_source == "demo_profile":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Could not find {game_name}#{tag_line} on {platform_id.upper()} "
+                        "— check Riot Name, Tag, and Region."
+                    ),
+                )
 
-        state.current_profile = profile
+            canon_plat = (profile.platform or platform_id).lower()
+            state.config.riot.game_name = profile.game_name or game_name
+            state.config.riot.tag_line = profile.tag_line or tag_line
+            state.config.riot.platform = canon_plat
+            state.config.riot.region = profile.region or account_region_for_platform(canon_plat)
+            if role.upper() in {"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"}:
+                state.config.riot.preferred_role = role.upper()  # type: ignore[assignment]
+            if req.persist:
+                try:
+                    save_config(state.config)
+                except OSError as exc:
+                    logger.warning("Could not persist config.yaml after player sync: %s", exc)
+
+            old_profile = state.current_profile
+            state.current_profile = profile
+
         await state.ws_manager.broadcast_model("player_profile", profile)
+        state._on_profile_changed(old_profile, profile)
         state._schedule_ai_playstyle_refinement()
         return profile.model_dump(mode="json")
 
     @app.get("/api/player/playstyle")
     async def get_player_playstyle() -> dict[str, Any]:
         ls = getattr(state.lcu_watcher, "local_summoner", None)
+        stored_matches_count = 0
+        if state.current_profile and state.current_profile.data_source != "demo_profile":
+            pk = f"{state.current_profile.platform.lower()}:{state.current_profile.game_name.lower()}#{state.current_profile.tag_line.lower()}"
+            if hasattr(state.cache, "count_player_matches"):
+                stored_matches_count = state.cache.count_player_matches(pk)
         return {
             "playstyle": (
                 state.current_profile.playstyle.model_dump(mode="json")
@@ -2195,20 +2406,7 @@ def create_app(
                 if ls
                 else None
             ),
-            "stored_matches_count": (
-                len(
-                    state.cache.get_player_matches(
-                        f"{state.current_profile.platform.lower()}:{state.current_profile.game_name.lower()}#{state.current_profile.tag_line.lower()}",
-                        limit=200,
-                    )
-                )
-                if (
-                    state.current_profile
-                    and state.current_profile.data_source != "demo_profile"
-                    and hasattr(state.cache, "get_player_matches")
-                )
-                else 0
-            ),
+            "stored_matches_count": stored_matches_count,
             "data_source": state.current_profile.data_source if state.current_profile else "none",
         }
 
@@ -2258,8 +2456,17 @@ def create_app(
     @app.post("/api/draft/recommend")
     async def recommend_now(req: RecommendRequest | None = None) -> dict[str, Any]:
         """Return instant non-LLM recommendation immediately (<50ms) and push AI answer in background."""
+        turn_override = req.turn_type if req else None
+        if (
+            state.current_draft.source == "simulator"
+            and turn_override in {"ban", "pick"}
+            and state.current_draft.turn_action_type != turn_override
+        ):
+            state.current_draft.turn_action_type = turn_override
+            _refresh_manual_fingerprint(state.current_draft)
+            await state.ws_manager.broadcast_model("draft_state", state.current_draft)
         rec = await state.push_instant_then_background_llm(
-            turn_override=req.turn_type if req else None,
+            turn_override=turn_override,
             auto_pushed=False,
             run_llm=True,
         )
@@ -2629,7 +2836,7 @@ def create_app(
         }
 
     @app.post("/api/simulator/step")
-    async def step_simulator(direction: str = "next") -> dict[str, Any]:
+    async def step_simulator(direction: Literal["next", "prev"] = "next") -> dict[str, Any]:
         draft = (
             state.simulator.prev_step()
             if direction == "prev"
@@ -2637,6 +2844,7 @@ def create_app(
         )
         await state._handle_draft_update(draft, auto_push=draft.is_my_turn)
         return {
+            "step_index": state.simulator.step_index,
             "draft_state": state.current_draft.model_dump(mode="json"),
             "latest_recommendation": state.latest_recommendation.model_dump(mode="json")
             if state.latest_recommendation
@@ -2787,7 +2995,7 @@ def create_app(
             data_source=data_source,
             rarity=req.rarity,
             refreshes_available=req.refreshes_available,
-            already_seen=req.already_seen,
+            already_seen=req.already_seen or [],
             command_line_headliner=req.command_line_headliner,
             picked_augments=req.picked_augments or [],
             player_level=eff_level,
@@ -2812,7 +3020,7 @@ def create_app(
                 state.overlay_state.refreshes_available = list(req.refreshes_available)
             if req.picked_augments is not None:
                 state.overlay_state.picked_augments = [x.strip() for x in req.picked_augments if x.strip()][:4]
-            if req.already_seen:
+            if req.already_seen is not None:
                 state.overlay_state.already_seen = [x.strip() for x in req.already_seen if x.strip()]
             state.overlay_state.command_line_headliner = req.command_line_headliner
             state.overlay_state.source = "manual"
@@ -2885,10 +3093,9 @@ def create_app(
         try:
             # Overlay HUD receives only live_game_state & mayhem_overlay_state
             if channel == "overlay":
-                if state.current_live_game.in_game:
-                    await websocket.send_json(
-                        {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
-                    )
+                await websocket.send_json(
+                    {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                )
                 await websocket.send_json(
                     {"type": "mayhem_overlay_state", "payload": state.overlay_state.model_dump(mode="json")}
                 )
@@ -2905,10 +3112,9 @@ def create_app(
                     await websocket.send_json(
                         {"type": "update_status", "payload": state.updater.status.model_dump(mode="json")}
                     )
-                if state.current_live_game.in_game:
-                    await websocket.send_json(
-                        {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
-                    )
+                await websocket.send_json(
+                    {"type": "live_game_state", "payload": state.current_live_game.model_dump(mode="json")}
+                )
                 if (
                     state.overlay_state.visible
                     or state.overlay_state.evaluation is not None
@@ -2924,6 +3130,13 @@ def create_app(
                         {
                             "type": "recommendation_pushed",
                             "payload": state.latest_recommendation.model_dump(mode="json"),
+                        }
+                    )
+                else:
+                    await websocket.send_json(
+                        {
+                            "type": "recommendation_cleared",
+                            "payload": {"reason": "initial_snapshot"},
                         }
                     )
             while True:

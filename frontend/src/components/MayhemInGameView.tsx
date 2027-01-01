@@ -1,15 +1,13 @@
 import {
+  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Dices,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
@@ -29,6 +27,7 @@ import { ChampionPortrait } from "./ChampionPortrait";
 interface MayhemInGameViewProps {
   liveGame: LiveGameState | null;
   suggestedChampion: string;
+  inspectedChampion?: { name: string; seq: number } | null;
   championCatalog: ChampionCatalogItem[];
   onLiveGameUpdate: (live: LiveGameState) => void;
   onToast: (message: string, tone?: "info" | "success" | "warn") => void;
@@ -139,6 +138,7 @@ function AugmentIcon({ name, iconUrl, size = 28 }: { name: string; iconUrl?: str
 export const MayhemInGameView = memo(function MayhemInGameView({
   liveGame,
   suggestedChampion,
+  inspectedChampion = null,
   championCatalog,
   onLiveGameUpdate,
   onToast,
@@ -151,6 +151,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     champ: "",
     liveKey: "",
   });
+  const [lastInspectedSeq, setLastInspectedSeq] = useState<number>(0);
+
+  if (inspectedChampion && inspectedChampion.name && inspectedChampion.seq !== lastInspectedSeq) {
+    setLastInspectedSeq(inspectedChampion.seq);
+    setManualSel({ champ: inspectedChampion.name, liveKey: liveChampKey });
+  }
+
   const manualChampion = manualSel.liveKey === liveChampKey ? manualSel.champ : "";
   const championName =
     manualChampion ||
@@ -184,13 +191,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const seenAugments = currentHistory.seen;
 
   const updateCurrentHistory = useCallback(
-    (updater: (prev: MatchHistoryStore) => MatchHistoryStore) => {
+    (updater: (prev: MatchHistoryStore) => MatchHistoryStore): MatchHistoryStore => {
+      let computed: MatchHistoryStore = loadMatchHistory(championName);
       setHistoryByChamp((prevMap) => {
         const base = prevMap[champHistoryKey] ?? loadMatchHistory(championName);
-        const next = updater(base);
-        saveMatchHistory(championName, next);
-        return { ...prevMap, [champHistoryKey]: next };
+        computed = updater(base);
+        saveMatchHistory(championName, computed);
+        return { ...prevMap, [champHistoryKey]: computed };
       });
+      return computed;
     },
     [champHistoryKey, championName]
   );
@@ -198,6 +207,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   // Live deterministic non-LLM evaluation result
   const [rawEvaluation, setRawEvaluation] = useState<MayhemAugmentEvaluation | null>(null);
   const [evaluating, setEvaluating] = useState(false);
+  const [evalError, setEvalError] = useState<string>("");
 
   // Full OP.GG Tier List filters
   const [listSearch, setListSearch] = useState("");
@@ -207,9 +217,23 @@ export const MayhemInGameView = memo(function MayhemInGameView({
 
   const champPopoverRef = useRef<HTMLDivElement | null>(null);
   const slotInputRefs = useRef<(HTMLInputElement | null)[]>([null, null, null]);
+  const blurTimersRef = useRef<(number | null)[]>([null, null, null]);
   const catalogReqRef = useRef(0);
   const evalReqRef = useRef(0);
   const evalCacheRef = useRef<Map<string, MayhemAugmentEvaluation>>(new Map());
+  const lastOverlayPickedSigRef = useRef<string>("");
+
+  useEffect(() => {
+    const timers = blurTimersRef.current;
+    return () => {
+      for (let i = 0; i < timers.length; i++) {
+        if (timers[i] !== null) {
+          window.clearTimeout(timers[i]!);
+          timers[i] = null;
+        }
+      }
+    };
+  }, []);
 
   // Guard against displaying Champion A's catalog while Champion B is loading
   const activeCatalog = useMemo(
@@ -233,10 +257,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         setCatalog(res);
       } catch (err) {
         if (reqId !== catalogReqRef.current) return;
-        onToast(
-          err instanceof Error ? err.message : `Could not load OP.GG augments for ${champ}`,
-          "warn"
-        );
+        const msg = err instanceof Error ? err.message : `Could not load augments for ${champ}`;
+        setEvalError(msg);
+        onToast(msg, "warn");
       } finally {
         if (reqId === catalogReqRef.current) {
           setLoadingCatalog(false);
@@ -374,15 +397,20 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     return () => window.clearTimeout(t);
   }, [overlayState, makeOfferKey]);
 
-  // Reflect augments picked inside the standalone HUD overlay back into local history
+  // Reflect augments newly picked inside the standalone HUD overlay back into local history
   useEffect(() => {
-    if (!overlayState || overlayState.picked_augments.length === 0) return;
+    if (!overlayState) return;
     if (
       overlayState.champion_name &&
       overlayState.champion_name.toLowerCase() !== championName.toLowerCase()
     ) {
       return;
     }
+    const sig = `${championName.toLowerCase()}|${overlayState.picked_augments.join("|")}`;
+    if (sig === lastOverlayPickedSigRef.current) return;
+    lastOverlayPickedSigRef.current = sig;
+    if (overlayState.picked_augments.length === 0) return;
+
     const missing = overlayState.picked_augments.filter(
       (p) => !pickedAugments.some((localP) => localP.toLowerCase() === p.toLowerCase())
     );
@@ -472,11 +500,11 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       evalReqRef.current += 1;
       setRawEvaluation(cachedHit);
       setEvaluating(false);
+      setEvalError("");
       if (lastSyncedCacheKeyRef.current === cacheKey || overlayMatchesCurrentOffer) {
         lastSyncedCacheKeyRef.current = cacheKey;
         return;
       }
-      // Keep the backend HUD overlay synchronized on cache hits without triggering OCR echo
       const syncReqId = evalReqRef.current;
       const syncTimer = window.setTimeout(async () => {
         try {
@@ -486,8 +514,10 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           lastSyncedCacheKeyRef.current = cacheKey;
           evalCacheRef.current.set(cacheKey, res);
           setRawEvaluation(res);
-        } catch {
-          // Keep instant cached result on transient HUD sync failure
+          setEvalError("");
+        } catch (err) {
+          if (syncReqId !== evalReqRef.current) return;
+          setEvalError(err instanceof Error ? err.message : "Failed to sync augment evaluation.");
         }
       }, 60);
       return () => window.clearTimeout(syncTimer);
@@ -499,12 +529,14 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       lastSyncedCacheKeyRef.current = cacheKey;
       setRawEvaluation(curOverlay.evaluation);
       setEvaluating(false);
+      setEvalError("");
       return;
     }
 
     const reqId = ++evalReqRef.current;
     const timer = window.setTimeout(async () => {
       setEvaluating(true);
+      setEvalError("");
       try {
         recordLocalOfferKey(championName, slotQueries);
         const res = await api.evaluateMayhemAugments(buildEvalPayload());
@@ -517,8 +549,10 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         map.set(cacheKey, res);
         lastSyncedCacheKeyRef.current = cacheKey;
         setRawEvaluation(res);
-      } catch {
-        // Keep previous evaluation on transient error
+        setEvalError("");
+      } catch (err) {
+        if (reqId !== evalReqRef.current) return;
+        setEvalError(err instanceof Error ? err.message : "Failed to evaluate augments.");
       } finally {
         if (reqId === evalReqRef.current) {
           setEvaluating(false);
@@ -544,21 +578,25 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   ]);
 
   const handleClearSlots = useCallback(() => {
+    evalReqRef.current += 1;
+    setEvaluating(false);
+    setEvalError("");
     lastSyncedCacheKeyRef.current = "";
     localSubmittedOfferKeysRef.current.clear();
     setSlotQueries(["", "", ""]);
     setSlotRefreshes([true, true, true]);
     setRawEvaluation(null);
-    void api.overlayAction({ action: "clear_offer" }).then((st) => onOverlayStateChange?.(st)).catch(() => {});
+    void api
+      .overlayAction({ action: "clear_offer" })
+      .then((st) => onOverlayStateChange?.(st))
+      .catch((err) => {
+        setEvalError(err instanceof Error ? err.message : "Could not clear overlay offer.");
+      });
   }, [onOverlayStateChange]);
 
   // Fast In-Game Hotkeys: 1/2/3 jump straight into Slot 1/2/3, C clears slots
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && champSearchOpen) {
-        setChampSearchOpen(false);
-        return;
-      }
       if (champSearchOpen || document.querySelector(".backdrop")) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -584,18 +622,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       onLiveGameUpdate(res.live_game);
       if (res.live_game.in_game && res.live_game.champion_name) {
         setManualSel({ champ: "", liveKey: res.live_game.champion_name.toLowerCase() });
-        onToast(
-          `Synced live game: ${res.live_game.champion_name} (Lvl ${res.live_game.level})`,
-          "success"
-        );
+        onToast(`Synced ${res.live_game.champion_name} (Lv ${res.live_game.level})`, "success");
       } else {
-        onToast(
-          "No active League match on port 2999 right now — manual champion mode ready.",
-          "info"
-        );
+        onToast("No active match detected.", "info");
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Could not probe live match.", "warn");
+      onToast(err instanceof Error ? err.message : "Could not check live match.", "warn");
     } finally {
       setSyncingLive(false);
     }
@@ -603,8 +635,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
 
   const handleSelectChampion = useCallback(
     (name: string) => {
+      evalReqRef.current += 1;
+      setEvaluating(false);
+      setEvalError("");
       lastSyncedCacheKeyRef.current = "";
       lastOcrSigRef.current = "";
+      lastOverlayPickedSigRef.current = "";
       localSubmittedOfferKeysRef.current.clear();
       setManualSel({ champ: name, liveKey: liveChampKey });
       setChampSearchOpen(false);
@@ -633,7 +669,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       return next;
     });
     setFocusedSlot(null);
-    // Auto-advance focus to next empty slot for super fast in-game entry
     window.setTimeout(() => {
       const nextEmpty = [0, 1, 2].find(
         (i) => i !== slotIdx && i > slotIdx && !slotInputRefs.current[i]?.value.trim()
@@ -647,6 +682,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   const handleSlotRerolledInGame = useCallback(
     (slotIdx: number) => {
       const oldName = slotQueries[slotIdx].trim();
+      const remainingOffered = slotQueries.map((q, idx) => (idx === slotIdx ? "" : q.trim()));
+      const hasRemaining = remainingOffered.some(Boolean);
+
       lastSyncedCacheKeyRef.current = "";
       recordLocalOfferKey(championName, slotQueries);
       if (oldName) {
@@ -665,15 +703,29 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         next[slotIdx] = "";
         return next;
       });
+      if (!hasRemaining) {
+        evalReqRef.current += 1;
+        setEvaluating(false);
+        setRawEvaluation(null);
+      }
+
       void api
         .overlayAction({ action: "refresh_slot", slot_index: slotIdx })
+        .then((st) => {
+          if (!hasRemaining) {
+            return api.overlayAction({ action: "clear_offer" });
+          }
+          return st;
+        })
         .then((st) => onOverlayStateChange?.(st))
-        .catch(() => {});
+        .catch((err) => {
+          setEvalError(err instanceof Error ? err.message : "Could not sync rerolled slot.");
+        });
       window.setTimeout(() => {
         slotInputRefs.current[slotIdx]?.focus();
       }, 20);
       if (oldName) {
-        onToast(`Marked "${oldName}" seen & Slot ${slotIdx + 1} refresh used — enter new card`, "info");
+        onToast(`Marked "${oldName}" seen`, "info");
       }
     },
     [championName, slotQueries, recordLocalOfferKey, updateCurrentHistory, onOverlayStateChange, onToast]
@@ -683,6 +735,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     (pickedName: string) => {
       const cleanPicked = pickedName.trim();
       if (!cleanPicked) return;
+      evalReqRef.current += 1;
+      setEvaluating(false);
+      setEvalError("");
       lastSyncedCacheKeyRef.current = "";
       localSubmittedOfferKeysRef.current.clear();
       const others = slotQueries
@@ -691,13 +746,15 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       const matchedSlotIdx = slotQueries.findIndex(
         (q) => q.trim().toLowerCase() === cleanPicked.toLowerCase()
       );
+      const nextPicked = currentHistory.picked.includes(cleanPicked)
+        ? currentHistory.picked
+        : [...currentHistory.picked, cleanPicked];
+      lastOverlayPickedSigRef.current = `${championName.toLowerCase()}|${nextPicked.slice(0, 4).join("|")}`;
       updateCurrentHistory((prev) => {
-        const nextPicked = prev.picked.includes(cleanPicked)
-          ? prev.picked
-          : [...prev.picked, cleanPicked];
+        const p = prev.picked.includes(cleanPicked) ? prev.picked : [...prev.picked, cleanPicked];
         const nextSeen = new Set(prev.seen);
         others.forEach((o) => nextSeen.add(o));
-        return { picked: nextPicked, seen: Array.from(nextSeen) };
+        return { picked: p, seen: Array.from(nextSeen) };
       });
       setSlotQueries(["", "", ""]);
       setSlotRefreshes([true, true, true]);
@@ -710,10 +767,63 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           champion_name: championName,
         })
         .then((st) => onOverlayStateChange?.(st))
-        .catch(() => {});
-      onToast(`Locked in "${cleanPicked}" — slots reset for your next augment level!`, "success");
+        .catch((err) => {
+          setEvalError(err instanceof Error ? err.message : "Could not sync picked augment.");
+        });
+      onToast(`Picked "${cleanPicked}"`, "success");
     },
-    [slotQueries, championName, updateCurrentHistory, onOverlayStateChange, onToast]
+    [slotQueries, currentHistory.picked, championName, updateCurrentHistory, onOverlayStateChange, onToast]
+  );
+
+  const handleRemovePicked = useCallback(
+    (name: string) => {
+      const nextPicked = currentHistory.picked.filter((x) => x !== name);
+      const nextSeen = currentHistory.seen;
+      lastSyncedCacheKeyRef.current = "";
+      lastOverlayPickedSigRef.current = `${championName.toLowerCase()}|${nextPicked.join("|")}`;
+      setHistoryByChamp((prevMap) => {
+        const next = { picked: nextPicked, seen: nextSeen };
+        saveMatchHistory(championName, next);
+        return { ...prevMap, [champHistoryKey]: next };
+      });
+      void api
+        .overlayAction({
+          action: "set_picked",
+          picked_augments: nextPicked,
+          already_seen: Array.from(new Set([...nextPicked, ...nextSeen])),
+          champion_name: championName,
+        })
+        .then((st) => onOverlayStateChange?.(st))
+        .catch((err) => {
+          setEvalError(err instanceof Error ? err.message : "Could not sync removed augment.");
+        });
+    },
+    [currentHistory, championName, champHistoryKey, onOverlayStateChange]
+  );
+
+  const handleRemoveSeen = useCallback(
+    (name: string) => {
+      const nextPicked = currentHistory.picked;
+      const nextSeen = currentHistory.seen.filter((x) => x !== name);
+      lastSyncedCacheKeyRef.current = "";
+      setHistoryByChamp((prevMap) => {
+        const next = { picked: nextPicked, seen: nextSeen };
+        saveMatchHistory(championName, next);
+        return { ...prevMap, [champHistoryKey]: next };
+      });
+      void api
+        .overlayAction({
+          action: "set_picked",
+          picked_augments: nextPicked,
+          already_seen: Array.from(new Set([...nextPicked, ...nextSeen])),
+          champion_name: championName,
+        })
+        .then((st) => onOverlayStateChange?.(st))
+        .catch((err) => {
+          setEvalError(err instanceof Error ? err.message : "Could not sync seen augment list.");
+        });
+    },
+    [currentHistory, championName, champHistoryKey, onOverlayStateChange]
   );
 
   const handleAddFromTierList = useCallback((aug: MayhemCatalogAugment) => {
@@ -733,8 +843,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
   }, []);
 
   const handleResetMatch = useCallback(() => {
+    evalReqRef.current += 1;
+    setEvaluating(false);
+    setEvalError("");
     lastSyncedCacheKeyRef.current = "";
     lastOcrSigRef.current = "";
+    lastOverlayPickedSigRef.current = "";
     localSubmittedOfferKeysRef.current.clear();
     updateCurrentHistory(() => ({ picked: [], seen: [] }));
     setSlotQueries(["", "", ""]);
@@ -743,50 +857,11 @@ export const MayhemInGameView = memo(function MayhemInGameView({
     void api
       .overlayAction({ action: "reset_match" })
       .then((st) => onOverlayStateChange?.(st))
-      .catch(() => {});
-    onToast("Cleared match seen/picked history.", "info");
+      .catch((err) => {
+        setEvalError(err instanceof Error ? err.message : "Could not reset match history.");
+      });
+    onToast("Match history cleared.", "info");
   }, [updateCurrentHistory, onOverlayStateChange, onToast]);
-
-  const handleDealRandomOffer = useCallback(() => {
-    if (!activeCatalog || activeCatalog.augments.length === 0) {
-      onToast("Loading augment catalog — try again in a moment.", "info");
-      return;
-    }
-    const seenLower = new Set(combinedSeen.map((s) => s.toLowerCase()));
-    const available = activeCatalog.augments.filter((a) => !seenLower.has(a.name.toLowerCase()));
-
-    const viableRarities = (["silver", "gold", "prismatic"] as const).filter(
-      (r) => available.filter((a) => a.rarity === r).length >= 3
-    );
-    const targetRarity =
-      viableRarities.length > 0
-        ? viableRarities[Math.floor(Math.random() * viableRarities.length)]
-        : "all";
-
-    let pool =
-      targetRarity !== "all"
-        ? available.filter((a) => a.rarity === targetRarity)
-        : available;
-    if (pool.length < 3) {
-      pool = available.length >= 3 ? available : activeCatalog.augments;
-    }
-    const shuffled = [...pool];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    const dealt = shuffled.slice(0, 3);
-    if (dealt.length === 0) return;
-
-    setSlotQueries([dealt[0]?.name || "", dealt[1]?.name || "", dealt[2]?.name || ""]);
-    setSlotRefreshes([true, true, true]);
-    setFocusedSlot(null);
-    const label =
-      targetRarity !== "all"
-        ? `${targetRarity[0].toUpperCase()}${targetRarity.slice(1)} `
-        : "";
-    onToast(`Dealt 3 random ${label}augments for ${championName} — check your verdict!`, "info");
-  }, [activeCatalog, combinedSeen, championName, onToast]);
 
   const handleToggleHudOverlay = useCallback(async () => {
     setTogglingOverlay(true);
@@ -803,9 +878,9 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       onToast(
         next.visible
           ? next.native_overlay_supported
-            ? "In-Game Augment HUD visible (always on top)"
-            : "Opened floating Augment HUD popup window"
-          : "In-Game Augment HUD hidden",
+            ? "Overlay HUD shown"
+            : "Opened HUD popup window"
+          : "Overlay HUD hidden",
         "info"
       );
     } catch (err) {
@@ -1124,21 +1199,10 @@ export const MayhemInGameView = memo(function MayhemInGameView({
       <div className="panel mayhem-evaluator-panel">
         <div className="mayhem-offer-toolbar">
           <span className="field-hint" style={{ margin: 0 }}>
-            {!evaluation ? "Enter 3 offered augments or pick below" : "Augment Offer"}
+            {!evaluation ? "Enter offered augments or add below" : "Augment Offer"}
           </span>
 
           <div className="mayhem-offer-actions">
-            <button
-              id="mayhem-deal-random-btn"
-              type="button"
-              className="btn btn--ghost"
-              style={{ padding: "5px 10px", fontSize: 12 }}
-              onClick={handleDealRandomOffer}
-              disabled={!activeCatalog || activeCatalog.augments.length < 3}
-              title="Deal 3 random unseen augments to practice pick vs refresh math"
-            >
-              <Dices size={12} /> Random 3
-            </button>
             {activeOffered.length > 0 && (
               <button
                 id="mayhem-clear-slots-btn"
@@ -1146,7 +1210,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                 className="btn btn--ghost"
                 style={{ padding: "5px 10px", fontSize: 12 }}
                 onClick={handleClearSlots}
-                title="Clear all 3 offer slots (Shortcut: C)"
+                title="Clear offer slots (C)"
               >
                 <RotateCcw size={12} /> Clear
               </button>
@@ -1154,67 +1218,78 @@ export const MayhemInGameView = memo(function MayhemInGameView({
           </div>
         </div>
 
-        {/* Instant Decision & Refresh Recommendation Hero Banner */}
+        {(evalError || overlayState?.last_scan_error) && (
+          <div className="mayhem-error-strip" role="alert">
+            <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+            <span>{evalError || overlayState?.last_scan_error}</span>
+            {evalError && (
+              <button
+                type="button"
+                className="mayhem-error-dismiss"
+                onClick={() => setEvalError("")}
+                aria-label="Dismiss error"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Instant Decision & Refresh Recommendation Banner */}
         {evaluation && (
           <div
             id="mayhem-verdict-banner"
             className={`mayhem-verdict-banner ${verdictToneClass}`}
             aria-live="polite"
           >
-            <div className="mayhem-verdict-main">
-              <div className="mayhem-verdict-eyebrow">
-                <span>
-                  {evaluation.should_refresh
-                    ? "REFRESH RECOMMENDED"
-                    : evaluation.recommended_pick
-                    ? "KEEP & LOCK IN"
-                    : "SELECT AUGMENTS"}
-                </span>
-                <span>·</span>
-                <span>
-                  {evaluation.active_rarity !== "unknown"
-                    ? `${evaluation.active_rarity.toUpperCase()} POOL`
-                    : "CHAMPION POOL"}
-                </span>
-              </div>
-              <h2 id="mayhem-verdict-headline" className="mayhem-verdict-headline">
-                {evaluation.headline}
-              </h2>
-              <p className="mayhem-verdict-detail">{evaluation.detail}</p>
-            </div>
-
-            <div className="mayhem-verdict-kpis">
-              <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Upgrade %</span>
-                <span id="mayhem-kpi-upgrade" className="mayhem-kpi-val">
-                  {evaluation.upgrade_probability_pct.toFixed(0)}%
-                </span>
-              </div>
-              <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">S+/S %</span>
-                <span className="mayhem-kpi-val">{evaluation.top_tier_hit_pct.toFixed(0)}%</span>
-              </div>
-              <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">S+ %</span>
-                <span className="mayhem-kpi-val">{evaluation.s_plus_hit_pct.toFixed(0)}%</span>
-              </div>
-              <div className="mayhem-kpi-box">
-                <span className="mayhem-kpi-label">Unseen</span>
-                <span className="mayhem-kpi-val">
-                  {evaluation.pool_remaining}
-                  {evaluation.expected_strength_gain > 0 && (
-                    <span className="mayhem-kpi-sub">
-                      +{evaluation.expected_strength_gain.toFixed(1)} avg
-                    </span>
+            <div className="mayhem-verdict-top">
+              <div className="mayhem-verdict-main">
+                <div className="mayhem-verdict-eyebrow">
+                  <span>
+                    {evaluation.should_refresh
+                      ? "REFRESH"
+                      : evaluation.recommended_pick
+                      ? "LOCK IN"
+                      : "SELECT"}
+                  </span>
+                  {evaluation.active_rarity !== "unknown" && (
+                    <>
+                      <span>·</span>
+                      <span>{evaluation.active_rarity.toUpperCase()}</span>
+                    </>
                   )}
-                </span>
+                </div>
+                <h2 id="mayhem-verdict-headline" className="mayhem-verdict-headline">
+                  {evaluation.headline}
+                </h2>
+                <p className="mayhem-verdict-detail">{evaluation.detail}</p>
+              </div>
+
+              <div className="mayhem-verdict-kpis">
+                <div className="mayhem-kpi-box">
+                  <span className="mayhem-kpi-label">Upgrade %</span>
+                  <span id="mayhem-kpi-upgrade" className="mayhem-kpi-val">
+                    {evaluation.upgrade_probability_pct.toFixed(0)}%
+                  </span>
+                </div>
+                <div className="mayhem-kpi-box">
+                  <span className="mayhem-kpi-label">Unseen</span>
+                  <span className="mayhem-kpi-val">
+                    {evaluation.pool_remaining}
+                    {evaluation.expected_strength_gain > 0 && (
+                      <span className="mayhem-kpi-sub">
+                        +{evaluation.expected_strength_gain.toFixed(1)}
+                      </span>
+                    )}
+                  </span>
+                </div>
               </div>
             </div>
 
             {evaluation.top_chase_targets.length > 0 && (
               <div className="mayhem-chase-row">
                 <span className="kpi-label" style={{ whiteSpace: "nowrap" }}>
-                  Top Unseen Chase Targets:
+                  Chase:
                 </span>
                 <div className="mayhem-chase-chips">
                   {evaluation.top_chase_targets.map((t) => {
@@ -1232,13 +1307,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                           );
                           if (found) handleAddFromTierList(found);
                         }}
-                        title={`${t.name} (${t.grade} · Strength ${t.strength_score}/100${
+                        title={`${t.name} (${t.grade} · ${t.strength_score}/100${
                           showDelta
-                            ? ` · Context ${delta > 0 ? "+" : ""}${delta.toFixed(1)} vs base ${(
+                            ? ` · ${delta > 0 ? "+" : ""}${delta.toFixed(1)} vs ${(
                                 t.base_strength_score ?? t.strength_score
                               ).toFixed(0)}`
                             : ""
-                        }) — click to add to an offer slot`}
+                        })`}
                       >
                         <AugmentIcon name={t.name} iconUrl={t.icon_url} size={18} />
                         <span className={gradeClass(t.grade)}>{t.grade}</span>
@@ -1275,7 +1350,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                 slotSuggestions.length === 1 &&
                 slotSuggestions[0].name.toLowerCase() === val.trim().toLowerCase()
               );
-            const actionClass = ev
+            const actionClass = ev?.matched
               ? ev.slot_action === "LOCK_IN"
                 ? "mayhem-slot-card--lock"
                 : ev.slot_action === "KEEP_BACKUP"
@@ -1328,11 +1403,21 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     className="mayhem-slot-input"
                     value={val}
                     onFocus={() => {
+                      const prevTimer = blurTimersRef.current[slotIdx];
+                      if (prevTimer !== null) {
+                        window.clearTimeout(prevTimer);
+                        blurTimersRef.current[slotIdx] = null;
+                      }
                       setFocusedSlot(slotIdx);
                       setHighlightIdx(0);
                     }}
                     onBlur={() => {
-                      window.setTimeout(() => {
+                      const prevTimer = blurTimersRef.current[slotIdx];
+                      if (prevTimer !== null) {
+                        window.clearTimeout(prevTimer);
+                      }
+                      blurTimersRef.current[slotIdx] = window.setTimeout(() => {
+                        blurTimersRef.current[slotIdx] = null;
                         setFocusedSlot((curr) => (curr === slotIdx ? null : curr));
                       }, 150);
                     }}
@@ -1362,7 +1447,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         }
                       }
                     }}
-                    placeholder={`Type Slot ${slotIdx + 1} augment...`}
+                    placeholder={`Slot ${slotIdx + 1} augment...`}
                     autoComplete="off"
                   />
 
@@ -1386,7 +1471,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                           <div className="mayhem-autocomplete-text">
                             <span className="mayhem-autocomplete-name">{sug.name}</span>
                             <span className="mayhem-autocomplete-sub">
-                              {sug.rarity !== "unknown" ? sug.rarity : "augment"} · Strength{" "}
+                              {sug.rarity !== "unknown" ? sug.rarity : "augment"} ·{" "}
                               {sug.strength_score.toFixed(0)}
                             </span>
                           </div>
@@ -1441,9 +1526,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                                   className={`mayhem-delta-chip ${
                                     delta > 0 ? "mayhem-delta-chip--pos" : "mayhem-delta-chip--neg"
                                   }`}
-                                  title={`Context adjustment (${delta > 0 ? "+" : ""}${delta.toFixed(
-                                    1
-                                  )}) over baseline OP.GG score ${(
+                                  title={`Context ${delta > 0 ? "+" : ""}${delta.toFixed(1)} vs base ${(
                                     ev.base_strength_score ?? ev.strength_score
                                   ).toFixed(0)}`}
                                 >
@@ -1456,53 +1539,6 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                       </div>
                     </div>
 
-                    {ev.matched && (() => {
-                      const isLockedOutranked =
-                        evaluation?.verdict === "LOCK_IN" &&
-                        ev.slot_action === "KEEP_BACKUP" &&
-                        ev.rank > 1;
-                      const tagVariant =
-                        isLockedOutranked && ev.tier >= 2
-                          ? "no_refresh_left"
-                          : ev.slot_action.toLowerCase();
-                      return (
-                        <div
-                          className={`mayhem-slot-action-tag mayhem-slot-action-tag--${tagVariant}`}
-                        >
-                          {ev.slot_action === "LOCK_IN" && (
-                            <>
-                              <CheckCircle2 size={12} /> LOCK IN
-                            </>
-                          )}
-                          {ev.slot_action === "KEEP_BACKUP" &&
-                            (isLockedOutranked ? (
-                              ev.tier <= 1 ? (
-                                <>
-                                  <ShieldCheck size={12} /> BACKUP
-                                </>
-                              ) : (
-                                <span>SKIP · LOCK #1</span>
-                              )
-                            ) : (
-                              <>
-                                <ShieldCheck size={12} /> BACKUP
-                              </>
-                            ))}
-                          {ev.slot_action === "FREE_ROLL" && (
-                            <>
-                              <Dices size={12} /> FREE-ROLL
-                            </>
-                          )}
-                          {ev.slot_action === "REFRESH" && (
-                            <>
-                              <RefreshCw size={12} /> REFRESH
-                            </>
-                          )}
-                          {ev.slot_action === "NO_REFRESH_LEFT" && <span>NO REROLL</span>}
-                        </div>
-                      );
-                    })()}
-
                     <p className="mayhem-slot-reason">{ev.reason}</p>
 
                     <div className="mayhem-slot-footer-btns">
@@ -1510,6 +1546,12 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                         type="button"
                         className={`btn ${isBest ? "btn--emerald" : "btn--ghost"}`}
                         style={{ padding: "5px 10px", fontSize: 11.5, flex: 1 }}
+                        disabled={!ev.matched}
+                        title={
+                          ev.matched
+                            ? `Pick ${ev.name}`
+                            : "Select a listed augment before picking"
+                        }
                         onClick={() => handleCommitPicked(ev.name)}
                       >
                         <Check size={12} /> Pick
@@ -1520,7 +1562,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                           className="btn btn--ghost"
                           style={{ padding: "5px 10px", fontSize: 11.5 }}
                           onClick={() => handleSlotRerolledInGame(slotIdx)}
-                          title="Clicked refresh on this slot in-game: mark old card seen and enter the replacement"
+                          title="Mark slot rerolled and clear"
                         >
                           <RefreshCw size={11} /> Rerolled
                         </button>
@@ -1532,7 +1574,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                     <span>
                       {evaluating
                         ? "Evaluating..."
-                        : `Press ${slotIdx + 1} to type or click "+" below`}
+                        : `Press ${slotIdx + 1} or add from list`}
                     </span>
                   </div>
                 )}
@@ -1545,18 +1587,13 @@ export const MayhemInGameView = memo(function MayhemInGameView({
         {(pickedAugments.length > 0 || seenAugments.length > 0) && (
           <div className="mayhem-history-bar">
             <div className="mayhem-history-chips">
-              <span className="kpi-label">Match Tracking ({combinedSeen.length} excluded):</span>
+              <span className="kpi-label">Excluded ({combinedSeen.length}):</span>
               {pickedAugments.map((name) => (
                 <span key={`p-${name}`} className="mayhem-history-chip mayhem-history-chip--picked">
                   <Check size={11} /> {name}
                   <button
                     type="button"
-                    onClick={() =>
-                      updateCurrentHistory((prev) => ({
-                        ...prev,
-                        picked: prev.picked.filter((x) => x !== name),
-                      }))
-                    }
+                    onClick={() => handleRemovePicked(name)}
                     aria-label={`Remove picked ${name}`}
                   >
                     <X size={10} />
@@ -1568,12 +1605,7 @@ export const MayhemInGameView = memo(function MayhemInGameView({
                   Seen: {name}
                   <button
                     type="button"
-                    onClick={() =>
-                      updateCurrentHistory((prev) => ({
-                        ...prev,
-                        seen: prev.seen.filter((x) => x !== name),
-                      }))
-                    }
+                    onClick={() => handleRemoveSeen(name)}
                     aria-label={`Remove seen ${name}`}
                   >
                     <X size={10} />

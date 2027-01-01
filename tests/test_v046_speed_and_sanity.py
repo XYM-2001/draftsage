@@ -172,7 +172,7 @@ async def test_gemini_provider_reuses_client_and_uses_native_async_fast_config(m
     gen_cfg = captured_kwargs[0]["generation_config"]
     assert gen_cfg["thinking_level"] == "minimal"
     assert gen_cfg["thinking_summaries"] == "none"
-    assert gen_cfg["max_output_tokens"] == 650
+    assert gen_cfg["max_output_tokens"] == 1200
 
     # Changing API key cleanly replaces cached client; aclose() closes aio client
     secrets.set_runtime("GEMINI_API_KEY", "key-2")

@@ -69,6 +69,7 @@ class LLMRouter:
         self._response_cache: dict[str, tuple[float, LLMCallResult, int]] = {}
         # In-flight coalescing so duplicate concurrent calls share 1 paid LLM request
         self._inflight: dict[str, asyncio.Task[tuple[LLMCallResult, list[FailoverEvent]]]] = {}
+        self._inflight_waiters: dict[str, int] = {}
 
         self._providers: dict[str, LLMProvider] = {}
         self.rebuild_providers()
@@ -364,8 +365,33 @@ class LLMRouter:
         ordered = self._ordered_enabled_providers()
         effective_cache = self.enable_response_cache if use_cache is None else use_cache
 
+        async def _await_coalesced(
+            key: str,
+            shared_task: asyncio.Task[tuple[LLMCallResult, list[FailoverEvent]]],
+        ) -> tuple[LLMCallResult, list[FailoverEvent]] | None:
+            self._inflight_waiters[key] = self._inflight_waiters.get(key, 0) + 1
+            caller_cancelled = False
+            try:
+                return await asyncio.shield(shared_task)
+            except asyncio.CancelledError:
+                if shared_task.cancelled():
+                    return None
+                caller_cancelled = True
+                raise
+            finally:
+                remaining = self._inflight_waiters.get(key, 1) - 1
+                if remaining <= 0:
+                    self._inflight_waiters.pop(key, None)
+                    if self._inflight.get(key) is shared_task:
+                        self._inflight.pop(key, None)
+                    if caller_cancelled and not shared_task.done():
+                        shared_task.cancel()
+                else:
+                    self._inflight_waiters[key] = remaining
+
         # Check semantic cache & in-flight coalescing before spending tokens on identical board states
         cache_key: str | None = None
+        coalesced_retry = False
         if effective_cache and user_prompt:
             eligible = self._first_eligible_remote_provider(ordered)
             if eligible is not None:
@@ -392,22 +418,26 @@ class LLMRouter:
                     )
                 existing_task = self._inflight.get(cache_key)
                 if existing_task is not None and not existing_task.done():
-                    res, evts = await asyncio.shield(existing_task)
-                    hit_pid = res.provider_id
-                    if hit_pid != "statistical_fallback":
-                        self._cache_hits[hit_pid] = self._cache_hits.get(hit_pid, 0) + 1
-                        self._session_tokens_saved[hit_pid] = (
-                            self._session_tokens_saved.get(hit_pid, 0) + max(0, res.usage.total_tokens)
+                    shared_res = await _await_coalesced(cache_key, existing_task)
+                    if shared_res is None:
+                        coalesced_retry = True
+                    else:
+                        res, evts = shared_res
+                        hit_pid = res.provider_id
+                        if hit_pid != "statistical_fallback":
+                            self._cache_hits[hit_pid] = self._cache_hits.get(hit_pid, 0) + 1
+                            self._session_tokens_saved[hit_pid] = (
+                                self._session_tokens_saved.get(hit_pid, 0) + max(0, res.usage.total_tokens)
+                            )
+                        return (
+                            LLMCallResult(
+                                payload=res.payload.model_copy(deep=True),
+                                provider_id=res.provider_id,
+                                model_used=res.model_used,
+                                usage=TokenUsage(cached=True),
+                            ),
+                            list(evts),
                         )
-                    return (
-                        LLMCallResult(
-                            payload=res.payload.model_copy(deep=True),
-                            provider_id=res.provider_id,
-                            model_used=res.model_used,
-                            usage=TokenUsage(cached=True),
-                        ),
-                        list(evts),
-                    )
 
         async def _execute() -> tuple[LLMCallResult, list[FailoverEvent]]:
             failover_events: list[FailoverEvent] = []
@@ -562,16 +592,24 @@ class LLMRouter:
                 f"All configured LLM providers failed: {skipped_reasons}"
             )
 
-        if cache_key is None:
+        if cache_key is None or coalesced_retry:
             return await _execute()
 
         task = asyncio.create_task(_execute())
+
+        def _swallow_exc(t: asyncio.Task[Any]) -> None:
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except BaseException:
+                    pass
+
+        task.add_done_callback(_swallow_exc)
         self._inflight[cache_key] = task
-        try:
-            return await task
-        finally:
-            if self._inflight.get(cache_key) is task:
-                self._inflight.pop(cache_key, None)
+        shared_res = await _await_coalesced(cache_key, task)
+        if shared_res is None:
+            return await _execute()
+        return shared_res
 
     async def route_structured_json(
         self,

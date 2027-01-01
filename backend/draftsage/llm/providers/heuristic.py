@@ -9,6 +9,7 @@ ally picks & hovers, and both allied & enemy 5-champion composition profiles.
 from __future__ import annotations
 
 import math
+import re
 import time
 from typing import Any
 
@@ -377,16 +378,25 @@ class StatisticalFallbackProvider(LLMProvider):
             if v
         }
 
+        from draftsage.services.ddragon import _CORE_CHAMPIONS
+
+        canonical_name_by_low = {name.lower(): name for _, _, name, _, _, _ in _CORE_CHAMPIONS}
+
         def _add_tag(entry: dict[str, Any], tag_name: str) -> None:
             if tag_name not in entry["fit_tags"]:
                 entry["fit_tags"].append(tag_name)
 
-        def _find_meta_stat(cname_low: str, fallback_wr: float = 51.0) -> dict[str, Any]:
+        def _find_meta_stat(
+            cname_low: str,
+            fallback_wr: float = 51.0,
+            display_name: str = "",
+        ) -> dict[str, Any]:
             found = meta_by_low.get(cname_low)
             if found is not None:
                 return found
+            canon = canonical_name_by_low.get(cname_low) or display_name or cname_low.title()
             return {
-                "champion_name": cname_low.title(),
+                "champion_name": canon,
                 "win_rate": round(fallback_wr, 1),
                 "win_rate_rank": 0,
                 "tier": 2,
@@ -395,8 +405,14 @@ class StatisticalFallbackProvider(LLMProvider):
             }
 
         def _ensure_entry(stat: dict[str, Any], same_role: bool) -> dict[str, Any]:
-            name = stat["champion_name"]
-            entry = threat_scores.get(name)
+            raw_name = str(stat.get("champion_name", "") or "")
+            name_low = raw_name.lower()
+            canon = (
+                meta_by_low.get(name_low, {}).get("champion_name")
+                or canonical_name_by_low.get(name_low)
+                or raw_name
+            )
+            entry = threat_scores.get(name_low)
             if entry is None:
                 wr = float(stat.get("win_rate", 50.0))
                 br = float(stat.get("ban_rate", 5.0))
@@ -431,8 +447,9 @@ class StatisticalFallbackProvider(LLMProvider):
                     fit_tags.append("TOP_WR_BAN")
                 if presence >= 22.0 and pr >= min_pick_rate:
                     fit_tags.append("HIGH_PRESENCE")
+                stat_copy = {**stat, "champion_name": canon} if canon and raw_name != canon else stat
                 entry = {
-                    "stat": stat,
+                    "stat": stat_copy,
                     "score": base,
                     "base_score": base,
                     "raw_base_score": raw_base,
@@ -457,7 +474,9 @@ class StatisticalFallbackProvider(LLMProvider):
                     "presence": round(presence, 1),
                     "same_role": same_role,
                 }
-                threat_scores[name] = entry
+                threat_scores[name_low] = entry
+            elif canon and entry["stat"].get("champion_name") != canon:
+                entry["stat"] = {**entry["stat"], "champion_name": canon}
             return entry
 
         for stat in meta_stats:
@@ -478,10 +497,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 raw_d = float(w.get("delta", -2.5))
                 my_wr = float(w.get("win_rate", 46.5))
                 delta = abs(raw_d) if raw_d != 0.0 else max(1.0, 50.0 - my_wr)
-                opp_stat = _find_meta_stat(opp_low, 100.0 - my_wr)
-                if opp_stat.get("champion_name", "").lower() == opp_low:
-                    opp_stat = {**opp_stat, "champion_name": opp}
-                entry = _ensure_entry(opp_stat, same_role=True)
+                opp_stat = _find_meta_stat(opp_low, 100.0 - my_wr, display_name=opp)
+                entry = _ensure_entry(opp_stat, same_role=(opp_low in lane_meta_low))
                 add_pts = min(28.0 - entry["hover_bonus"], delta * 5.8)
                 if add_pts > 0:
                     entry["score"] += add_pts
@@ -574,9 +591,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 raw_d = float(w.get("delta", -2.5))
                 ally_wr = float(w.get("win_rate", 46.5))
                 delta = abs(raw_d) if raw_d != 0.0 else max(1.0, 50.0 - ally_wr)
-                opp_stat = _find_meta_stat(opp_low, 100.0 - ally_wr)
-                if opp_stat.get("champion_name", "").lower() == opp_low:
-                    opp_stat = {**opp_stat, "champion_name": opp}
+                opp_stat = _find_meta_stat(opp_low, 100.0 - ally_wr, display_name=opp)
                 opp_role = str(opp_stat.get("role") or "").upper()
                 if ally_role:
                     is_same_role = ally_role == role
@@ -676,9 +691,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 if opp_low in never_ban_lower:
                     continue
                 delta = abs(float(weak.get("delta", -2.5)))
-                opp_stat = _find_meta_stat(opp_low, 100.0 - float(weak.get("win_rate", 47.0)))
-                if opp_stat.get("champion_name", "").lower() == opp_low:
-                    opp_stat = {**opp_stat, "champion_name": opp}
+                opp_stat = _find_meta_stat(opp_low, 100.0 - float(weak.get("win_rate", 47.0)), display_name=opp)
                 entry = _ensure_entry(opp_stat, same_role=True)
                 add_pts = min(9.0 - entry["pool_bonus"], delta * 2.6)
                 if add_pts > 0:
@@ -707,7 +720,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     for stat in r_stats:
                         cname = str(stat.get("champion_name", "") or "")
                         low = cname.lower()
-                        if not cname or low in never_ban_lower or cname in threat_scores:
+                        if not cname or low in never_ban_lower or low in threat_scores:
                             continue
                         raw_pr = stat.get("pick_rate")
                         pr = 5.0 if raw_pr is None else float(raw_pr)
@@ -804,63 +817,81 @@ class StatisticalFallbackProvider(LLMProvider):
             wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {stat_role})" if wr_rank else "")
             if hover_threats:
                 tag = "Hover Counter Ban"
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", hover_threats[0])
+                planned = self_intent or "pick"
                 rationale = (
-                    f"{name} holds {wr_label} and directly counters your planned {self_intent or 'pick'} "
-                    f"({hover_threats[0]})."
+                    f"Hard-counters your planned {planned} ({wr_match.group(1)}% WR)."
+                    if wr_match
+                    else f"Shuts down your planned {planned} in lane."
                 )
             elif ally_threats:
                 tag = "Team Counter Ban"
-                rationale = (
-                    f"{name} holds {wr_label} and directly punishes your team draft ({'; '.join(ally_threats[:2])})."
-                )
+                first_ally = ally_threats[0].split("(")[0].removeprefix("Counters ally ").strip()
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", ally_threats[0])
+                if len(ally_threats) >= 2:
+                    second_ally = ally_threats[1].split("(")[0].removeprefix("Counters ally ").strip()
+                    rationale = f"Punishes both {first_ally} and {second_ally} in draft."
+                elif wr_match:
+                    rationale = f"Counters allied {first_ally} ({wr_match.group(1)}% WR)."
+                else:
+                    rationale = f"Strong counter into allied {first_ally}."
             elif synergy_denials:
                 tag = "Combo Denial Ban"
+                combo_raw = synergy_denials[0].split("(")[0].removeprefix("Denies ").removesuffix(" combo").strip()
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", synergy_denials[0])
                 rationale = (
-                    f"{name} holds {wr_label} and completes a dangerous enemy pairing ({synergy_denials[0]})."
+                    f"Breaks up the {combo_raw} duo ({wr_match.group(1)}% WR)."
+                    if wr_match
+                    else f"Denies the dangerous {combo_raw} synergy."
                 )
             elif "COMP_PUNISHER" in item["fit_tags"]:
                 tag = "Comp Shield Ban"
-                rationale = (
-                    f"{name} holds {wr_label} and severely threatens your hovered team comp ({comp_denials[0]})."
-                )
+                c0 = comp_denials[0] if comp_denials else ""
+                if "AD-heavy" in c0:
+                    rationale = "Stacks armor and punishes your AD-heavy comp."
+                elif "AP-heavy" in c0:
+                    rationale = "Stacks MR and shuts down your AP-heavy draft."
+                elif "immobile" in c0:
+                    rationale = "Easily dives your immobile carry without peel."
+                else:
+                    rationale = f"{c0.rstrip('.')}." if c0 else "Punishes a major weakness in your hovered comp."
             elif "FIRST_PICK_DENY" in item["fit_tags"]:
                 tag = "First-Pick Power Ban"
-                rationale = (
-                    f"{name} holds {wr_label} and is a prime Blue-side B1 OP blind pick "
-                    f"({comp_denials[0] if comp_denials else 'high presence power pick'})."
-                )
+                rationale = "Denies Blue-side B1 priority on a strong blind pick."
             elif wr >= 52.3:
                 tag = "Top Win-Rate Ban"
                 rationale = (
-                    f"{name} leads {role} with {wr_label} ({stat.get('ban_rate', 8.0)}% BR), "
-                    f"outperforming lower-WR popularity picks in actual match outcomes."
+                    f"High-priority {stat_role} threat with {float(stat.get('ban_rate', 8.0)):.1f}% ban presence."
                 )
             elif "FLEX_THREAT" in item["fit_tags"]:
                 tag = "Flex Threat Ban"
+                c0 = comp_denials[0] if comp_denials else ""
+                roles_match = re.search(r"\(([A-Z/]+)\)", c0)
                 rationale = (
-                    f"{name} holds {wr_label} and threatens multi-role draft flex deception "
-                    f"({comp_denials[0] if comp_denials else 'multi-lane blind flexibility'})."
+                    f"Removes a high-priority {roles_match.group(1)} flex threat."
+                    if roles_match
+                    else "Removes a high-priority multi-role flex threat."
                 )
             elif comp_denials:
                 tag = "Comp Shield Ban"
-                rationale = (
-                    f"{name} holds {wr_label} and severely threatens your hovered team comp ({comp_denials[0]})."
-                )
+                rationale = f"{comp_denials[0].rstrip('.')}."
             elif style_shields:
                 tag = "Playstyle Shield Ban"
-                rationale = (
-                    f"{name} holds {wr_label} — {style_shields[0].lower()}."
-                )
+                rationale = f"{style_shields[0].rstrip('.')}."
             elif pool_threats:
                 tag = "Pool Protector Ban"
+                p_raw = pool_threats[0].split("(")[0].removeprefix("Counters your ").strip()
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", pool_threats[0])
                 rationale = (
-                    f"{name} holds {wr_label} and threatens your personal pool ({'; '.join(pool_threats[:2])})."
+                    f"Checks your {p_raw} comfort pick ({wr_match.group(1)}% WR)."
+                    if wr_match
+                    else f"Checks your {p_raw} comfort pick."
                 )
             else:
                 tag = "High-Threat Ban"
                 rationale = (
-                    f"{name} combines {wr_label} with {stat.get('ban_rate', 10.0)}% ban rate "
-                    f"and {stat.get('pick_rate', 8.0)}% pick rate."
+                    f"Consistent {stat_role} threat at {float(stat.get('pick_rate', 8.0)):.1f}% pick "
+                    f"and {float(stat.get('ban_rate', 10.0)):.1f}% ban rate."
                 )
 
             conf = self._calibrate_confidence(item["score"], mode="ban", rank=idx, top_score=top_score)
@@ -2809,7 +2840,7 @@ class StatisticalFallbackProvider(LLMProvider):
         selection_pool = list(scored)
         is_crit_ap = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ap >= 3)
         is_crit_ad = skew_severity == "critical" or (not has_explicit_skew and allies_pure_ad >= 3)
-        if needed_dmg == "AD" and is_crit_ap:
+        if needed_dmg == "AD" and is_crit_ap and role != "UTILITY":
             non_ap = [c for c in scored if c["damage_type"] != "AP"]
             if len(non_ap) >= 4:
                 selection_pool = non_ap
@@ -2818,6 +2849,51 @@ class StatisticalFallbackProvider(LLMProvider):
             if len(non_ad) >= 4:
                 selection_pool = non_ad
         return selection_pool
+
+    @staticmethod
+    def _compress_comp_reason(raw_reason: str) -> str:
+        """Compress a verbose comp_reason into a short natural esports clause."""
+        low = raw_reason.lower()
+        if "crucial ad dps" in low or "balances ap-heavy" in low:
+            return "fixes your AP-heavy comp"
+        if "physical/mixed dps" in low:
+            return "adds mixed DPS for an AP-heavy squad"
+        if "crucial ap magic" in low or "balances ad-heavy" in low:
+            return "fixes your AD-heavy comp"
+        if "mixed magic/physical" in low:
+            return "adds mixed magic threat vs armor"
+        if "primary engage" in low:
+            return "adds primary engage"
+        if "anchors frontline" in low:
+            return "adds needed frontline"
+        if "heavy ad" in low:
+            return "counters enemy heavy AD"
+        if "heavy ap" in low:
+            return "checks enemy heavy AP"
+        if "multi-tank" in low:
+            return "shreds enemy tanks"
+        if "dive/assassins" in low:
+            return "shuts down enemy dive"
+        if "healing sustain" in low:
+            return "checks enemy sustain"
+        if "breaks enemy shields" in low:
+            return "breaks enemy shields"
+        if "heavy cc" in low:
+            return "neutralizes enemy CC"
+        if "hard-cc deficit" in low:
+            return "adds missing hard CC"
+        if "key enemy channels" in low:
+            return "interrupts enemy channels"
+        if "high-mobility dashes" in low:
+            return "locks down enemy dashes"
+        if "key enemy projectiles" in low:
+            return "blocks key projectiles"
+        if "melee clump" in low:
+            return "punishes melee clumps"
+        if "safe blind pick" in low:
+            return "safe blind pick"
+        short = raw_reason.split("—")[0].strip().rstrip(".")
+        return short[:1].lower() + short[1:] if short else ""
 
     @staticmethod
     def build_pick_recommendation(
@@ -2843,50 +2919,81 @@ class StatisticalFallbackProvider(LLMProvider):
         )
 
         m_delta = float(item.get("matchup_delta_mean", item["counter_delta"]))
-        parts: list[str] = []
-        wr_label = f"{item['meta_wr']:.1f}% OP.GG {role} WR" + (
-            f" (#{item['wr_rank']} in role)" if item["wr_rank"] else ""
-        )
-        parts.append(wr_label)
+        matched_enemy_cnt = int(item.get("matched_enemy_count", 0) or 0)
+        vs_pos = list(item.get("vs_pos") or [])
+        syn_pos = list(item.get("syn_pos") or [])
+
+        clauses: list[str] = []
         if item["comp_reasons"]:
-            parts.append(item["comp_reasons"][0])
+            c_txt = StatisticalFallbackProvider._compress_comp_reason(str(item["comp_reasons"][0]))
+            if c_txt:
+                clauses.append(c_txt)
         if m_delta > 0:
             if direct_enemy_opp and direct_enemy_status == "predicted":
-                parts.append(f"+{m_delta}% avg counter edge vs guessed {role} ({direct_enemy_opp}) & enemy comp")
+                if matched_enemy_cnt <= 1:
+                    clauses.append(f"edges likely {direct_enemy_opp} (+{m_delta:.1f}%)")
+                else:
+                    clauses.append(f"edges likely {direct_enemy_opp} & comp (+{m_delta:.1f}% avg)")
+            elif direct_enemy_opp and matched_enemy_cnt <= 1:
+                clauses.append(f"beats {direct_enemy_opp} (+{m_delta:.1f}% lane)")
             elif direct_enemy_opp:
-                parts.append(f"+{m_delta}% avg counter edge vs {direct_enemy_opp} & enemy team")
+                clauses.append(f"beats {direct_enemy_opp} & enemies (+{m_delta:.1f}% avg)")
+            elif vs_pos and matched_enemy_cnt <= 1:
+                first_opp = vs_pos[0].split("(")[0].lstrip("~").strip()
+                clauses.append(f"beats {first_opp} (+{m_delta:.1f}%)")
+            elif vs_pos:
+                clauses.append(f"+{m_delta:.1f}% edge into enemy picks")
             else:
-                parts.append(f"+{m_delta}% avg counter edge vs enemy picks")
+                clauses.append(f"+{m_delta:.1f}% edge vs enemy team")
         if item["synergy_delta"] > 0:
             if ally_lane_partner and is_bot_duo:
-                parts.append(f"+{item['synergy_delta']}% duo/team synergy with {ally_lane_partner} & squad")
+                clauses.append(f"strong duo with {ally_lane_partner}")
+            elif syn_pos:
+                first_ally = syn_pos[0].split("(")[0].strip()
+                clauses.append(f"clean synergy with {first_ally}" if first_ally else "clean teamfight synergy")
             else:
-                parts.append(f"+{item['synergy_delta']}% synergy lift with allies")
+                clauses.append("clean teamfight synergy")
 
         is_cold = bool(item.get("is_cold_form"))
         is_rusty = bool(item.get("is_rusty"))
         days_ago = item.get("days_since_played")
-        ev_d = float(item.get("raw_ev_delta", 0.0) or 0.0)
-        if not is_cold and item["personal_games"] > 0 and item["personal_wr"] is not None:
-            ev_note = f", +{ev_d:.1f}% vs baseline" if ev_d >= 2.0 else ""
-            if item["mastery_pts"] > 0:
-                parts.append(
-                    f"your match history ({item['personal_wr']}% WR over {item['personal_games']} games{ev_note}, "
-                    f"{item['mastery_pts']:,} mastery pts)"
-                )
-            else:
-                parts.append(
-                    f"your match history ({item['personal_wr']}% WR over {item['personal_games']} games{ev_note})"
-                )
-        elif not is_cold and not is_rusty and item["mastery_pts"] >= 10_000:
-            parts.append(f"your active mastery pool ({item['mastery_pts']:,} mastery pts)")
-
         s_note = str(item.get("style_note") or "").strip()
         s_score = float(item.get("style_score", 0.0) or 0.0)
-        if s_note and abs(s_score) >= 2.0:
-            parts.append(s_note)
+
+        personal_clause = ""
+        if not is_cold and item["personal_games"] >= 2 and item["personal_wr"] is not None and item["personal_wr"] >= 50.0:
+            personal_clause = f"strong {item['personal_wr']:.0f}% personal WR"
+        elif not is_cold and not is_rusty and item["mastery_pts"] >= 25_000:
+            personal_clause = "proven mastery comfort"
+
+        if s_note and s_score >= 2.0:
+            clauses.append(s_note)
+        if personal_clause and len(clauses) < 3:
+            clauses.append(personal_clause)
+
+        clauses = clauses[:3]
+        if not clauses:
+            rationale = f"Top meta option in {role} with reliable laning and clean teamfight impact."
+        elif len(clauses) == 1:
+            lead = clauses[0][:1].upper() + clauses[0][1:]
+            if lead.lower().startswith(("beats ", "edges ", "fixes ", "adds ", "checks ", "counters ", "shreds ", "shuts ", "breaks ", "neutralizes ", "interrupts ", "locks ", "blocks ", "punishes ", "fits ", "matches ", "aligns ")):
+                rationale = f"Strong meta pick that {clauses[0]}."
+            else:
+                rationale = f"{lead}."
+        elif len(clauses) == 2:
+            lead = clauses[0][:1].upper() + clauses[0][1:]
+            connector = " and " if not clauses[1].startswith("+") else " with "
+            rationale = f"{lead}{connector}{clauses[1]}."
+        else:
+            lead = clauses[0][:1].upper() + clauses[0][1:]
+            rationale = f"{lead}, {clauses[1]}, and {clauses[2]}."
 
         item_fit_tags = item.get("fit_tags") or []
+        style_clash_note = (
+            f"Style clash: {s_note[:1].upper() + s_note[1:]}."
+            if (s_note and s_score <= -1.8)
+            else ""
+        )
         if item["comp_penalty_warn"]:
             tradeoff = f"{item['comp_penalty_warn']}; only pick if teammates adjust damage profile."
         elif is_cold and item["personal_wr"] is not None:
@@ -2898,6 +3005,8 @@ class StatisticalFallbackProvider(LLMProvider):
             tradeoff = f"Suboptimal duo pairing ({item['syn_neg'][0]}); play around scaling spikes."
         elif "BLIND_RISK" in item_fit_tags:
             tradeoff = "Exposed to sharp lane counter-picks; manage wave states defensively and track jungle."
+        elif style_clash_note:
+            tradeoff = f"{style_clash_note[:-1]}; adapt pacing around your win condition."
         elif item.get("sylas_warn"):
             tradeoff = "Enemy Sylas gets high value stealing your ultimate; track his hijack cooldown in fights."
         elif "immobile" in item["traits"] and has_dive_or_assassin:
@@ -2916,6 +3025,9 @@ class StatisticalFallbackProvider(LLMProvider):
         else:
             tradeoff = "Balanced lane/teamfight profile; tune defensive rune shard to primary lane threat."
 
+        if style_clash_note and "Style clash:" not in tradeoff:
+            tradeoff = f"{tradeoff.rstrip('.')} ({s_note})."
+
         return ChampionRecommendation(
             rank=rank,
             champion_name=item["name"],
@@ -2933,7 +3045,7 @@ class StatisticalFallbackProvider(LLMProvider):
             personal_win_rate=item["personal_wr"],
             personal_games=item["personal_games"],
             mastery_points=item["mastery_pts"],
-            rationale="Combines " + ", ".join(parts) + ".",
+            rationale=rationale,
             synergy_notes=item["synergy_notes"][:3]
             or [f"Flexible fit alongside {', '.join(ally_champs[:3]) or 'current comp'}"],
             counter_notes=item["counter_notes"][:3]
@@ -3046,7 +3158,7 @@ class StatisticalFallbackProvider(LLMProvider):
         else:
             opp_summary = "unrevealed opponents"
 
-        ally_desc = ", ".join(ally_champs) if ally_champs else "your team"
+        ally_part = f" and allied picks ({', '.join(ally_champs)})" if ally_champs else ""
         comp_headline = ""
         if needed_dmg == "AD" and (skew_severity == "critical" or allies_pure_ap >= 3):
             comp_headline = f" Prioritized AD physical DPS to fix {allies_pure_ap}-AP comp skew."
@@ -3063,7 +3175,7 @@ class StatisticalFallbackProvider(LLMProvider):
             turn_type="pick",
             strategic_summary=(
                 f"Holistic comp, counter, synergy, win-rate & personal-EV analysis for {role} evaluating {len(scored)} candidates "
-                f"against {opp_summary} and allied picks ({ally_desc}).{comp_headline}"
+                f"against {opp_summary}{ally_part}.{comp_headline}"
             ),
             team_comp_gap=context.get(
                 "team_comp_gap", "Balanced damage profile and reliable engage."

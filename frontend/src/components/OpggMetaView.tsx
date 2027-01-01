@@ -4,13 +4,22 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Layers,
   RefreshCw,
   Search,
-  Sparkles,
-  TrendingUp,
   X,
 } from "lucide-react";
-import { Fragment, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { OpggMetaResponse } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
@@ -22,6 +31,7 @@ interface OpggMetaViewProps {
   error?: string;
   unavailableNames: Set<string>;
   hidePersonalForm?: boolean;
+  toolbarLeading?: ReactNode;
   onRefresh: () => void;
   onCopyChampion: (name: string) => boolean | void | Promise<boolean | void>;
   onInspectAugments?: (championName: string) => void;
@@ -33,13 +43,19 @@ type SortKey = "win_rate_rank" | "win_rate" | "pick_rate" | "ban_rate" | "tier";
 const AUGMENT_TIER_GRADES = ["S+", "S", "A", "B", "C", "D"];
 const AUGMENT_TIER_CLS = ["splus", "s", "a", "b", "c", "d"];
 
+function normalizeDelta(value: number): number {
+  return Math.abs(value) < 0.05 ? 0 : value;
+}
+
 interface OpggMetaRowProps {
   row: MetaRowData;
   taken: boolean;
+  canExpand: boolean;
   isExpanded: boolean;
   isCopied: boolean;
   isAramMode: boolean;
   isMayhemMode: boolean;
+  showContextCol: boolean;
   hidePersonalForm: boolean;
   colSpan: number;
   onToggleExpand: (championName: string) => void;
@@ -51,10 +67,12 @@ interface OpggMetaRowProps {
 const OpggMetaRow = memo(function OpggMetaRow({
   row,
   taken,
+  canExpand,
   isExpanded,
   isCopied,
   isAramMode,
   isMayhemMode,
+  showContextCol,
   hidePersonalForm,
   colSpan,
   onToggleExpand,
@@ -68,14 +86,22 @@ const OpggMetaRow = memo(function OpggMetaRow({
   return (
     <Fragment>
       <tr
-        className={`meta-row-clickable ${taken ? "meta-row--taken" : ""} ${
+        className={`${canExpand ? "meta-row-clickable" : ""} ${taken ? "meta-row--taken" : ""} ${
           isExpanded ? "meta-row--expanded" : ""
         }`}
-        onClick={() => onToggleExpand(row.champion_name)}
+        onClick={canExpand ? () => onToggleExpand(row.champion_name) : undefined}
       >
         <td className="mono">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {canExpand ? (
+              isExpanded ? (
+                <ChevronDown size={13} />
+              ) : (
+                <ChevronRight size={13} />
+              )
+            ) : (
+              <span style={{ width: 13, display: "inline-block" }} aria-hidden="true" />
+            )}
             <span className={`meta-rank-num ${row.win_rate_rank <= 3 ? "meta-rank-num--top" : ""}`}>
               {row.win_rate_rank}
             </span>
@@ -92,10 +118,9 @@ const OpggMetaRow = memo(function OpggMetaRow({
                 )}
                 {taken && <span className="taken-tag">{isAramMode ? "Ally Pick" : "Taken/Banned"}</span>}
               </div>
-              <div className="field-hint">
-                {row.role}
-                {row.games && row.games > 0 ? ` · ${row.games.toLocaleString()}g` : ""}
-              </div>
+              {row.games != null && row.games > 0 && (
+                <div className="field-hint mono">{row.games.toLocaleString()}g</div>
+              )}
             </div>
           </div>
         </td>
@@ -119,7 +144,7 @@ const OpggMetaRow = memo(function OpggMetaRow({
           <span className="tier-muted-pill">T{row.tier}</span>
         </td>
         <td className="mono" style={{ fontSize: 11.5 }}>
-          {!hidePersonalForm && row.personal_games > 0 ? (
+          {!hidePersonalForm && row.personal_games > 0 && row.personal_win_rate != null ? (
             <span style={{ color: "var(--gold-bright)" }}>
               {row.personal_win_rate}% ({row.personal_games}g)
             </span>
@@ -127,13 +152,13 @@ const OpggMetaRow = memo(function OpggMetaRow({
             <span style={{ color: "var(--text-muted)" }}>—</span>
           )}
         </td>
-        <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
-          {isMayhemMode
-            ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
-            : isAramMode
-            ? "Howling Abyss 5v5"
-            : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
-        </td>
+        {showContextCol && (
+          <td style={{ fontSize: 11.5, color: "var(--text-secondary)", maxWidth: 210 }}>
+            {isMayhemMode
+              ? (row.top_augments || []).slice(0, 2).map((a) => a.name).join(" · ") || "Augment flex"
+              : row.strong_against.slice(0, 2).map((e) => `${e.opponent} ${e.win_rate}%`).join(", ") || "—"}
+          </td>
+        )}
         <td onClick={(e) => e.stopPropagation()}>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             {isMayhemMode && onInspectAugments && (
@@ -141,17 +166,17 @@ const OpggMetaRow = memo(function OpggMetaRow({
                 type="button"
                 className="btn btn--ghost btn--icon"
                 onClick={() => onInspectAugments(row.champion_name)}
-                title={`Open In-Game Augments for ${row.champion_name}`}
+                title={`Inspect augments for ${row.champion_name}`}
                 aria-label={`Inspect augments for ${row.champion_name}`}
               >
-                <Sparkles size={13} />
+                <Layers size={13} />
               </button>
             )}
             <button
               type="button"
               className="btn btn--ghost btn--icon"
               onClick={() => onCopy(row.champion_name)}
-              title={`Copy ${row.champion_name} to clipboard`}
+              title={`Copy ${row.champion_name}`}
               aria-label={`Copy ${row.champion_name}`}
             >
               {isCopied ? <Check size={13} color="var(--emerald)" /> : <Copy size={13} />}
@@ -159,13 +184,13 @@ const OpggMetaRow = memo(function OpggMetaRow({
           </div>
         </td>
       </tr>
-      {isExpanded && (
+      {canExpand && isExpanded && (
         <tr className="meta-detail-row">
           <td colSpan={colSpan}>
             {isMayhemMode ? (
               <div className="meta-detail-inner">
                 <div className="meta-detail-header">
-                  <strong>Top ARAM: Mayhem Augments — {row.champion_name}</strong>
+                  <strong>Top Augments — {row.champion_name}</strong>
                   {onInspectAugments && (
                     <button
                       type="button"
@@ -173,7 +198,7 @@ const OpggMetaRow = memo(function OpggMetaRow({
                       style={{ padding: "4px 10px", fontSize: 11.5 }}
                       onClick={() => onInspectAugments(row.champion_name)}
                     >
-                      <Sparkles size={12} /> Open In-Game Augments
+                      <Layers size={12} /> Inspect Augments
                     </button>
                   )}
                 </div>
@@ -195,7 +220,7 @@ const OpggMetaRow = memo(function OpggMetaRow({
                     })
                   ) : (
                     <span className="field-hint">
-                      Open In-Game Augments to inspect the full live OP.GG augment tier list.
+                      Open Augments to view the full tier list.
                     </span>
                   )}
                 </div>
@@ -206,25 +231,29 @@ const OpggMetaRow = memo(function OpggMetaRow({
                   <h4 style={{ color: "var(--emerald)" }}>Strong Against</h4>
                   <div className="meta-chip-list">
                     {row.strong_against.length > 0 ? (
-                      row.strong_against.slice(0, 6).map((m) => (
-                        <button
-                          key={`s-${m.opponent}`}
-                          type="button"
-                          className="meta-matchup-chip meta-matchup-chip--good"
-                          onClick={() => onFilterOpponent(m.opponent)}
-                          title={`Filter table to ${m.opponent}`}
-                        >
-                          <span>{m.opponent}</span>
-                          <span className="mono">{m.win_rate.toFixed(1)}%</span>
-                          {m.delta !== 0 && (
-                            <span className="mono">
-                              {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
-                            </span>
-                          )}
-                        </button>
-                      ))
+                      row.strong_against.slice(0, 6).map((m) => {
+                        const delta = normalizeDelta(m.delta);
+                        return (
+                          <button
+                            key={`s-${m.opponent}`}
+                            type="button"
+                            className="meta-matchup-chip meta-matchup-chip--good"
+                            onClick={() => onFilterOpponent(m.opponent)}
+                            title={`Filter table to ${m.opponent}`}
+                          >
+                            <Search size={10} aria-hidden="true" />
+                            <span>{m.opponent}</span>
+                            <span className="mono">{m.win_rate.toFixed(1)}%</span>
+                            {delta !== 0 && (
+                              <span className="mono">
+                                {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
                     ) : (
-                      <span className="field-hint">No counter data available in this snapshot.</span>
+                      <span className="field-hint">No counter data.</span>
                     )}
                   </div>
                 </div>
@@ -233,25 +262,29 @@ const OpggMetaRow = memo(function OpggMetaRow({
                   <h4 style={{ color: "#fca5a5" }}>Weak Against</h4>
                   <div className="meta-chip-list">
                     {row.weak_against.length > 0 ? (
-                      row.weak_against.slice(0, 6).map((m) => (
-                        <button
-                          key={`w-${m.opponent}`}
-                          type="button"
-                          className="meta-matchup-chip meta-matchup-chip--bad"
-                          onClick={() => onFilterOpponent(m.opponent)}
-                          title={`Filter table to ${m.opponent}`}
-                        >
-                          <span>{m.opponent}</span>
-                          <span className="mono">{m.win_rate.toFixed(1)}%</span>
-                          {m.delta !== 0 && (
-                            <span className="mono">
-                              {m.delta > 0 ? `+${m.delta.toFixed(1)}` : m.delta.toFixed(1)}
-                            </span>
-                          )}
-                        </button>
-                      ))
+                      row.weak_against.slice(0, 6).map((m) => {
+                        const delta = normalizeDelta(m.delta);
+                        return (
+                          <button
+                            key={`w-${m.opponent}`}
+                            type="button"
+                            className="meta-matchup-chip meta-matchup-chip--bad"
+                            onClick={() => onFilterOpponent(m.opponent)}
+                            title={`Filter table to ${m.opponent}`}
+                          >
+                            <Search size={10} aria-hidden="true" />
+                            <span>{m.opponent}</span>
+                            <span className="mono">{m.win_rate.toFixed(1)}%</span>
+                            {delta !== 0 && (
+                              <span className="mono">
+                                {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
                     ) : (
-                      <span className="field-hint">No weak matchup data available.</span>
+                      <span className="field-hint">No weak matchup data.</span>
                     )}
                   </div>
                 </div>
@@ -260,27 +293,29 @@ const OpggMetaRow = memo(function OpggMetaRow({
                   <h4 style={{ color: "var(--gold-bright)" }}>Best Synergies</h4>
                   <div className="meta-chip-list">
                     {row.synergies.length > 0 ? (
-                      row.synergies.slice(0, 6).map((syn) => (
-                        <button
-                          key={`y-${syn.ally}`}
-                          type="button"
-                          className="meta-matchup-chip meta-matchup-chip--syn"
-                          onClick={() => onCopy(syn.ally)}
-                          title={`Copy ${syn.ally} to clipboard`}
-                        >
-                          <span>{syn.ally}</span>
-                          <span className="mono">{syn.win_rate.toFixed(1)}%</span>
-                          {syn.synergy_delta !== 0 && (
-                            <span className="mono">
-                              {syn.synergy_delta > 0
-                                ? `+${syn.synergy_delta.toFixed(1)}`
-                                : syn.synergy_delta.toFixed(1)}
-                            </span>
-                          )}
-                        </button>
-                      ))
+                      row.synergies.slice(0, 6).map((syn) => {
+                        const delta = normalizeDelta(syn.synergy_delta);
+                        return (
+                          <button
+                            key={`y-${syn.ally}`}
+                            type="button"
+                            className="meta-matchup-chip meta-matchup-chip--syn"
+                            onClick={() => onCopy(syn.ally)}
+                            title={`Copy ${syn.ally}`}
+                          >
+                            <Copy size={10} aria-hidden="true" />
+                            <span>{syn.ally}</span>
+                            <span className="mono">{syn.win_rate.toFixed(1)}%</span>
+                            {delta !== 0 && (
+                              <span className="mono">
+                                {delta > 0 ? `+${delta.toFixed(1)}` : delta.toFixed(1)}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
                     ) : (
-                      <span className="field-hint">No synergy data available.</span>
+                      <span className="field-hint">No synergy data.</span>
                     )}
                   </div>
                 </div>
@@ -299,10 +334,13 @@ export const OpggMetaView = memo(function OpggMetaView({
   error = "",
   unavailableNames,
   hidePersonalForm = false,
+  toolbarLeading,
   onRefresh,
   onCopyChampion,
   onInspectAugments,
 }: OpggMetaViewProps) {
+  const scopeKey = `${meta?.game_mode || ""}:${meta?.role || ""}`;
+  const [lastScopeKey, setLastScopeKey] = useState(scopeKey);
   const [copied, setCopied] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
   const deferredSearchQuery = useDeferredValue(searchQuery);
@@ -312,6 +350,16 @@ export const OpggMetaView = memo(function OpggMetaView({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
   const [expandedChamp, setExpandedChamp] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+
+  if (scopeKey !== lastScopeKey) {
+    setLastScopeKey(scopeKey);
+    setSearchQuery("");
+    setDmgFilter("ALL");
+    setHideTaken(false);
+    setSortKey("win_rate_rank");
+    setSortDir("asc");
+    setExpandedChamp(null);
+  }
 
   useEffect(() => {
     return () => {
@@ -394,14 +442,14 @@ export const OpggMetaView = memo(function OpggMetaView({
       return (
         <div className="loading-state">
           <div className="spinner" />
-          <span>Loading OP.GG win-rate meta leaderboard...</span>
+          <span>Loading meta...</span>
         </div>
       );
     }
     return (
       <div className="empty-state" role="alert">
         <AlertTriangle size={18} color="#fca5a5" />
-        <p>{error || "Could not load OP.GG win-rate meta leaderboard."}</p>
+        <p>{error || "Could not load OP.GG meta leaderboard."}</p>
         <button
           id="opgg-meta-retry-btn"
           type="button"
@@ -418,15 +466,15 @@ export const OpggMetaView = memo(function OpggMetaView({
   const dataSource = meta.data_source || meta.champions[0]?.data_source || "offline_meta_snapshot";
   const isAramMode = meta.game_mode === "aram" || meta.game_mode === "aram_mayhem" || meta.role === "ARAM";
   const isMayhemMode = meta.game_mode === "aram_mayhem";
-  const modeHeading = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM (Howling Abyss)" : meta.role;
+  const showContextCol = isMayhemMode || !isAramMode;
   const sourceLabel =
     dataSource === "opgg_mcp"
-      ? "OP.GG Live"
+      ? "Live"
       : dataSource === "opgg_cached"
-      ? "OP.GG Live (Cached)"
-      : "Offline Snapshot";
+      ? "Cached"
+      : "Offline";
   const hasFilters = Boolean(searchQuery.trim() || dmgFilter !== "ALL" || hideTaken);
-  const colSpan = isAramMode ? 8 : 9;
+  const colSpan = (isAramMode ? 7 : 8) + (showContextCol ? 1 : 0);
 
   const sortArrow = (key: SortKey) => {
     if (sortKey !== key) return "";
@@ -440,29 +488,6 @@ export const OpggMetaView = memo(function OpggMetaView({
 
   return (
     <div className="meta-view">
-      <div className="meta-view-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <TrendingUp size={15} color="var(--emerald)" />
-          <span style={{ fontWeight: 600, fontSize: 13 }}>{modeHeading}</span>
-          <span className="rec-engine-status">
-            {meta.ranking_priority === "win_rate" ? "WR > Tier" : "Tier"} ·{" "}
-            {hasFilters ? `${filteredChampions.length}/${meta.count}` : meta.count} · {sourceLabel}
-            {!isAramMode ? ` · Min ${meta.min_pick_rate}% PR` : ""}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="btn btn--ghost"
-          style={{ padding: "5px 10px", fontSize: 12 }}
-          onClick={onRefresh}
-          disabled={loading}
-          aria-busy={loading || undefined}
-        >
-          <RefreshCw size={12} className={loading ? "spin" : ""} />{" "}
-          {loading ? "Refreshing..." : "Refresh"}
-        </button>
-      </div>
-
       {error && (
         <div className="meta-error-banner" role="alert">
           <div className="meta-error-banner-text">
@@ -481,59 +506,85 @@ export const OpggMetaView = memo(function OpggMetaView({
         </div>
       )}
 
-      {/* Fast Search + Damage Profile & Availability Filter Bar */}
+      {/* Single Compact Filter & Toolbar Row */}
       <div className="meta-search-row">
-        <div className="meta-search-box">
-          <Search size={13} className="meta-search-icon" />
-          <input
-            id="opgg-meta-search"
-            type="text"
-            className="meta-search-input"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search champion (e.g. Jinx, Kai'Sa, Ahri)..."
-            aria-label="Search OP.GG champions"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              className="meta-search-clear"
-              onClick={() => setSearchQuery("")}
-              aria-label="Clear search"
-            >
-              <X size={12} />
-            </button>
-          )}
+        <div className="meta-toolbar-left">
+          {toolbarLeading}
+          <div className="meta-search-box">
+            <Search size={13} className="meta-search-icon" />
+            <input
+              id="opgg-meta-search"
+              type="text"
+              className="meta-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search champion..."
+              aria-label="Search OP.GG champions"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                className="meta-search-clear"
+                onClick={() => setSearchQuery("")}
+                aria-label="Clear search"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
         </div>
 
-        <div className="filter-pills">
-          {(["ALL", "AD", "AP", "MIXED", "UTILITY"] as DamageFilter[]).map((df) => (
-            <button
-              key={df}
-              type="button"
-              className={`pill-btn ${dmgFilter === df ? "pill-btn--active" : ""}`}
-              onClick={() => setDmgFilter(df)}
-            >
-              {df === "ALL" ? "All Dmg" : df}
-            </button>
-          ))}
-          {unavailableNames.size > 0 && (
-            <button
-              type="button"
-              className={`pill-btn ${hideTaken ? "pill-btn--gold" : ""}`}
-              onClick={() => setHideTaken((v) => !v)}
-              title="Hide champions already picked or banned in this draft"
-            >
-              Available Only
-            </button>
-          )}
+        <div className="meta-toolbar-right">
+          <div className="filter-pills">
+            {(["ALL", "AD", "AP", "MIXED", "UTILITY"] as DamageFilter[]).map((df) => (
+              <button
+                key={df}
+                type="button"
+                className={`pill-btn ${dmgFilter === df ? "pill-btn--active" : ""}`}
+                onClick={() => setDmgFilter(df)}
+              >
+                {df === "ALL" ? "All" : df === "MIXED" ? "MIX" : df === "UTILITY" ? "UTIL" : df}
+              </button>
+            ))}
+            {unavailableNames.size > 0 && (
+              <button
+                type="button"
+                className={`pill-btn ${hideTaken ? "pill-btn--gold" : ""}`}
+                onClick={() => setHideTaken((v) => !v)}
+                title="Hide champions already picked or banned"
+              >
+                Avail
+              </button>
+            )}
+          </div>
+
+          <span
+            className="rec-engine-status"
+            title={`${meta.ranking_priority === "win_rate" ? "WR > Tier" : "Tier"}${
+              !isAramMode ? ` · Min ${meta.min_pick_rate}% PR` : ""
+            }`}
+          >
+            {hasFilters ? `${filteredChampions.length}/${meta.count}` : meta.count} · {sourceLabel}
+          </span>
+
+          <button
+            type="button"
+            className="btn btn--ghost btn--icon"
+            onClick={onRefresh}
+            disabled={loading}
+            aria-busy={loading || undefined}
+            aria-label="Refresh OP.GG meta"
+            title="Refresh meta"
+          >
+            <RefreshCw size={12} className={loading ? "spin" : ""} />
+          </button>
         </div>
       </div>
 
       <div className={`meta-table-wrap ${loading ? "meta-table-wrap--refreshing" : ""}`}>
         {filteredChampions.length === 0 ? (
           <div className="empty-state" style={{ padding: "28px 16px", display: "grid", gap: 8, justifyItems: "center" }}>
-            <p style={{ margin: 0 }}>No champions match your current search or filter.</p>
+            <p style={{ margin: 0 }}>No champions match the current filter.</p>
             <button
               type="button"
               className="btn btn--ghost"
@@ -557,7 +608,7 @@ export const OpggMetaView = memo(function OpggMetaView({
                     className={`meta-sort-btn ${sortKey === "win_rate_rank" ? "meta-sort-btn--active" : ""}`}
                     onClick={() => handleToggleSort("win_rate_rank")}
                   >
-                    WR #{sortArrow("win_rate_rank")}
+                    #{sortArrow("win_rate_rank")}
                   </button>
                 </th>
                 <th>Champion</th>
@@ -567,7 +618,7 @@ export const OpggMetaView = memo(function OpggMetaView({
                     className={`meta-sort-btn ${sortKey === "win_rate" ? "meta-sort-btn--active" : ""}`}
                     onClick={() => handleToggleSort("win_rate")}
                   >
-                    Win Rate{sortArrow("win_rate")}
+                    WR{sortArrow("win_rate")}
                   </button>
                 </th>
                 <th aria-sort={ariaSort("pick_rate")}>
@@ -599,29 +650,39 @@ export const OpggMetaView = memo(function OpggMetaView({
                     Tier{sortArrow("tier")}
                   </button>
                 </th>
-                <th>Your Form</th>
-                <th>{isMayhemMode ? "Top Mayhem Augments" : isAramMode ? "Mode Notes" : "Top Counters"}</th>
+                <th>Form</th>
+                {showContextCol && <th>{isMayhemMode ? "Top Augments" : "Top Counters"}</th>}
                 <th />
               </tr>
             </thead>
             <tbody>
-              {filteredChampions.map(({ row, nameLow }) => (
-                <OpggMetaRow
-                  key={row.champion_name}
-                  row={row}
-                  taken={unavailableNames.has(nameLow)}
-                  isExpanded={expandedChamp === row.champion_name}
-                  isCopied={copied === row.champion_name}
-                  isAramMode={isAramMode}
-                  isMayhemMode={isMayhemMode}
-                  hidePersonalForm={hidePersonalForm}
-                  colSpan={colSpan}
-                  onToggleExpand={handleToggleExpand}
-                  onCopy={handleCopy}
-                  onFilterOpponent={handleFilterOpponent}
-                  onInspectAugments={onInspectAugments}
-                />
-              ))}
+              {filteredChampions.map(({ row, nameLow }) => {
+                const hasDetail =
+                  isMayhemMode ||
+                  row.strong_against.length > 0 ||
+                  row.weak_against.length > 0 ||
+                  row.synergies.length > 0 ||
+                  (row.top_augments?.length ?? 0) > 0;
+                return (
+                  <OpggMetaRow
+                    key={row.champion_name}
+                    row={row}
+                    taken={unavailableNames.has(nameLow)}
+                    canExpand={hasDetail}
+                    isExpanded={hasDetail && expandedChamp === row.champion_name}
+                    isCopied={copied === row.champion_name}
+                    isAramMode={isAramMode}
+                    isMayhemMode={isMayhemMode}
+                    showContextCol={showContextCol}
+                    hidePersonalForm={hidePersonalForm}
+                    colSpan={colSpan}
+                    onToggleExpand={handleToggleExpand}
+                    onCopy={handleCopy}
+                    onFilterOpponent={handleFilterOpponent}
+                    onInspectAugments={onInspectAugments}
+                  />
+                );
+              })}
             </tbody>
           </table>
         )}

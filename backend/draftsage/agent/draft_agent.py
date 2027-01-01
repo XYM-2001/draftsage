@@ -395,9 +395,20 @@ class DraftAdvisorAgent:
                 draft, profile, enrich_live_matchups=enrich_live_matchups
             )
 
-        role = (draft.local_role or profile.primary_role or "MIDDLE").upper()
-        if role not in _ROLES:
-            role = "MIDDLE"
+        raw_local_role = (draft.local_role or "").strip().upper()
+        raw_profile_role = (profile.primary_role or "").strip().upper()
+        if raw_local_role in _ROLES:
+            role = raw_local_role
+        elif raw_profile_role in _ROLES:
+            role = raw_profile_role
+        else:
+            taken_roles = {
+                (s.assigned_role or "").strip().upper()
+                for s in draft.my_team
+                if not s.is_self and (s.assigned_role or "").strip().upper() in _ROLES
+            }
+            open_roles = [r for r in _ROLES if r not in taken_roles]
+            role = open_roles[0] if len(open_roles) == 1 else "MIDDLE"
         turn_type = turn_override or draft.turn_action_type or "pick"
         if turn_type not in {"ban", "pick"}:
             turn_type = "pick"
@@ -482,6 +493,20 @@ class DraftAdvisorAgent:
             unavailable |= {a for a in allies_hovered if a}
             if self_intent_champion:
                 unavailable.add(self_intent_champion)
+        elif turn_type == "pick" and allies_hovered:
+            self_low_keep = self_intent_champion.lower()
+            ally_hover_excl = {a for a in allies_hovered if a and a.lower() != self_low_keep}
+            if ally_hover_excl:
+                base_unavail_low = {u.lower() for u in unavailable}
+                hover_excl_low = {a.lower() for a in ally_hover_excl}
+                remaining_role_cands = [
+                    m
+                    for m in full_lane_meta
+                    if m.champion_name.lower() not in base_unavail_low
+                    and m.champion_name.lower() not in hover_excl_low
+                ]
+                if len(remaining_role_cands) >= MIN_RECOMMENDATION_CHOICES:
+                    unavailable |= ally_hover_excl
         unavailable_low = {u.lower() for u in unavailable}
 
         # 4. Optimal Joint 5-Slot Role Inference for BOTH teams using picks, hovers, AND per-player bans!
@@ -862,6 +887,17 @@ class DraftAdvisorAgent:
                     ordered.append(item)
             return ordered[:limit]
 
+        role_meta_by_role: dict[str, dict[str, ChampionMetaStats]] = {
+            r_name.upper(): {e.champion_name.lower(): e for e in r_stats}
+            for r_name, r_stats in all_roles_meta.items()
+        }
+        enemy_weak_cross_fb: set[str] = set()
+        enemy_strong_cross_fb: set[str] = set()
+        pred_weak_cross_fb: set[str] = set()
+        pred_strong_cross_fb: set[str] = set()
+        self_intent_weak_cross_fb = False
+        ally_hover_weak_cross_fb: set[str] = set()
+
         # Seed from 0ms cached live OP.GG data & lane snapshots first so Stage 1 non-LLM push is instant!
         enemy_role_by_name = {
             info_dict["champion"].lower(): r_key
@@ -870,37 +906,52 @@ class DraftAdvisorAgent:
         for enemy_name in enemy_champs:
             erole = enemy_role_by_name.get(enemy_name.lower(), role)
             cached_live = self.opgg.get_cached_champion_analysis(enemy_name, erole)
-            base_meta = cross_role_lookup.get(enemy_name.lower())
+            role_meta = role_meta_by_role.get(erole.upper(), {}).get(enemy_name.lower())
+            base_meta = role_meta if role_meta is not None else cross_role_lookup.get(enemy_name.lower())
             base_weak = [w.model_dump(mode="json") for w in base_meta.weak_against[:20]] if (base_meta and base_meta.weak_against) else []
             base_strong = [s.model_dump(mode="json") for s in base_meta.strong_against[:20]] if (base_meta and base_meta.strong_against) else []
             if cached_live and cached_live.weak_against:
-                enemy_board_weaknesses[enemy_name] = _merge_matchup_edges(base_weak, cached_live.weak_against, 30)
+                seed_weak = base_weak if role_meta is not None else []
+                enemy_board_weaknesses[enemy_name] = _merge_matchup_edges(seed_weak, cached_live.weak_against, 30)
             elif base_weak:
                 enemy_board_weaknesses[enemy_name] = base_weak[:30]
+                if role_meta is None:
+                    enemy_weak_cross_fb.add(enemy_name)
             if cached_live and cached_live.strong_against:
-                enemy_board_strengths[enemy_name] = _merge_matchup_edges(base_strong, cached_live.strong_against, 25)
+                seed_strong = base_strong if role_meta is not None else []
+                enemy_board_strengths[enemy_name] = _merge_matchup_edges(seed_strong, cached_live.strong_against, 25)
             elif base_strong:
                 enemy_board_strengths[enemy_name] = base_strong[:25]
+                if role_meta is None:
+                    enemy_strong_cross_fb.add(enemy_name)
 
         for pred in predicted_lane_opponents:
             pname = pred["champion"]
             cached_live = self.opgg.get_cached_champion_analysis(pname, role)
-            base_meta = cross_role_lookup.get(pname.lower())
+            role_meta = role_meta_by_role.get(role.upper(), {}).get(pname.lower())
+            base_meta = role_meta if role_meta is not None else cross_role_lookup.get(pname.lower())
             base_weak = [w.model_dump(mode="json") for w in base_meta.weak_against[:15]] if (base_meta and base_meta.weak_against) else []
             base_strong = [s.model_dump(mode="json") for s in base_meta.strong_against[:15]] if (base_meta and base_meta.strong_against) else []
             if cached_live and cached_live.weak_against:
-                predicted_enemy_weaknesses[pname] = _merge_matchup_edges(base_weak, cached_live.weak_against, 20)
+                seed_weak = base_weak if role_meta is not None else []
+                predicted_enemy_weaknesses[pname] = _merge_matchup_edges(seed_weak, cached_live.weak_against, 20)
             elif base_weak:
                 predicted_enemy_weaknesses[pname] = base_weak[:20]
+                if role_meta is None:
+                    pred_weak_cross_fb.add(pname)
             if cached_live and cached_live.strong_against:
-                predicted_enemy_strengths[pname] = _merge_matchup_edges(base_strong, cached_live.strong_against, 20)
+                seed_strong = base_strong if role_meta is not None else []
+                predicted_enemy_strengths[pname] = _merge_matchup_edges(seed_strong, cached_live.strong_against, 20)
             elif base_strong:
                 predicted_enemy_strengths[pname] = base_strong[:20]
+                if role_meta is None:
+                    pred_strong_cross_fb.add(pname)
 
         ally_role_by_name = {
             info_dict["champion"].lower(): r_key
             for r_key, info_dict in ally_role_assignments.items()
         }
+        ally_syn_cross_fb: set[str] = set()
         for ally_name in ally_champs:
             arole = ally_role_by_name.get(ally_name.lower(), "")
             cached_syns = (
@@ -909,10 +960,13 @@ class DraftAdvisorAgent:
                 else None
             )
             merged_map: dict[str, dict[str, Any]] = {}
-            a_meta = cross_role_lookup.get(ally_name.lower())
-            if a_meta and a_meta.synergies:
+            a_role_meta = role_meta_by_role.get(arole.upper(), {}).get(ally_name.lower()) if arole else None
+            a_meta = a_role_meta if a_role_meta is not None else cross_role_lookup.get(ally_name.lower())
+            if (a_role_meta is not None or not cached_syns) and a_meta and a_meta.synergies:
                 for edge in a_meta.synergies[:12]:
                     merged_map[edge.ally.lower()] = edge.model_dump(mode="json")
+                if a_role_meta is None and not cached_syns:
+                    ally_syn_cross_fb.add(ally_name)
             if cached_syns:
                 for edge in cached_syns[:24]:
                     merged_map[edge.ally.lower()] = edge.model_dump(mode="json")
@@ -923,16 +977,20 @@ class DraftAdvisorAgent:
         self_intent_weaknesses: list[dict[str, Any]] = []
         if turn_type == "ban" and self_intent_champion:
             cached_self = self.opgg.get_cached_champion_analysis(self_intent_champion, role)
-            s_meta = cross_role_lookup.get(self_intent_champion.lower())
+            s_role_meta = role_meta_by_role.get(role.upper(), {}).get(self_intent_champion.lower())
+            s_meta = s_role_meta if s_role_meta is not None else cross_role_lookup.get(self_intent_champion.lower())
             base_self_weak = (
                 [w.model_dump(mode="json") for w in s_meta.weak_against[:20]]
                 if (s_meta and s_meta.weak_against)
                 else []
             )
             if cached_self and cached_self.weak_against:
-                self_intent_weaknesses = _merge_matchup_edges(base_self_weak, cached_self.weak_against, 25)
+                seed_self_weak = base_self_weak if s_role_meta is not None else []
+                self_intent_weaknesses = _merge_matchup_edges(seed_self_weak, cached_self.weak_against, 25)
             elif base_self_weak:
                 self_intent_weaknesses = base_self_weak[:25]
+                if s_role_meta is None:
+                    self_intent_weak_cross_fb = True
 
         ally_hover_weaknesses: dict[str, list[dict[str, Any]]] = {}
         ally_hover_targets: list[tuple[str, str]] = []
@@ -949,18 +1007,22 @@ class DraftAdvisorAgent:
                     continue
                 ally_hover_targets.append((cname, r_key))
                 cached_ah = self.opgg.get_cached_champion_analysis(cname, r_key)
-                ah_meta = cross_role_lookup.get(cname.lower())
+                ah_role_meta = role_meta_by_role.get(r_key.upper(), {}).get(cname.lower())
+                ah_meta = ah_role_meta if ah_role_meta is not None else cross_role_lookup.get(cname.lower())
                 base_ah_weak = (
                     [w.model_dump(mode="json") for w in ah_meta.weak_against[:12]]
                     if (ah_meta and ah_meta.weak_against)
                     else []
                 )
                 if cached_ah and cached_ah.weak_against:
+                    seed_ah_weak = base_ah_weak if ah_role_meta is not None else []
                     ally_hover_weaknesses[cname] = _merge_matchup_edges(
-                        base_ah_weak, cached_ah.weak_against, 15
+                        seed_ah_weak, cached_ah.weak_against, 15
                     )
                 elif base_ah_weak:
                     ally_hover_weaknesses[cname] = base_ah_weak[:15]
+                    if ah_role_meta is None:
+                        ally_hover_weak_cross_fb.add(cname)
                 if len(ally_hover_targets) >= 2:
                     break
 
@@ -1047,34 +1109,44 @@ class DraftAdvisorAgent:
                         kind, cname, data = item
                         if kind == "enemy" and isinstance(data, ChampionMetaStats):
                             if data.weak_against:
+                                base_w = [] if cname in enemy_weak_cross_fb else enemy_board_weaknesses.get(cname, [])
                                 enemy_board_weaknesses[cname] = _merge_matchup_edges(
-                                    enemy_board_weaknesses.get(cname, []), data.weak_against, 30
+                                    base_w, data.weak_against, 30
                                 )
                             if data.strong_against:
+                                base_s = [] if cname in enemy_strong_cross_fb else enemy_board_strengths.get(cname, [])
                                 enemy_board_strengths[cname] = _merge_matchup_edges(
-                                    enemy_board_strengths.get(cname, []), data.strong_against, 25
+                                    base_s, data.strong_against, 25
                                 )
                         elif kind == "self_intent" and isinstance(data, ChampionMetaStats) and data.weak_against:
+                            base_si = [] if self_intent_weak_cross_fb else self_intent_weaknesses
                             self_intent_weaknesses = _merge_matchup_edges(
-                                self_intent_weaknesses, data.weak_against, 25
+                                base_si, data.weak_against, 25
                             )
                         elif kind == "ally_hover" and isinstance(data, ChampionMetaStats) and data.weak_against:
+                            base_ah = [] if cname in ally_hover_weak_cross_fb else ally_hover_weaknesses.get(cname, [])
                             ally_hover_weaknesses[cname] = _merge_matchup_edges(
-                                ally_hover_weaknesses.get(cname, []), data.weak_against, 15
+                                base_ah, data.weak_against, 15
                             )
                         elif kind == "predicted" and isinstance(data, ChampionMetaStats):
                             if data.weak_against:
+                                base_pw = [] if cname in pred_weak_cross_fb else predicted_enemy_weaknesses.get(cname, [])
                                 predicted_enemy_weaknesses[cname] = _merge_matchup_edges(
-                                    predicted_enemy_weaknesses.get(cname, []), data.weak_against, 20
+                                    base_pw, data.weak_against, 20
                                 )
                             if data.strong_against:
+                                base_ps = [] if cname in pred_strong_cross_fb else predicted_enemy_strengths.get(cname, [])
                                 predicted_enemy_strengths[cname] = _merge_matchup_edges(
-                                    predicted_enemy_strengths.get(cname, []), data.strong_against, 20
+                                    base_ps, data.strong_against, 20
                                 )
                         elif kind == "ally_syn" and isinstance(data, list) and data:
-                            existing = {
-                                e["ally"].lower(): e for e in ally_board_synergies.get(cname, [])
-                            }
+                            existing = (
+                                {}
+                                if cname in ally_syn_cross_fb
+                                else {
+                                    e["ally"].lower(): e for e in ally_board_synergies.get(cname, [])
+                                }
+                            )
                             for edge in data:
                                 existing[edge.ally.lower()] = edge.model_dump(mode="json")
                             ally_board_synergies[cname] = _trim_board_synergies(list(existing.values()))
@@ -1479,7 +1551,7 @@ class DraftAdvisorAgent:
                 return bool(d_info and trait in d_info.traits)
 
             bad_dmg_type = ""
-            if needed_dmg == "AD" and is_crit_ap:
+            if needed_dmg == "AD" and is_crit_ap and role != "UTILITY":
                 avail_good = [
                     m for m in full_lane_meta
                     if m.champion_name.lower() not in unavailable_low_chk
@@ -1557,6 +1629,12 @@ class DraftAdvisorAgent:
                             for i, rec in enumerate(merged, start=1):
                                 rec.rank = i
                             payload.recommendations = merged
+                            injected_names = ", ".join(r.champion_name for r in inject)
+                            payload.strategic_summary = (
+                                f"Prioritized {injected_names} in Bot to pierce enemy armor stacking "
+                                f"alongside your {max(pure_ad_cnt, 2)}+ AD squad."
+                            )
+                            payload.team_comp_gap = comp_fb.payload.team_comp_gap
                             compliance_notes.append(
                                 "Injected AP/MIXED/anti-tank Bot options to pierce enemy armor stacking."
                             )
@@ -2128,10 +2206,46 @@ class DraftAdvisorAgent:
         for s in (*live_draft.my_team, *live_draft.their_team):
             if s.champion_name and not (s.is_self and not s.locked_in):
                 live_unavailable.add(s.champion_name.lower())
+        self_slot = next((s for s in live_draft.my_team if s.is_self), None)
+        self_intent_low = (
+            (self_slot.intent_champion_name if self_slot and not self_slot.locked_in else "") or ""
+        ).lower()
         if rec.turn_type == "ban":
             for s in live_draft.my_team:
                 if s.intent_champion_name:
                     live_unavailable.add(s.intent_champion_name.lower())
+        elif rec.turn_type == "pick":
+            ally_hover_lows = {
+                s.intent_champion_name.lower()
+                for s in live_draft.my_team
+                if not s.is_self
+                and not s.champion_name
+                and s.intent_champion_name
+                and s.intent_champion_name.lower() != self_intent_low
+            }
+            if ally_hover_lows and any(
+                r.champion_name.lower() in ally_hover_lows for r in rec.recommendations
+            ):
+                raw_lr = (live_draft.local_role or "").strip().upper()
+                raw_pr = (profile.primary_role or "").strip().upper()
+                if raw_lr in _ROLES:
+                    eff_role = raw_lr
+                elif raw_pr in _ROLES:
+                    eff_role = raw_pr
+                else:
+                    taken_r = {
+                        (s.assigned_role or "").strip().upper()
+                        for s in live_draft.my_team
+                        if not s.is_self and (s.assigned_role or "").strip().upper() in _ROLES
+                    }
+                    open_r = [r for r in _ROLES if r not in taken_r]
+                    eff_role = open_r[0] if len(open_r) == 1 else "MIDDLE"
+                all_roles_meta = await self.opgg.get_all_roles_meta()
+                role_pool_lows = {
+                    m.champion_name.lower() for m in all_roles_meta.get(eff_role, []) if m.champion_name
+                }
+                if not role_pool_lows or len(role_pool_lows - live_unavailable - ally_hover_lows) >= MIN_RECOMMENDATION_CHOICES:
+                    live_unavailable |= ally_hover_lows
 
         if not live_unavailable:
             return rec
@@ -2510,7 +2624,7 @@ class DraftAdvisorAgent:
         # Avoid flooding shortlist with 4th-AP / 4th-AD picks when critical comp skew exists
         critical_avoid_dmg = ""
         if turn_type == "pick":
-            if needed_dmg == "AD" and is_crit_ap:
+            if needed_dmg == "AD" and is_crit_ap and role != "UTILITY":
                 non_ap_avail = [m for m in available_meta if _cand_dmg(m["champion_name"].lower()) != "AP"]
                 if len(non_ap_avail) >= 6:
                     critical_avoid_dmg = "AP"
@@ -2940,10 +3054,9 @@ class DraftAdvisorAgent:
                         row["syn-"] = s_item["syn_neg"][:2]
                     if s_item.get("fit_tags"):
                         row["fit"] = prioritize_fit_tags(list(s_item["fit_tags"]))[:2]
-                    if s_item.get("my_tag"):
-                        row["my"] = s_item["my_tag"]
-                    elif s_item.get("style_tag"):
-                        row["my"] = s_item["style_tag"]
+                    my_parts = [p for p in (s_item.get("my_tag"), s_item.get("style_tag")) if p]
+                    if my_parts:
+                        row["my"] = ",".join(dict.fromkeys(my_parts))
             compact_meta.append(row)
 
         # Keep compact lane_read with only populated tactical fields

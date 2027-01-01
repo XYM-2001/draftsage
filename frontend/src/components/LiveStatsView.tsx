@@ -1,4 +1,4 @@
-import { RefreshCw, Sparkles } from "lucide-react";
+import { Layers, RefreshCw } from "lucide-react";
 import { memo } from "react";
 import type { LiveGameState } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
@@ -54,7 +54,7 @@ function formatAttackSpeed(value: number | undefined): string {
 function formatCrit(value: number | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value)) return "—";
   if (value <= 0) return "0%";
-  const pct = value <= 1 ? value * 100 : value;
+  const pct = value > 0 && value < 1 ? value * 100 : value;
   return `${Math.round(Math.min(100, pct))}%`;
 }
 
@@ -89,6 +89,8 @@ export const LiveStatsView = memo(function LiveStatsView({
   const archetypeLabel = formatArchetype(liveGame.build_archetype);
   const modeLabel = formatModeLabel(liveGame);
   const items = liveGame.items || [];
+  const isMayhemMatch = liveGame.is_mayhem || liveGame.normalized_mode === "aram_mayhem";
+  const showEnemyCounts = liveGame.source !== "champ_select_carryover";
   const breakpoints = liveGame.augment_breakpoints?.length
     ? liveGame.augment_breakpoints
     : [3, 7, 11, 15];
@@ -171,19 +173,21 @@ export const LiveStatsView = memo(function LiveStatsView({
         </div>
       </div>
 
-      <div className="live-stats-row">
-        <span className="live-stats-row-label">Enemy Comp</span>
-        <div className="live-stats-chips">
-          {enemyCounts.map((entry) => (
-            <span key={entry.label} className="live-stats-chip live-stats-chip--count">
-              <span>{entry.label}</span>
-              <strong className="mono">{entry.value}</strong>
-            </span>
-          ))}
+      {showEnemyCounts && (
+        <div className="live-stats-row">
+          <span className="live-stats-row-label">Enemy Comp</span>
+          <div className="live-stats-chips">
+            {enemyCounts.map((entry) => (
+              <span key={entry.label} className="live-stats-chip live-stats-chip--count">
+                <span>{entry.label}</span>
+                <strong className="mono">{entry.value}</strong>
+              </span>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
-      {liveGame.is_mayhem && (
+      {isMayhemMatch && (
         <div className="live-stats-row">
           <span className="live-stats-row-label">Augments</span>
           <div className="live-stats-chips">
@@ -213,7 +217,7 @@ export const LiveStatsView = memo(function LiveStatsView({
               className="btn btn--ghost live-stats-refresh-btn"
               onClick={onOpenMayhem}
             >
-              <Sparkles size={13} />
+              <Layers size={13} />
               Augments
             </button>
           )}

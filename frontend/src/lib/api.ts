@@ -1,8 +1,8 @@
 import type {
-  AppConfig,
   BootstrapPayload,
   ChampionCatalogItem,
   ComplianceAuditReport,
+  ConfigUpdate,
   DraftRecommendationResponse,
   DraftState,
   LiveGameState,
@@ -12,9 +12,11 @@ import type {
   MayhemOverlayState,
   OpggMetaResponse,
   PlayerProfile,
+  PlayerSyncRequest,
   ProviderHealth,
   RoleName,
   SimulatorScenariosResponse,
+  SimulatorStepResponse,
   UpdateStatus,
 } from "../types/draft";
 
@@ -22,19 +24,25 @@ async function request<T>(
   path: string,
   init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
-  const { timeoutMs = 20_000, ...fetchInit } = init || {};
+  const { timeoutMs = 20_000, headers: customHeaders, ...fetchInit } = init || {};
+  const method = (fetchInit.method || "GET").toUpperCase();
+  const headers: HeadersInit =
+    method === "GET" || method === "HEAD"
+      ? { ...(customHeaders || {}) }
+      : { "Content-Type": "application/json", ...(customHeaders || {}) };
+
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   let res: Response;
   try {
     res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(fetchInit.headers || {}) },
       ...fetchInit,
+      headers,
       signal: controller.signal,
     });
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if ((err as { name?: unknown } | null)?.name === "AbortError") {
       throw new Error(`Request to ${path} timed out after ${Math.round(timeoutMs / 1000)}s.`);
     }
     throw err;
@@ -82,14 +90,14 @@ export const api = {
   returnToLive: () =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       "/api/draft/live",
-      { method: "POST", timeoutMs: 90_000 }
+      { method: "POST", timeoutMs: 15_000 }
     ),
 
   recommend: (turn_type?: "ban" | "pick") =>
     request<DraftRecommendationResponse>("/api/draft/recommend", {
       method: "POST",
       body: JSON.stringify(turn_type ? { turn_type } : {}),
-      timeoutMs: 90_000,
+      timeoutMs: 30_000,
     }),
 
   switchRole: (role: RoleName, auto_recommend = true) =>
@@ -98,7 +106,7 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ role, auto_recommend }),
-        timeoutMs: 30_000,
+        timeoutMs: 20_000,
       }
     ),
 
@@ -117,19 +125,16 @@ export const api = {
     request<SimulatorScenariosResponse>("/api/simulator/scenarios", { timeoutMs: 10_000 }),
 
   selectSimulatorScenario: (scenario_id: string, step_index = 0, auto_recommend = true) =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
-      "/api/simulator/select",
-      {
-        method: "POST",
-        body: JSON.stringify({ scenario_id, step_index, auto_recommend }),
-        timeoutMs: 30_000,
-      }
-    ),
+    request<SimulatorStepResponse>("/api/simulator/select", {
+      method: "POST",
+      body: JSON.stringify({ scenario_id, step_index, auto_recommend }),
+      timeoutMs: 20_000,
+    }),
 
   stepSimulator: (direction: "prev" | "next") =>
-    request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
+    request<SimulatorStepResponse>(
       `/api/simulator/step?direction=${encodeURIComponent(direction)}`,
-      { method: "POST", timeoutMs: 30_000 }
+      { method: "POST", timeoutMs: 20_000 }
     ),
 
   editBoardSlot: (payload: {
@@ -141,7 +146,7 @@ export const api = {
   }) =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       "/api/draft/board/slot",
-      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 20_000 }
     ),
 
   editBoardBan: (payload: {
@@ -152,7 +157,7 @@ export const api = {
   }) =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       "/api/draft/board/ban",
-      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 20_000 }
     ),
 
   editBoardBench: (payload: {
@@ -162,41 +167,21 @@ export const api = {
   }) =>
     request<{ draft_state: DraftState; latest_recommendation: DraftRecommendationResponse | null }>(
       "/api/draft/board/bench",
-      { method: "POST", body: JSON.stringify(payload), timeoutMs: 30_000 }
+      { method: "POST", body: JSON.stringify(payload), timeoutMs: 20_000 }
     ),
 
-  resetProviders: () =>
-    request<{ providers: ProviderHealth[] }>("/api/providers/reset", { method: "POST" }),
-
-  updateConfig: (payload: {
-    riot?: Partial<AppConfig["riot"]>;
-    opgg?: Partial<AppConfig["opgg"]>;
-    lcu?: Partial<AppConfig["lcu"]>;
-    llm?: Partial<AppConfig["llm"]>;
-    notifications?: Partial<AppConfig["notifications"]>;
-    updates?: Partial<NonNullable<AppConfig["updates"]>>;
-    overlay?: Partial<NonNullable<AppConfig["overlay"]>>;
-    secrets?: Record<string, string>;
-    persist?: boolean;
-    persist_secrets?: boolean;
-  }) =>
+  updateConfig: (payload: ConfigUpdate) =>
     request<{
-      config: AppConfig;
+      config: BootstrapPayload["config"];
       secrets_status: BootstrapPayload["secrets_status"];
       providers: ProviderHealth[];
     }>("/api/config", {
       method: "PUT",
       body: JSON.stringify(payload),
-      timeoutMs: 25_000,
+      timeoutMs: 20_000,
     }),
 
-  syncPlayer: (payload: {
-    game_name: string;
-    tag_line: string;
-    platform: string;
-    preferred_role: string;
-    force_refresh?: boolean;
-  }) =>
+  syncPlayer: (payload: PlayerSyncRequest) =>
     request<PlayerProfile>("/api/player/sync", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -237,14 +222,14 @@ export const api = {
   }) =>
     request<MayhemAugmentEvaluation>("/api/mayhem/evaluate", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...payload,
+        already_seen: payload.already_seen ?? [],
+      }),
       timeoutMs: 10_000,
     }),
 
   getOverlayState: () => request<MayhemOverlayState>("/api/overlay/state", { timeoutMs: 8_000 }),
-
-  showOverlay: () =>
-    request<MayhemOverlayState>("/api/overlay/show", { method: "POST", timeoutMs: 8_000 }),
 
   hideOverlay: () =>
     request<MayhemOverlayState>("/api/overlay/hide", { method: "POST", timeoutMs: 8_000 }),
@@ -283,7 +268,7 @@ export const api = {
       timeoutMs: 10_000,
     }),
 
-  getComplianceReport: () => request<ComplianceAuditReport>("/api/compliance/report"),
+  getComplianceReport: () => request<ComplianceAuditReport>("/api/compliance/report", { timeoutMs: 15_000 }),
 };
 
 export function playTurnChime(kind: "ban" | "pick") {
@@ -325,7 +310,6 @@ export function playAiReadyChime() {
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    // Distinct crystalline ascending E5 -> B5 -> E6 bell chime so AI push is unmistakable by ear
     const freqs = [659.25, 987.77, 1318.51];
 
     freqs.forEach((f, idx) => {
@@ -349,31 +333,6 @@ export function playAiReadyChime() {
   }
 }
 
-export function sendDesktopTurnNotification(rec: DraftRecommendationResponse) {
-  try {
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    const topNames = rec.recommendations
-      .slice(0, 3)
-      .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
-      .join(" · ");
-    const prefix = rec.is_preliminary ? "DraftSage Instant" : "DraftSage";
-    const isAram = rec.game_mode === "aram" || rec.game_mode === "aram_mayhem";
-    const modeLabel = rec.game_mode === "aram_mayhem" ? "ARAM: Mayhem" : "ARAM";
-    const title = isAram
-      ? `${prefix} — ${modeLabel} Pool Ready`
-      : rec.turn_type === "ban"
-      ? `${prefix} — Your Turn to Ban (${rec.role})`
-      : `${prefix} — Your Turn to Pick (${rec.role})`;
-    new Notification(title, {
-      body: topNames || rec.strategic_summary,
-      tag: "draftsage-turn",
-      silent: false,
-    });
-  } catch {
-    // Desktop notifications unsupported in this context
-  }
-}
-
 export function formatProviderLabel(providerId: string): string {
   switch (providerId) {
     case "antigravity_cli":
@@ -390,30 +349,6 @@ export function formatProviderLabel(providerId: string): string {
       return "Statistical Engine";
     default:
       return providerId;
-  }
-}
-
-export function sendDesktopAiReadyNotification(rec: DraftRecommendationResponse) {
-  try {
-    if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    const topNames = rec.recommendations
-      .slice(0, 3)
-      .map((r) => `${r.champion_name} (${r.meta_win_rate.toFixed(1)}%)`)
-      .join(" · ");
-    const providerLabel = formatProviderLabel(rec.provider_used);
-    const isAram = rec.game_mode === "aram" || rec.game_mode === "aram_mayhem";
-    const modeLabel = rec.game_mode === "aram_mayhem" ? "ARAM: Mayhem" : "ARAM";
-    const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
-    const title = isAram
-      ? `DraftSage AI Agent Ready — ${modeLabel}`
-      : `DraftSage AI Agent Ready — ${actionLabel} (${rec.role})`;
-    new Notification(title, {
-      body: `${topNames || rec.strategic_summary} · via ${providerLabel}`,
-      tag: "draftsage-ai-ready",
-      silent: false,
-    });
-  } catch {
-    // Desktop notifications unsupported in this context
   }
 }
 

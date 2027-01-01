@@ -360,12 +360,16 @@ def test_websocket_reconnect_snapshot_and_clean_disconnect(tmp_path):
             msg1 = ws.receive_json()
             msg2 = ws.receive_json()
             msg3 = ws.receive_json()
+            msg4 = ws.receive_json()
+            msg5 = ws.receive_json()
             assert msg1["type"] == "draft_state"
             assert msg2["type"] == "provider_status"
             assert isinstance(msg2["payload"], list) and len(msg2["payload"]) >= 1
             assert msg3["type"] == "update_status"
             assert msg3["payload"]["state"] == "available"
             assert msg3["payload"]["latest_version"] == "9.9.9"
+            assert msg4["type"] == "live_game_state"
+            assert msg5["type"] == "recommendation_cleared"
 
             ws.send_text("ping")
             assert ws.receive_json() == {"type": "pong"}

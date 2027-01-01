@@ -135,7 +135,7 @@ jobs:
           TAG_NAME: ${{ inputs.release_tag || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path release_assets | Out-Null
-          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.15" }
+          $ver = if ($env:TAG_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.5.16" }
 
           # Optional Authenticode signing of DraftSage.exe when cert secrets are configured
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName

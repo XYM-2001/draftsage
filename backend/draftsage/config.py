@@ -118,13 +118,22 @@ PLATFORM_TO_REGION: dict[str, str] = {
     "eun1": "europe",
     "tr1": "europe",
     "ru": "europe",
+    "me1": "europe",
     "kr": "asia",
     "jp1": "asia",
     "oc1": "sea",
     "sg2": "sea",
     "tw2": "sea",
     "vn2": "sea",
+    "ph2": "sea",
+    "th2": "sea",
 }
+
+
+def account_region_for_platform(platform: str) -> str:
+    """Resolve Riot ACCOUNT-V1 routing region (maps 'sea' -> 'asia')."""
+    region = PLATFORM_TO_REGION.get((platform or "").strip().lower(), "americas")
+    return "asia" if region == "sea" else region
 
 
 class RiotConfig(BaseModel):
@@ -272,11 +281,7 @@ class SecretStore:
         return os.getenv(env_var, "").strip()
 
     def set_runtime(self, env_var: str, value: str) -> None:
-        cleaned = value.strip()
-        if cleaned:
-            self._overrides[env_var] = cleaned
-        else:
-            self._overrides.pop(env_var, None)
+        self._overrides[env_var] = (value or "").strip()
 
     def has_key(self, env_var: str) -> bool:
         return bool(self.get(env_var))
@@ -379,6 +384,7 @@ def save_secrets_to_env(
 ) -> Path:
     """Persist user-supplied API keys into local gitignored `.env` (never tracked files).
 
+    Passing an empty string for an allowed key removes it from `.env` and `os.environ`.
     Preserves existing comments and unrelated environment variables in `.env`.
     """
     filtered = {
@@ -386,8 +392,17 @@ def save_secrets_to_env(
         for k, v in secrets.items()
         if k in ALLOWED_SECRET_KEYS and v is not None and v.strip()
     }
+    to_clear = {
+        k
+        for k, v in secrets.items()
+        if k in ALLOWED_SECRET_KEYS and v is not None and not v.strip()
+    }
     path = env_path or default_env_path()
-    if not filtered:
+    for key in to_clear:
+        os.environ.pop(key, None)
+    if not filtered and not to_clear:
+        return path
+    if not filtered and not path.exists():
         return path
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -404,6 +419,8 @@ def save_secrets_to_env(
     remaining = dict(filtered)
     updated_lines: list[str] = []
     for line in lines:
+        if any(re.match(rf"^\s*{re.escape(key)}\s*=", line) for key in to_clear):
+            continue
         matched_key = None
         for key in list(remaining):
             if re.match(rf"^\s*{re.escape(key)}\s*=", line):
@@ -419,7 +436,8 @@ def save_secrets_to_env(
         clean_val = val.replace("\r", "").replace("\n", "")
         updated_lines.append(f"{key}={clean_val}")
 
-    path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    content = ("\n".join(updated_lines) + "\n") if updated_lines else ""
+    path.write_text(content, encoding="utf-8")
     try:
         os.chmod(path, 0o600)
     except OSError:

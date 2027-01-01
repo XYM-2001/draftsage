@@ -8,15 +8,13 @@ import {
   ChevronUp,
   Copy,
   Cpu,
-  Crosshair,
   Download,
   ExternalLink,
-  Eye,
+  Layers,
   Play,
   Plus,
   RefreshCw,
   Settings,
-  Sparkles,
   TrendingUp,
   Volume2,
   VolumeX,
@@ -64,6 +62,7 @@ import type {
   BootstrapPayload,
   ChampionCatalogItem,
   ComplianceAuditReport,
+  ConfigUpdate,
   DraftRecommendationResponse,
   DraftSlot,
   DraftState,
@@ -80,6 +79,8 @@ import type {
 
 const RIOT_FALLBACK_DISCLAIMER =
   "DraftSage isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.";
+
+const EMPTY_NAMES = new Set<string>();
 
 const META_ROLES: { id: RoleName; short: string }[] = [
   { id: "TOP", short: "TOP" },
@@ -98,13 +99,25 @@ interface ToastItem {
   tone: "info" | "success" | "warn";
 }
 
-interface AiPushNotice {
-  providerLabel: string;
-  model: string;
-  turnType: "ban" | "pick";
-  role: string;
-  topPicks: string[];
-  latencyMs: number;
+function normalizeDelta(value: number): number {
+  return Math.abs(value) < 0.05 ? 0 : value;
+}
+
+function augmentGradeClass(grade: string): string {
+  switch ((grade || "").trim().toUpperCase()) {
+    case "S+":
+      return "aug-grade aug-grade--splus";
+    case "S":
+      return "aug-grade aug-grade--s";
+    case "A":
+      return "aug-grade aug-grade--a";
+    case "B":
+      return "aug-grade aug-grade--b";
+    case "C":
+      return "aug-grade aug-grade--c";
+    default:
+      return "aug-grade aug-grade--d";
+  }
 }
 
 function getSignalBadgeClass(badge: string): string {
@@ -155,61 +168,56 @@ function formatGameflowStatus(phase: string | undefined, lcuConnected: boolean):
 } {
   if (!lcuConnected) {
     return {
-      short: "Client Offline",
-      headline: "Waiting for League of Legends Client",
-      detail:
-        "Launch League of Legends and DraftSage will automatically detect your Lobby, Queue, and Champion Select turns (read-only). Zero AI tokens are spent while waiting.",
+      short: "Offline",
+      headline: "Waiting for League Client",
+      detail: "Auto-attaches when League opens and Champion Select begins.",
     };
   }
   switch (phase) {
     case "ChampSelect":
       return {
-        short: "Champion Select",
-        headline: "Live Champion Select Connected",
-        detail: "Tracking all 10 draft slots and bans in real time.",
+        short: "Champ Select",
+        headline: "Champion Select Active",
+        detail: "Tracking picks, hovers, and bans live.",
       };
     case "Lobby":
       return {
         short: "In Lobby",
-        headline: "League Client Connected — In Lobby",
-        detail:
-          "Armed and ready. DraftSage stays quiet in Lobby (0 AI tokens used) and will automatically push counter & win-rate advice the moment your Ban or Pick turn starts.",
+        headline: "Connected — In Lobby",
+        detail: "Standing by for Champion Select.",
       };
     case "Matchmaking":
       return {
         short: "In Queue",
-        headline: "League Client Connected — In Queue (Matchmaking)",
-        detail:
-          "Searching for a match. DraftSage will automatically lock onto Champion Select as soon as queue pops.",
+        headline: "Connected — In Queue",
+        detail: "Attaches automatically when queue pops.",
       };
     case "ReadyCheck":
       return {
         short: "Match Found",
-        headline: "Match Found — Ready Check!",
-        detail: "Accept the queue — DraftSage will attach automatically once Champion Select opens.",
+        headline: "Ready Check",
+        detail: "Waiting for Champion Select to open.",
       };
     case "InProgress":
     case "Reconnect":
       return {
         short: "In Game",
         headline: "Match In Progress",
-        detail:
-          "Good luck on the Rift! DraftSage stays idle during gameplay (zero AI tokens) and will automatically re-arm for your next draft.",
+        detail: "Re-arms automatically after the game.",
       };
     case "WaitingForStats":
     case "PreEndOfGame":
     case "EndOfGame":
       return {
         short: "Post-Game",
-        headline: "Post-Game Screen",
-        detail: "Match complete. Queue up again whenever you're ready — DraftSage is standing by.",
+        headline: "Post-Game",
+        detail: "Standing by for the next queue.",
       };
     default:
       return {
         short: "Client Home",
-        headline: "League Client Connected — Client Home",
-        detail:
-          "Connected to League of Legends (strictly read-only). Join a Lobby or start queue — DraftSage will auto-activate when Champion Select begins.",
+        headline: "Connected to League Client",
+        detail: "Join a lobby or queue to begin draft tracking.",
       };
   }
 }
@@ -285,10 +293,46 @@ function sameLiveGameSnapshot(
   );
 }
 
+function sameOverlayEvaluation(
+  prev: MayhemOverlayState["evaluation"],
+  next: MayhemOverlayState["evaluation"]
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  if (
+    prev.headline !== next.headline ||
+    prev.verdict !== next.verdict ||
+    prev.recommended_pick !== next.recommended_pick ||
+    prev.upgrade_probability_pct !== next.upgrade_probability_pct ||
+    prev.slots_to_refresh.join(",") !== next.slots_to_refresh.join(",") ||
+    prev.ranked_options.length !== next.ranked_options.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.ranked_options.length; i++) {
+    const a = prev.ranked_options[i];
+    const b = next.ranked_options[i];
+    if (
+      a.slot_index !== b.slot_index ||
+      a.name !== b.name ||
+      a.matched !== b.matched ||
+      a.slot_action !== b.slot_action ||
+      (a.effective_grade ?? a.grade) !== (b.effective_grade ?? b.grade) ||
+      (a.effective_strength_score ?? a.strength_score) !==
+        (b.effective_strength_score ?? b.strength_score) ||
+      (a.context_delta ?? 0) !== (b.context_delta ?? 0)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sameOverlaySnapshot(prev: MayhemOverlayState | null, next: MayhemOverlayState): boolean {
   if (!prev) return false;
   return (
     prev.visible === next.visible &&
+    prev.ocr_backend === next.ocr_backend &&
     prev.ocr_scanning === next.ocr_scanning &&
     prev.source === next.source &&
     prev.champion_name === next.champion_name &&
@@ -304,9 +348,7 @@ function sameOverlaySnapshot(prev: MayhemOverlayState | null, next: MayhemOverla
     prev.detection_confidence === next.detection_confidence &&
     prev.last_scan_error === next.last_scan_error &&
     prev.last_ocr_scan_at === next.last_ocr_scan_at &&
-    prev.evaluation?.headline === next.evaluation?.headline &&
-    prev.evaluation?.verdict === next.evaluation?.verdict &&
-    prev.evaluation?.recommended_pick === next.evaluation?.recommended_pick
+    sameOverlayEvaluation(prev.evaluation, next.evaluation)
   );
 }
 
@@ -328,6 +370,7 @@ export default function App() {
   const [liveGame, setLiveGame] = useState<LiveGameState | null>(null);
   const [overlayState, setOverlayState] = useState<MayhemOverlayState | null>(null);
   const [suggestedMayhemChamp, setSuggestedMayhemChamp] = useState<string>("Jinx");
+  const [inspectedMayhem, setInspectedMayhem] = useState<{ name: string; seq: number } | null>(null);
   const [centerTab, setCenterTab] = useState<"advice" | "opgg_meta">("advice");
   const [metaMode, setMetaMode] = useState<MetaMode>("draft");
   const [metaRole, setMetaRole] = useState<RoleName>("MIDDLE");
@@ -340,12 +383,11 @@ export default function App() {
   const [loadingOpggMeta, setLoadingOpggMeta] = useState(false);
   const [opggMetaError, setOpggMetaError] = useState<string>("");
   const [championCatalog, setChampionCatalog] = useState<ChampionCatalogItem[]>([]);
-  const [ddragonPatch, setDdragonPatch] = useState<string>("");
+  const [catalogError, setCatalogError] = useState<string>("");
 
   const [wsConnected, setWsConnected] = useState(false);
   const [loadingRec, setLoadingRec] = useState(false);
   const [refiningAi, setRefiningAi] = useState(false);
-  const [aiPushNotice, setAiPushNotice] = useState<AiPushNotice | null>(null);
   const [aiFlashActive, setAiFlashActive] = useState(false);
   const [failoverAlert, setFailoverAlert] = useState<FailoverEvent | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -354,6 +396,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [complianceOpen, setComplianceOpen] = useState(false);
   const [complianceReport, setComplianceReport] = useState<ComplianceAuditReport | null>(null);
+  const [complianceError, setComplianceError] = useState<string>("");
   const [loadingCompliance, setLoadingCompliance] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
@@ -381,14 +424,32 @@ export default function App() {
   const lastAutoOpenedMatchRef = useRef<string>("");
   const lastUnlockedSlotsRef = useRef<number>(0);
   const lastSeenUpdateVersionRef = useRef<string>("");
-  const aiNoticeTimerRef = useRef<number | null>(null);
   const aiFlashTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const navReqIdRef = useRef<number>(0);
+  const roleReqIdRef = useRef<number>(0);
+  const scenarioReqIdRef = useRef<number>(0);
   const liveGameReqRef = useRef<number>(0);
   const opggMetaReqRef = useRef<number>(0);
   const prevChampSelectRef = useRef<boolean>(false);
   const prevMyTurnRef = useRef<boolean>(false);
+  const bootstrappedRef = useRef<boolean>(false);
+  const bootstrapInFlightRef = useRef<boolean>(false);
+  const wsFreshRef = useRef<{
+    draft: boolean;
+    liveGame: boolean;
+    overlay: boolean;
+    providers: boolean;
+    profile: boolean;
+    update: boolean;
+  }>({
+    draft: false,
+    liveGame: false,
+    overlay: false,
+    providers: false,
+    profile: false,
+    update: false,
+  });
 
   const commitRecommendation = useCallback((next: DraftRecommendationResponse | null) => {
     latestRecRef.current = next;
@@ -401,7 +462,6 @@ export default function App() {
 
   useEffect(() => {
     return () => {
-      if (aiNoticeTimerRef.current) window.clearTimeout(aiNoticeTimerRef.current);
       if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
       if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
     };
@@ -415,50 +475,15 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const clearAiPushNotice = useCallback(() => {
-    if (aiNoticeTimerRef.current) {
-      window.clearTimeout(aiNoticeTimerRef.current);
-      aiNoticeTimerRef.current = null;
-    }
-    setAiPushNotice(null);
+  const triggerAgenticAiNotice = useCallback(() => {
+    setAiFlashActive(true);
+    if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
+    aiFlashTimerRef.current = window.setTimeout(() => {
+      setAiFlashActive(false);
+      aiFlashTimerRef.current = null;
+    }, 1400);
+    if (soundRef.current) playAiReadyChime();
   }, []);
-
-  const triggerAgenticAiNotice = useCallback(
-    (rec: DraftRecommendationResponse) => {
-      const providerLabel = formatProviderLabel(rec.provider_used);
-      const topPicks = rec.recommendations.slice(0, 3).map((r) => r.champion_name);
-      const actionLabel = rec.turn_type === "ban" ? "Bans" : "Picks";
-
-      setAiPushNotice({
-        providerLabel,
-        model: rec.model_used,
-        turnType: rec.turn_type,
-        role: rec.role,
-        topPicks,
-        latencyMs: rec.latency_ms,
-      });
-
-      if (aiNoticeTimerRef.current) window.clearTimeout(aiNoticeTimerRef.current);
-      aiNoticeTimerRef.current = window.setTimeout(() => {
-        setAiPushNotice(null);
-        aiNoticeTimerRef.current = null;
-      }, 7500);
-
-      setAiFlashActive(true);
-      if (aiFlashTimerRef.current) window.clearTimeout(aiFlashTimerRef.current);
-      aiFlashTimerRef.current = window.setTimeout(() => {
-        setAiFlashActive(false);
-        aiFlashTimerRef.current = null;
-      }, 1800);
-
-      pushToast(
-        `AI Agent pushed ${actionLabel} (${providerLabel}): ${topPicks.join(" · ") || rec.role}`,
-        "success"
-      );
-      if (soundRef.current) playAiReadyChime();
-    },
-    [pushToast]
-  );
 
   const copyChampionName = useCallback(
     async (name: string): Promise<boolean> => {
@@ -487,14 +512,14 @@ export default function App() {
       }
       if (copiedOk) {
         setCopiedChamp(name);
-        pushToast(`Copied "${name}" — paste in League Client search`, "success");
+        pushToast(`Copied "${name}"`, "success");
         if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = window.setTimeout(() => {
           setCopiedChamp((prev) => (prev === name ? "" : prev));
           copyTimerRef.current = null;
         }, 1500);
       } else {
-        pushToast(`Could not copy "${name}" — type it directly in League Client`, "warn");
+        pushToast(`Could not copy "${name}"`, "warn");
       }
       return copiedOk;
     },
@@ -505,114 +530,153 @@ export default function App() {
     new Map()
   );
   const champCatalogFetchedRef = useRef<boolean>(false);
+  const mountedRef = useRef<boolean>(true);
 
-  // Bootstrap initial state & first recommendation (only if already in an active turn)
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      try {
-        const data = await api.bootstrap();
-        if (!mounted) return;
-        setConfig(data.config);
-        setSecretsStatus(data.secrets_status);
-        setProviders(data.providers);
-        setProfile(data.player_profile);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runBootstrap = useCallback(async () => {
+    if (bootstrappedRef.current || bootstrapInFlightRef.current) return;
+    bootstrapInFlightRef.current = true;
+    try {
+      const data = await api.bootstrap();
+      if (!mountedRef.current) return;
+      bootstrappedRef.current = true;
+      setConfig(data.config);
+      setSecretsStatus(data.secrets_status);
+      if (!wsFreshRef.current.providers) setProviders(data.providers);
+      if (!wsFreshRef.current.profile) setProfile(data.player_profile);
+      if (!wsFreshRef.current.draft) {
         setDraft(data.draft_state);
-        if (Array.isArray(data.simulator_scenarios) && data.simulator_scenarios.length > 0) {
-          setScenarios(data.simulator_scenarios);
-          if (data.draft_state.source === "simulator") {
-            const matched = data.simulator_scenarios.find(
-              (s) =>
-                Boolean(data.draft_state.scenario_name) &&
-                data.draft_state.scenario_name.startsWith(s.title)
-            );
-            if (matched) setActiveScenarioId(matched.scenario_id);
-          }
-        }
-        if (data.draft_state.source === "simulator") {
-          void api
-            .listSimulatorScenarios()
-            .then((meta) => {
-              if (!mounted) return;
-              if (meta.scenarios.length > 0) setScenarios(meta.scenarios);
-              if (meta.active_scenario_id) setActiveScenarioId(meta.active_scenario_id);
-              setScenarioStepIndex(meta.step_index ?? 0);
-            })
-            .catch(() => {
-              // Scenarios were already populated from bootstrap payload
-            });
-        }
         const initLiveCS =
           data.draft_state.source === "lcu" && data.draft_state.gameflow_phase === "ChampSelect";
         prevChampSelectRef.current = initLiveCS;
         prevMyTurnRef.current = initLiveCS && Boolean(data.draft_state.is_my_turn);
-        setMetaRole(data.config.riot.preferred_role || "MIDDLE");
-        if (data.ddragon_patch) setDdragonPatch(data.ddragon_patch);
-        if (data.live_game) {
-          setLiveGame(data.live_game);
-          if (data.live_game.in_game && data.live_game.is_mayhem) {
-            setAppView("mayhem_ingame");
-          }
-        }
-        if (data.overlay_state) {
-          setOverlayState(data.overlay_state);
-        }
-        if (data.suggested_mayhem_champion) {
-          setSuggestedMayhemChamp(data.suggested_mayhem_champion);
-        }
-        if (data.update_status) {
-          lastSeenUpdateVersionRef.current = data.update_status.latest_version || "";
-          setUpdateStatus(data.update_status);
-        }
-        setSoundEnabled(data.config.notifications.sound_alerts);
-        if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
-
-        if (data.latest_recommendation && (!initLiveCS || data.draft_state.is_my_turn)) {
-          if (isAgenticRecommendation(data.latest_recommendation)) {
-            lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
-          }
-          commitRecommendation(data.latest_recommendation);
-          setRefiningAi(Boolean(data.latest_recommendation.is_preliminary));
-        } else if (
-          data.draft_state.is_my_turn &&
-          (data.draft_state.turn_action_type === "ban" || data.draft_state.turn_action_type === "pick")
-        ) {
-          setLoadingRec(true);
-          try {
-            const rec = await api.recommend(
-              data.draft_state.source === "simulator"
-                ? data.draft_state.turn_action_type
-                : undefined
-            );
-            if (mounted) {
-              const prev = latestRecRef.current;
-              const isStale =
-                Boolean(prev && prev.generated_at > rec.generated_at) ||
-                Boolean(
-                  prev &&
-                    !prev.is_preliminary &&
-                    rec.is_preliminary &&
-                    prev.generated_at >= rec.generated_at
-                );
-              if (!isStale) {
-                commitRecommendation(rec);
-                setRefiningAi(Boolean(rec.is_preliminary));
-              }
-            }
-          } finally {
-            if (mounted) setLoadingRec(false);
-          }
-        }
-      } catch (err) {
-        if (mounted) {
-          setErrorMsg(err instanceof Error ? err.message : "Unable to connect to DraftSage backend.");
+      }
+      if (Array.isArray(data.simulator_scenarios) && data.simulator_scenarios.length > 0) {
+        setScenarios(data.simulator_scenarios);
+        if (data.draft_state.source === "simulator") {
+          const matched = data.simulator_scenarios.find(
+            (s) =>
+              Boolean(data.draft_state.scenario_name) &&
+              data.draft_state.scenario_name.startsWith(s.title)
+          );
+          if (matched) setActiveScenarioId(matched.scenario_id);
         }
       }
-    })();
-    return () => {
-      mounted = false;
-    };
+      if (data.draft_state.source === "simulator") {
+        void api
+          .listSimulatorScenarios()
+          .then((meta) => {
+            if (!mountedRef.current) return;
+            if (meta.scenarios.length > 0) setScenarios(meta.scenarios);
+            if (meta.active_scenario_id) setActiveScenarioId(meta.active_scenario_id);
+            setScenarioStepIndex(meta.step_index ?? 0);
+          })
+          .catch(() => {
+            // Scenarios were already populated from bootstrap payload
+          });
+      }
+      setMetaRole(data.config.riot.preferred_role || "MIDDLE");
+      if (data.live_game && !wsFreshRef.current.liveGame) {
+        setLiveGame(data.live_game);
+        if (data.live_game.in_game && data.live_game.is_mayhem) {
+          setAppView("mayhem_ingame");
+        }
+      }
+      if (data.overlay_state && !wsFreshRef.current.overlay) {
+        setOverlayState(data.overlay_state);
+      }
+      if (data.suggested_mayhem_champion && !wsFreshRef.current.liveGame) {
+        setSuggestedMayhemChamp(data.suggested_mayhem_champion);
+      }
+      if (data.update_status && !wsFreshRef.current.update) {
+        lastSeenUpdateVersionRef.current = data.update_status.latest_version || "";
+        setUpdateStatus(data.update_status);
+      }
+      setSoundEnabled(data.config.notifications.sound_alerts);
+      if (data.legal_disclaimer) setLegalDisclaimer(data.legal_disclaimer);
+
+      const initLiveCS =
+        data.draft_state.source === "lcu" && data.draft_state.gameflow_phase === "ChampSelect";
+      if (
+        !latestRecRef.current &&
+        data.latest_recommendation &&
+        (!initLiveCS || data.draft_state.is_my_turn)
+      ) {
+        if (isAgenticRecommendation(data.latest_recommendation)) {
+          lastAiNotifiedAtRef.current = data.latest_recommendation.generated_at;
+        }
+        commitRecommendation(data.latest_recommendation);
+        setRefiningAi(Boolean(data.latest_recommendation.is_preliminary));
+      } else if (
+        !latestRecRef.current &&
+        !wsFreshRef.current.draft &&
+        data.draft_state.is_my_turn &&
+        (data.draft_state.turn_action_type === "ban" || data.draft_state.turn_action_type === "pick")
+      ) {
+        setLoadingRec(true);
+        try {
+          const rec = await api.recommend(
+            data.draft_state.source === "simulator"
+              ? data.draft_state.turn_action_type
+              : undefined
+          );
+          if (mountedRef.current) {
+            const readLatestRec = (): DraftRecommendationResponse | null => latestRecRef.current;
+            const prev = readLatestRec();
+            const isStale =
+              Boolean(prev && prev.generated_at > rec.generated_at) ||
+              Boolean(
+                prev &&
+                  !prev.is_preliminary &&
+                  rec.is_preliminary &&
+                  prev.generated_at >= rec.generated_at
+              );
+            if (!isStale) {
+              commitRecommendation(rec);
+              setRefiningAi(Boolean(rec.is_preliminary));
+            }
+          }
+        } finally {
+          if (mountedRef.current) setLoadingRec(false);
+        }
+      }
+      setErrorMsg("");
+    } catch (err) {
+      if (mountedRef.current) {
+        setErrorMsg(err instanceof Error ? err.message : "Unable to connect to DraftSage backend.");
+      }
+    } finally {
+      bootstrapInFlightRef.current = false;
+    }
   }, [commitRecommendation]);
+
+  // Bootstrap initial state & first recommendation
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      void runBootstrap();
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [runBootstrap]);
+
+  const loadChampionCatalog = useCallback(async () => {
+    champCatalogFetchedRef.current = true;
+    setCatalogError("");
+    try {
+      const res = await api.getChampions();
+      if (!mountedRef.current) return;
+      setChampionCatalog(res.champions);
+    } catch (err) {
+      champCatalogFetchedRef.current = false;
+      if (!mountedRef.current) return;
+      setCatalogError(err instanceof Error ? err.message : "Could not load champion catalog.");
+    }
+  }, []);
 
   // Lazily fetch the full champion catalog when Mayhem In-Game view or Practice Sandbox is opened
   const isPracticeActive = draft?.source === "simulator";
@@ -624,26 +688,16 @@ export default function App() {
     ) {
       return;
     }
-    champCatalogFetchedRef.current = true;
-    let cancelled = false;
-    api
-      .getChampions()
-      .then((res) => {
-        if (cancelled) return;
-        setChampionCatalog(res.champions);
-        if (res.patch) setDdragonPatch(res.patch);
-      })
-      .catch(() => {
-        champCatalogFetchedRef.current = false;
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [appView, isPracticeActive, championCatalog.length]);
+    const timer = window.setTimeout(() => {
+      void loadChampionCatalog();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [appView, isPracticeActive, championCatalog.length, loadChampionCatalog]);
 
   const inActiveDraft = Boolean(
     draft && (draft.gameflow_phase === "ChampSelect" || draft.source === "simulator")
   );
+  const isLiveLcuDraft = Boolean(draft?.source === "lcu" && draft?.gameflow_phase === "ChampSelect");
   const isAramMode = draft?.game_mode === "aram" || draft?.game_mode === "aram_mayhem";
   const isMayhemMode = draft?.game_mode === "aram_mayhem";
   const modeLabel = isMayhemMode ? "ARAM: Mayhem" : isAramMode ? "ARAM" : "Draft";
@@ -736,7 +790,7 @@ export default function App() {
       } catch (err) {
         if (!cancelled && reqId === opggMetaReqRef.current) {
           setOpggMetaError(
-            err instanceof Error ? err.message : "Could not load OP.GG win-rate leaderboard."
+            err instanceof Error ? err.message : "Could not load OP.GG leaderboard."
           );
         }
       } finally {
@@ -755,7 +809,7 @@ export default function App() {
     config?.opgg.min_pick_rate,
   ]);
 
-  // Live WebSocket subscription with visibility-aware keep-alive ping & exponential backoff reconnect
+  // Live WebSocket subscription with online/visibility immediate reconnect & bootstrap recovery
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -768,10 +822,31 @@ export default function App() {
         ws.send("ping");
       }
     };
+
+    const connectNow = () => {
+      if (disposed) return;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      reconnectDelayMs = 1500;
+      connect();
+    };
+
     const onVisibility = () => {
-      if (!document.hidden) sendPing();
+      if (!document.hidden) {
+        if (ws && ws.readyState === WebSocket.OPEN) sendPing();
+        else connectNow();
+      }
+    };
+    const onOnline = () => {
+      connectNow();
     };
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
 
     const connect = () => {
       if (disposed) return;
@@ -780,6 +855,9 @@ export default function App() {
         setWsConnected(true);
         setErrorMsg("");
         reconnectDelayMs = 1500;
+        if (!bootstrappedRef.current) {
+          void runBootstrap();
+        }
         if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
           if (!document.hidden) sendPing();
@@ -802,6 +880,7 @@ export default function App() {
           const msg = JSON.parse(event.data);
           switch (msg.type) {
             case "draft_state": {
+              wsFreshRef.current.draft = true;
               const nextDraft = msg.payload as DraftState;
               setDraft((prev) => (sameDraftSnapshot(prev, nextDraft) ? prev : nextDraft));
               const selfChamp = nextDraft.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
@@ -809,7 +888,6 @@ export default function App() {
               const isLiveChampSelect =
                 nextDraft.source === "lcu" && nextDraft.gameflow_phase === "ChampSelect";
               const isMyTurnNow = isLiveChampSelect && Boolean(nextDraft.is_my_turn);
-              // Only auto-switch to Live Draft / Advice when entering Champ Select OR when your Ban/Pick turn newly begins
               if (
                 (isLiveChampSelect && !prevChampSelectRef.current) ||
                 (isMyTurnNow && !prevMyTurnRef.current)
@@ -831,7 +909,6 @@ export default function App() {
                 commitRecommendation(null);
                 setLoadingRec(false);
                 setRefiningAi(false);
-                clearAiPushNotice();
               } else {
                 const curRec = latestRecRef.current;
                 if (
@@ -846,6 +923,7 @@ export default function App() {
               break;
             }
             case "live_game_state": {
+              wsFreshRef.current.liveGame = true;
               const nextLive = msg.payload as LiveGameState;
               setLiveGame((prev) => (sameLiveGameSnapshot(prev, nextLive) ? prev : nextLive));
               if (nextLive.in_game && nextLive.champion_name) {
@@ -856,17 +934,14 @@ export default function App() {
                     lastAutoOpenedMatchRef.current = matchKey;
                     lastUnlockedSlotsRef.current = nextLive.unlocked_augment_slots;
                     setAppView("mayhem_ingame");
-                    pushToast(
-                      `Live ARAM: Mayhem detected (${nextLive.champion_name}) — In-Game Augment Advisor ready`,
-                      "success"
-                    );
+                    pushToast(`Live Mayhem detected (${nextLive.champion_name})`, "success");
                   } else if (
                     nextLive.unlocked_augment_slots > lastUnlockedSlotsRef.current &&
                     nextLive.current_augment_milestone > 0
                   ) {
                     lastUnlockedSlotsRef.current = nextLive.unlocked_augment_slots;
                     pushToast(
-                      `Level ${nextLive.current_augment_milestone} Augment Unlocked (${nextLive.champion_name}) — Ready to choose!`,
+                      `Level ${nextLive.current_augment_milestone} augment unlocked (${nextLive.champion_name})`,
                       "success"
                     );
                     if (soundRef.current) playTurnChime("pick");
@@ -879,6 +954,7 @@ export default function App() {
               break;
             }
             case "mayhem_overlay_state": {
+              wsFreshRef.current.overlay = true;
               const nextOverlay = msg.payload as MayhemOverlayState;
               setOverlayState((prev) => (sameOverlaySnapshot(prev, nextOverlay) ? prev : nextOverlay));
               break;
@@ -895,7 +971,6 @@ export default function App() {
               setLoadingRec(false);
               setRefiningAi(false);
               setExpandedCards({});
-              clearAiPushNotice();
               lastChimeKeyRef.current = "";
               break;
             case "recommendation_error": {
@@ -913,7 +988,7 @@ export default function App() {
                 (msg.payload as { reason?: string } | undefined)?.reason || ""
               );
               if (stopReason && stopReason !== "superseded") {
-                pushToast(`AI background skipped: ${stopReason.slice(0, 120)}`, "warn");
+                pushToast(`AI skipped: ${stopReason.slice(0, 120)}`, "warn");
               }
               break;
             }
@@ -940,13 +1015,10 @@ export default function App() {
               if (!isSameTurn) {
                 setExpandedCards({});
               }
-              if (isPrelim) {
-                clearAiPushNotice();
-              }
               if (isAgenticAi) {
                 if (rec.generated_at !== lastAiNotifiedAtRef.current) {
                   lastAiNotifiedAtRef.current = rec.generated_at;
-                  triggerAgenticAiNotice(rec);
+                  triggerAgenticAiNotice();
                 }
               } else if (rec.auto_pushed) {
                 const chimeKey = `${rec.turn_type}:${rec.role}:${rec.board_picks_considered?.enemies_revealed?.join(",") || ""}:${rec.board_picks_considered?.bans?.join(",") || ""}`;
@@ -964,7 +1036,7 @@ export default function App() {
                 evt.reason === "soft_budget_exceeded"
               ) {
                 setFailoverAlert(evt);
-                pushToast(`LLM Failover: ${evt.from_provider} → ${evt.to_provider}`, "warn");
+                pushToast(`Failover: ${evt.from_provider} → ${evt.to_provider}`, "warn");
               } else if (
                 evt.from_provider !== "statistical_fallback" &&
                 evt.to_provider === "statistical_fallback"
@@ -978,12 +1050,15 @@ export default function App() {
               break;
             }
             case "provider_status":
+              wsFreshRef.current.providers = true;
               setProviders(msg.payload as ProviderHealth[]);
               break;
             case "player_profile":
+              wsFreshRef.current.profile = true;
               setProfile(msg.payload as PlayerProfile);
               break;
             case "update_status": {
+              wsFreshRef.current.update = true;
               const nextUpd = msg.payload as UpdateStatus;
               const prevVersion = lastSeenUpdateVersionRef.current;
               const nextVersion = nextUpd.latest_version || "";
@@ -1010,17 +1085,17 @@ export default function App() {
     return () => {
       disposed = true;
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (pingTimer) window.clearInterval(pingTimer);
       ws?.close();
     };
-  }, [clearAiPushNotice, commitRecommendation, pushToast, triggerAgenticAiNotice]);
+  }, [commitRecommendation, pushToast, runBootstrap, triggerAgenticAiNotice]);
 
   const applyRestRecommendation = useCallback(
     (rec: DraftRecommendationResponse | null) => {
       if (!rec) {
         lastTurnIdRef.current = "";
-        clearAiPushNotice();
         commitRecommendation(null);
         setRefiningAi(false);
         setExpandedCards({});
@@ -1030,7 +1105,6 @@ export default function App() {
       if (prev && prev.generated_at > rec.generated_at) {
         return;
       }
-      // Never let an earlier preliminary HTTP response overwrite a finalized AI answer already pushed via WS
       if (
         prev &&
         !prev.is_preliminary &&
@@ -1044,16 +1118,14 @@ export default function App() {
         lastTurnIdRef.current = turnKey;
         setExpandedCards({});
       }
-      if (rec.is_preliminary) {
-        clearAiPushNotice();
-      } else if (isAgenticRecommendation(rec) && rec.generated_at !== lastAiNotifiedAtRef.current) {
+      if (!rec.is_preliminary && isAgenticRecommendation(rec) && rec.generated_at !== lastAiNotifiedAtRef.current) {
         lastAiNotifiedAtRef.current = rec.generated_at;
-        triggerAgenticAiNotice(rec);
+        triggerAgenticAiNotice();
       }
       commitRecommendation(rec);
       setRefiningAi(Boolean(rec.is_preliminary));
     },
-    [clearAiPushNotice, commitRecommendation, triggerAgenticAiNotice]
+    [commitRecommendation, triggerAgenticAiNotice]
   );
 
   const simulatorTurnType =
@@ -1086,25 +1158,24 @@ export default function App() {
 
   const handleInlineRoleSwitch = useCallback(
     async (nextRole: RoleName) => {
-      if (switchingRole) return;
+      const reqId = ++roleReqIdRef.current;
       setSwitchingRole(true);
-      const reqId = ++navReqIdRef.current;
       try {
         const autoRec = Boolean(draft?.is_my_turn);
         const res = await api.switchRole(nextRole, autoRec);
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== roleReqIdRef.current) return;
         setDraft(res.draft_state);
         applyRestRecommendation(res.latest_recommendation);
-        pushToast(`Switched lane focus to ${nextRole}`, "info");
+        pushToast(`Switched lane to ${nextRole}`, "info");
       } catch (err) {
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== roleReqIdRef.current) return;
         const msg = err instanceof Error ? err.message : "Failed to switch lane role.";
         pushToast(msg, "warn");
       } finally {
-        if (reqId === navReqIdRef.current) setSwitchingRole(false);
+        if (reqId === roleReqIdRef.current) setSwitchingRole(false);
       }
     },
-    [switchingRole, draft, applyRestRecommendation, pushToast]
+    [draft, applyRestRecommendation, pushToast]
   );
 
   const handleSyncLiveClient = useCallback(async () => {
@@ -1119,8 +1190,8 @@ export default function App() {
       applyRestRecommendation(res.latest_recommendation);
       pushToast(
         res.draft_state.lcu_connected
-          ? `Synced with League Client (${res.draft_state.gameflow_phase})`
-          : "Live Client Sync active — waiting for League of Legends",
+          ? `Synced (${res.draft_state.gameflow_phase})`
+          : "Waiting for League Client",
         "info"
       );
     } catch (err) {
@@ -1151,7 +1222,7 @@ export default function App() {
       } catch (err) {
         if (reqId !== liveGameReqRef.current) return;
         pushToast(
-          err instanceof Error ? err.message : "Could not refresh live match stats.",
+          err instanceof Error ? err.message : "Could not refresh live stats.",
           "warn"
         );
       } finally {
@@ -1163,28 +1234,41 @@ export default function App() {
     [pushToast]
   );
 
+  // Initial refresh when opening Stats tab + lightweight 5s polling while in game
+  const inLiveMatch = Boolean(liveGame?.in_game);
   useEffect(() => {
     if (appView !== "live_stats") return;
     let cancelled = false;
-    const reqId = ++liveGameReqRef.current;
-    api
-      .getMayhemLiveGame()
-      .then((res) => {
-        if (cancelled || reqId !== liveGameReqRef.current) return;
-        if (res?.live_game) {
-          setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
-        }
-        if (res?.suggested_champion) {
-          setSuggestedMayhemChamp(res.suggested_champion);
-        }
-      })
-      .catch(() => {
-        // ignore transient offline live-game refresh failures
-      });
+    const poll = () => {
+      if (cancelled || document.hidden) return;
+      const reqId = ++liveGameReqRef.current;
+      api
+        .getMayhemLiveGame()
+        .then((res) => {
+          if (cancelled || reqId !== liveGameReqRef.current) return;
+          if (res?.live_game) {
+            setLiveGame((prev) => (sameLiveGameSnapshot(prev, res.live_game) ? prev : res.live_game));
+          }
+          if (res?.suggested_champion) {
+            setSuggestedMayhemChamp(res.suggested_champion);
+          }
+        })
+        .catch(() => {
+          // ignore transient offline live-game refresh failures
+        });
+    };
+    poll();
+    if (!inLiveMatch) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const interval = window.setInterval(poll, 5_000);
     return () => {
       cancelled = true;
+      window.clearInterval(interval);
     };
-  }, [appView]);
+  }, [appView, inLiveMatch]);
 
   const handleOpenMayhemInGame = useCallback(() => {
     const selfChamp = draft?.my_team.find((s) => s.is_self && s.champion_name)?.champion_name;
@@ -1194,31 +1278,34 @@ export default function App() {
 
   const handleInspectMayhemAugments = useCallback((championName: string) => {
     setSuggestedMayhemChamp(championName);
+    setInspectedMayhem((prev) => ({ name: championName, seq: (prev?.seq ?? 0) + 1 }));
     setAppView("mayhem_ingame");
   }, []);
 
   const handleSelectScenario = useCallback(
-    async (scenarioId: string, stepIndex = 0) => {
-      const reqId = ++navReqIdRef.current;
+    async (scenarioId: string, stepIndex = 0): Promise<boolean> => {
+      const reqId = ++scenarioReqIdRef.current;
       setSwitchingScenario(true);
       setLoadingRec(true);
       setErrorMsg("");
       try {
         const res = await api.selectSimulatorScenario(scenarioId, stepIndex, true);
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== scenarioReqIdRef.current) return false;
         setActiveScenarioId(scenarioId);
-        setScenarioStepIndex(stepIndex);
+        setScenarioStepIndex(typeof res.step_index === "number" ? res.step_index : stepIndex);
         setDraft(res.draft_state);
         applyRestRecommendation(res.latest_recommendation);
         setAppView("draft");
         setCenterTab("advice");
+        return true;
       } catch (err) {
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== scenarioReqIdRef.current) return false;
         const msg = err instanceof Error ? err.message : "Could not load practice scenario.";
         setErrorMsg(msg);
         pushToast(msg, "warn");
+        return false;
       } finally {
-        if (reqId === navReqIdRef.current) {
+        if (reqId === scenarioReqIdRef.current) {
           setSwitchingScenario(false);
           setLoadingRec(false);
         }
@@ -1236,33 +1323,39 @@ export default function App() {
         // Proceed with default scenario even if list request fails
       }
     }
-    await handleSelectScenario("mid_ranked_draft", 2);
-    pushToast("Practice Sandbox loaded — try switching scenarios or stepping turns", "info");
+    const loaded = await handleSelectScenario("mid_ranked_draft", 2);
+    if (loaded) {
+      pushToast("Practice Sandbox loaded", "info");
+    }
   }, [scenarios.length, handleSelectScenario, pushToast]);
 
   const handleStepScenario = useCallback(
     async (direction: "prev" | "next") => {
-      const reqId = ++navReqIdRef.current;
+      const reqId = ++scenarioReqIdRef.current;
       setSwitchingScenario(true);
       setLoadingRec(true);
       setErrorMsg("");
       try {
         const res = await api.stepSimulator(direction);
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== scenarioReqIdRef.current) return;
         const curSc = scenarios.find((s) => s.scenario_id === activeScenarioId);
         const count = curSc?.step_count ?? 1;
-        setScenarioStepIndex((prev) =>
-          count > 1 ? (prev + (direction === "next" ? 1 : -1) + count) % count : 0
-        );
+        if (typeof res.step_index === "number") {
+          setScenarioStepIndex(res.step_index);
+        } else {
+          setScenarioStepIndex((prev) =>
+            count > 1 ? (prev + (direction === "next" ? 1 : -1) + count) % count : 0
+          );
+        }
         setDraft(res.draft_state);
         applyRestRecommendation(res.latest_recommendation);
       } catch (err) {
-        if (reqId !== navReqIdRef.current) return;
+        if (reqId !== scenarioReqIdRef.current) return;
         const msg = err instanceof Error ? err.message : "Could not step practice scenario.";
         setErrorMsg(msg);
         pushToast(msg, "warn");
       } finally {
-        if (reqId === navReqIdRef.current) {
+        if (reqId === scenarioReqIdRef.current) {
           setSwitchingScenario(false);
           setLoadingRec(false);
         }
@@ -1294,6 +1387,14 @@ export default function App() {
       const target = pickerTarget;
       if (!target) return;
       setPickerTarget(null);
+      if (
+        target.kind === "ban" &&
+        target.existingName &&
+        target.existingName.toLowerCase() === championName.toLowerCase()
+      ) {
+        return;
+      }
+
       const reqId = ++navReqIdRef.current;
       setLoadingRec(true);
       setErrorMsg("");
@@ -1310,20 +1411,54 @@ export default function App() {
           applyRestRecommendation(res.latest_recommendation);
           pushToast(`Set ${target.label} → ${championName}`, "info");
         } else if (target.kind === "ban") {
-          if (target.existingName) {
+          const currentBans = target.team === "my" ? draft?.my_bans ?? [] : draft?.their_bans ?? [];
+          let res;
+          if (!target.existingName) {
+            res = await api.editBoardBan({
+              team: target.team,
+              champion_name: championName,
+              action: "add",
+              auto_recommend: Boolean(draft?.is_my_turn),
+            });
+          } else if (currentBans.length < 5) {
+            await api.editBoardBan({
+              team: target.team,
+              champion_name: championName,
+              action: "add",
+              auto_recommend: false,
+            });
+            res = await api.editBoardBan({
+              team: target.team,
+              champion_name: target.existingName,
+              action: "remove",
+              auto_recommend: Boolean(draft?.is_my_turn),
+            });
+          } else {
             await api.editBoardBan({
               team: target.team,
               champion_name: target.existingName,
               action: "remove",
               auto_recommend: false,
             });
+            try {
+              res = await api.editBoardBan({
+                team: target.team,
+                champion_name: championName,
+                action: "add",
+                auto_recommend: Boolean(draft?.is_my_turn),
+              });
+            } catch (addErr) {
+              await api
+                .editBoardBan({
+                  team: target.team,
+                  champion_name: target.existingName,
+                  action: "add",
+                  auto_recommend: false,
+                })
+                .catch(() => {});
+              throw addErr;
+            }
           }
-          const res = await api.editBoardBan({
-            team: target.team,
-            champion_name: championName,
-            action: "add",
-            auto_recommend: Boolean(draft?.is_my_turn),
-          });
           if (reqId !== navReqIdRef.current) return;
           setDraft(res.draft_state);
           applyRestRecommendation(res.latest_recommendation);
@@ -1337,11 +1472,11 @@ export default function App() {
           if (reqId !== navReqIdRef.current) return;
           setDraft(res.draft_state);
           applyRestRecommendation(res.latest_recommendation);
-          pushToast(`Added ${championName} to ARAM bench`, "info");
+          pushToast(`Added ${championName} to bench`, "info");
         }
       } catch (err) {
         if (reqId !== navReqIdRef.current) return;
-        const msg = err instanceof Error ? err.message : "Could not update sandbox board.";
+        const msg = err instanceof Error ? err.message : "Could not update board.";
         pushToast(msg, "warn");
       } finally {
         if (reqId === navReqIdRef.current) setLoadingRec(false);
@@ -1399,7 +1534,7 @@ export default function App() {
         if (reqId !== navReqIdRef.current) return;
         setDraft(res.draft_state);
         applyRestRecommendation(res.latest_recommendation);
-        pushToast(`Swapped roll → ${championName}`, "success");
+        pushToast(`Swapped → ${championName}`, "success");
       } catch (err) {
         if (reqId !== navReqIdRef.current) return;
         pushToast(err instanceof Error ? err.message : "Could not swap bench champion.", "warn");
@@ -1453,17 +1588,20 @@ export default function App() {
   const openCompliance = async () => {
     setComplianceOpen(true);
     setLoadingCompliance(true);
+    setComplianceError("");
     try {
       const report = await api.getComplianceReport();
       setComplianceReport(report);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Failed to run compliance check", "warn");
+      const msg = err instanceof Error ? err.message : "Failed to run compliance check.";
+      setComplianceError(msg);
+      pushToast(msg, "warn");
     } finally {
       setLoadingCompliance(false);
     }
   };
 
-  const handleSaveConfig = async (patch: Parameters<typeof api.updateConfig>[0]) => {
+  const handleSaveConfig = async (patch: ConfigUpdate) => {
     const prevOpgg = config?.opgg;
     const res = await api.updateConfig(patch);
     setConfig(res.config);
@@ -1473,7 +1611,7 @@ export default function App() {
     if (res.config.riot.preferred_role) {
       setMetaRole(res.config.riot.preferred_role);
     }
-    pushToast("Settings saved locally", "success");
+    pushToast("Settings saved", "success");
 
     const opggChanged =
       Boolean(patch.opgg) &&
@@ -1493,13 +1631,16 @@ export default function App() {
       platform,
       preferred_role: role,
       force_refresh: true,
+      persist: true,
     });
+    if (synced.data_source === "demo_profile") {
+      throw new Error("Could not fetch a live Riot profile for that Riot ID.");
+    }
     setProfile(synced);
+    opggMetaCacheRef.current.clear();
     const archetype = synced.playstyle?.archetype?.trim();
     pushToast(
-      archetype
-        ? `Synced ${synced.riot_id} · ${archetype}`
-        : `Synced Riot profile: ${synced.riot_id}`,
+      archetype ? `Synced ${synced.riot_id} · ${archetype}` : `Synced ${synced.riot_id}`,
       "success"
     );
     return synced;
@@ -1512,9 +1653,9 @@ export default function App() {
       setUpdateStatus(st);
       if (st.update_available) {
         setUpdateBannerDismissed(false);
-        pushToast(`DraftSage v${st.latest_version} is available!`, "success");
+        pushToast(`v${st.latest_version} available`, "success");
       } else if (st.state === "up_to_date") {
-        pushToast(`DraftSage v${st.current_version} is up to date`, "info");
+        pushToast(`Up to date (v${st.current_version})`, "info");
       } else if (st.error) {
         pushToast(st.error, "warn");
       }
@@ -1530,9 +1671,9 @@ export default function App() {
       if (st.latest_version) lastSeenUpdateVersionRef.current = st.latest_version;
       setUpdateStatus(st);
       if (st.state === "installing") {
-        pushToast(`Installing DraftSage v${st.latest_version} — relaunching automatically...`, "success");
+        pushToast(`Installing v${st.latest_version}...`, "success");
       } else if (st.state === "downloading" || st.state === "verifying") {
-        pushToast(`Downloading DraftSage v${st.latest_version} — will install & relaunch automatically`, "info");
+        pushToast(`Downloading v${st.latest_version}...`, "info");
       } else if (st.error) {
         pushToast(st.error, "warn");
       }
@@ -1562,7 +1703,10 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+      if (tag === "SELECT") {
+        return;
+      }
+      if (tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable) {
         if (e.key === "Escape") {
           setSettingsOpen(false);
           setComplianceOpen(false);
@@ -1642,7 +1786,19 @@ export default function App() {
     return set;
   }, [draft, inActiveDraft, isAramMode]);
 
-  const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const benchUnavailableNames = useMemo(() => {
+    const set = new Set<string>(unavailableNames);
+    if (draft) {
+      draft.my_team.forEach((s) => {
+        if (s.champion_name) set.add(s.champion_name.toLowerCase());
+      });
+      benchChampions.forEach((bc) => {
+        if (bc.champion_name) set.add(bc.champion_name.toLowerCase());
+      });
+    }
+    return set;
+  }, [unavailableNames, draft, benchChampions]);
+
   const handleRefreshExplorerMeta = useCallback(() => {
     void loadOpggMeta(activeMetaRole, true, activeMetaGameMode);
   }, [loadOpggMeta, activeMetaRole, activeMetaGameMode]);
@@ -1668,49 +1824,64 @@ export default function App() {
   const showCompGapBanner = Boolean(
     compGapText && (isCriticalCompGap || !/balanced damage profile/i.test(compGapText))
   );
-  const showLaneReadBanner = Boolean(
-    !isAramMode &&
-      laneRead &&
-      (laneRead.enemy_lane_opponent ||
-        (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ||
-        laneRead.ally_lane_partner ||
-        laneRead.enemy_lane_partner ||
-        laneRead.pick_position_mode ||
-        laneRead.self_intent_champion ||
-        laneRead.ally_comp_archetype ||
-        laneRead.enemy_comp_archetype)
-  );
+
+  // Quiet single-line read showing ONLY non-obvious reads (pick order + lane opponent / predicted opponent)
+  const laneReadText = useMemo(() => {
+    if (isAramMode || !laneRead) return "";
+    const parts: string[] = [];
+    if (laneRead.pick_position_mode) {
+      parts.push(
+        laneRead.pick_position_mode === "blind_pick"
+          ? "Blind pick"
+          : laneRead.pick_position_mode === "last_pick"
+          ? "Last pick"
+          : laneRead.pick_position_mode === "counter_pick"
+          ? "Counter pick"
+          : laneRead.pick_position_mode.replace(/_/g, " ")
+      );
+    }
+    if (
+      laneRead.enemy_lane_status === "predicted" &&
+      (laneRead.predicted_lane_opponents?.length ?? 0) > 0
+    ) {
+      const predicted = laneRead.predicted_lane_opponents!
+        .slice(0, 2)
+        .map((p) => p.champion)
+        .join(" / ");
+      parts.push(`~vs ${predicted}`);
+    } else if (laneRead.enemy_lane_opponent) {
+      parts.push(`vs ${laneRead.enemy_lane_opponent}`);
+    }
+    return parts.join(" · ");
+  }, [isAramMode, laneRead]);
 
   const liveStatus = formatGameflowStatus(draft?.gameflow_phase, Boolean(draft?.lcu_connected));
-
-  // Reusable personal Riot champion pool strip (only shows real synced Riot profile; clean connect prompt when unlinked)
   const hasLinkedRiotProfile = Boolean(profile && profile.data_source !== "demo_profile");
+
+  // Full Riot Pool panel (shown on Standby)
   const riotPoolPanel = hasLinkedRiotProfile && profile ? (
     <section className="panel" aria-label="Your Champion Pool & Mastery">
       <div className="panel-header">
         <h2 className="panel-title">
-          Your Riot Pool ·{" "}
+          Riot Pool ·{" "}
           <span className="mono" style={{ textTransform: "none" }}>
             {profile.riot_id}
           </span>
         </h2>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span className="meta-pill">
-            Recent {profile.recent_win_rate}% WR ({profile.total_recent_games}g)
+            {profile.recent_win_rate}% WR ({profile.total_recent_games}g)
           </span>
-          <span
-            className="meta-pill"
-            title={`Source: ${profile.data_source}${profile.auto_detected ? " (auto-detected from League Client)" : ""}`}
-          >
-            {profile.playstyle?.archetype
-              ? `${profile.playstyle.archetype} · ${profile.playstyle.sample_games}g`
-              : "Synced"}
-          </span>
+          {profile.playstyle?.archetype && (
+            <span className="meta-pill" title={`Source: ${profile.data_source}`}>
+              {profile.playstyle.archetype}
+            </span>
+          )}
         </div>
       </div>
       <div className="pool-body">
         {profile.playstyle && profile.playstyle.confidence > 0 && (
-          <div className="playstyle-strip" aria-label="Learned Playstyle DNA">
+          <div className="playstyle-strip" aria-label="Playstyle Summary">
             <span className="playstyle-summary" title={profile.playstyle.summary}>
               {profile.playstyle.summary}
             </span>
@@ -1720,18 +1891,6 @@ export default function App() {
                   {hl}
                 </span>
               ))}
-              {profile.playstyle.ai_refined && (
-                <span
-                  className="playstyle-ai-pill"
-                  title={
-                    profile.playstyle.ai_model
-                      ? `AI-refined playstyle summary (${profile.playstyle.ai_model})`
-                      : "AI-refined playstyle summary"
-                  }
-                >
-                  AI
-                </span>
-              )}
             </div>
           </div>
         )}
@@ -1777,6 +1936,26 @@ export default function App() {
       </div>
     </section>
   );
+
+  // Slim 1-line Playstyle strip during active timed draft (hidden when unlinked)
+  const draftPlaystyleStrip =
+    hasLinkedRiotProfile && profile?.playstyle && profile.playstyle.confidence > 0 ? (
+      <div className="panel playstyle-slim-bar" aria-label="Playstyle Summary">
+        <span className="playstyle-summary" title={profile.playstyle.summary}>
+          <strong>{profile.playstyle.archetype || profile.riot_id}</strong>
+          {" · "}
+          {profile.playstyle.summary}
+        </span>
+        {profile.playstyle.highlights.slice(0, 2).map((hl) => (
+          <span key={hl} className="playstyle-chip">
+            {hl}
+          </span>
+        ))}
+      </div>
+    ) : null;
+
+  const currentRoleUpper = (draft?.local_role || "MIDDLE").toUpperCase();
+  const isKnownRole = META_ROLES.some((r) => r.id === currentRoleUpper);
 
   return (
     <div className="app-shell">
@@ -1854,56 +2033,28 @@ export default function App() {
               appView === "mayhem_ingame" ? "mode-nav-btn--active" : ""
             }`}
             onClick={handleOpenMayhemInGame}
-            title="In-Game ARAM: Mayhem Live OP.GG Augment & Refresh Advisor (Zero-LLM)"
+            title="ARAM: Mayhem Augment & Refresh Advisor"
           >
             {liveGame?.in_game && <span className="status-dot" />}
-            <Sparkles size={13} />
+            <Layers size={13} />
             Augments
           </button>
-
-          {(appView === "mayhem_ingame" || liveGame?.is_mayhem || overlayState?.visible) && (
-            <button
-              id="nav-hud-toggle-btn"
-              type="button"
-              className={`mode-nav-btn ${
-                overlayState?.visible ? "mode-nav-btn--active mode-nav-btn--live" : ""
-              }`}
-              onClick={() => {
-                void api
-                  .toggleOverlay()
-                  .then((next) => {
-                    setOverlayState(next);
-                    if (next.visible && !next.native_overlay_supported) {
-                      window.open(
-                        "/?mode=overlay",
-                        "draftsage_augment_hud",
-                        "width=860,height=320,menubar=no,toolbar=no,location=no,status=no"
-                      );
-                    }
-                  })
-                  .catch(() => {});
-              }}
-              title="Toggle embedded in-game Augment HUD overlay"
-            >
-              <Eye size={13} />
-              {overlayState?.visible ? "HUD On" : "HUD"}
-            </button>
-          )}
         </nav>
 
         <div className="header-controls">
           <button
             id="provider-status-pill"
+            type="button"
             className={`status-chip ${failoverAlert ? "status-chip--failover" : ""}`}
             onClick={() => setSettingsOpen(true)}
-            title="AI engine status & Settings"
+            title="Engine status & Settings"
           >
             <Cpu size={13} />
             <span>{shortProviderName(activeProvider?.display_name)}</span>
             {wsConnected ? (
-              <span className="status-dot" aria-label="WebSocket connected" title="Live sync connected" />
+              <span className="status-dot" aria-label="WebSocket connected" title="Connected" />
             ) : (
-              <span className="ws-reconnecting-tag" title="Reconnecting live sync to local backend...">
+              <span className="ws-reconnecting-tag" title="Reconnecting...">
                 · Reconnecting
               </span>
             )}
@@ -1914,11 +2065,7 @@ export default function App() {
             type="button"
             className={`btn btn--ghost btn--icon ${soundEnabled ? "btn--icon-active" : ""}`}
             onClick={handleToggleSoundAlerts}
-            title={
-              soundEnabled
-                ? "Mute turn & AI Agent ready chimes"
-                : "Enable turn & AI Agent ready chimes"
-            }
+            title={soundEnabled ? "Mute chimes" : "Enable chimes"}
             aria-label="Toggle audio alerts"
           >
             {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
@@ -1929,7 +2076,7 @@ export default function App() {
             type="button"
             className="btn btn--ghost btn--icon"
             onClick={() => setSettingsOpen(true)}
-            title="Settings (Shortcut: ,)"
+            title="Settings (,)"
             aria-label="Settings"
           >
             <Settings size={14} />
@@ -2031,7 +2178,7 @@ export default function App() {
                       <Download size={13} />
                     )}
                     {updateStatus.state === "ready_to_install"
-                      ? "Restart & Update Now"
+                      ? "Restart & Update"
                       : updateStatus.state === "error"
                       ? "Retry Update"
                       : "Download & Install"}
@@ -2065,26 +2212,76 @@ export default function App() {
           </div>
         )}
 
+      {/* Global Alerts (visible across Draft, Stats, Meta, Augments) */}
+      {(errorMsg || failoverAlert) && (
+        <div className="app-alert-stack">
+          {errorMsg && (
+            <div className="failover-banner failover-banner--error" role="alert">
+              <div className="failover-banner-content">
+                <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <strong>Connection Notice</strong>
+                  <p>{errorMsg}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn--ghost btn--icon"
+                style={{ color: "#fecaca" }}
+                onClick={() => setErrorMsg("")}
+                title="Dismiss"
+                aria-label="Dismiss notice"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+
+          {failoverAlert && (
+            <div id="failover-alert-banner" className="failover-banner" role="status">
+              <div className="failover-banner-content">
+                <Zap size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <strong>
+                    Failover: {failoverAlert.from_provider} → {failoverAlert.to_provider}
+                  </strong>
+                  <p>{failoverAlert.detail}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn--ghost"
+                style={{ padding: "4px 8px", fontSize: 11.5 }}
+                onClick={() => setFailoverAlert(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {appView === "mayhem_ingame" ? (
         <main className="mayhem-shell">
           <Suspense
             fallback={
               <div className="loading-state" style={{ minHeight: 320 }}>
                 <div className="spinner" />
-                <span>Loading ARAM: Mayhem Augment Advisor...</span>
+                <span>Loading augments...</span>
               </div>
             }
           >
             <MayhemInGameView
               liveGame={liveGame}
               suggestedChampion={suggestedMayhemChamp}
+              inspectedChampion={inspectedMayhem}
               championCatalog={championCatalog}
               onLiveGameUpdate={setLiveGame}
               onToast={pushToast}
               overlayState={overlayState}
               onOverlayStateChange={setOverlayState}
               overlayConfig={config?.overlay}
-              onOpenSettings={handleOpenSettings}
+              onOpenSettings={() => setSettingsOpen(true)}
             />
           </Suspense>
         </main>
@@ -2108,10 +2305,9 @@ export default function App() {
         </main>
       ) : appView === "opgg_meta" ? (
         <main className="meta-shell">
-          <section className="panel meta-explorer-panel" aria-label="OP.GG Win-Rate Meta Explorer">
+          <section className="panel meta-explorer-panel" aria-label="OP.GG Meta">
             <div className="meta-explorer-toolbar">
               <div className="meta-explorer-filters">
-                <span className="kpi-label">Summoner&apos;s Rift:</span>
                 <div className="filter-pills">
                   {META_ROLES.map((r) => (
                     <button
@@ -2131,7 +2327,6 @@ export default function App() {
                   ))}
                 </div>
                 <span className="meta-filter-divider" aria-hidden="true" />
-                <span className="kpi-label">Howling Abyss:</span>
                 <div className="filter-pills">
                   <button
                     id="meta-mode-aram"
@@ -2147,7 +2342,7 @@ export default function App() {
                     className={`pill-btn ${metaMode === "aram_mayhem" ? "pill-btn--gold" : ""}`}
                     onClick={() => setMetaMode("aram_mayhem")}
                   >
-                    ARAM: Mayhem
+                    Mayhem
                   </button>
                 </div>
               </div>
@@ -2157,7 +2352,7 @@ export default function App() {
               fallback={
                 <div className="loading-state" style={{ minHeight: 320 }}>
                   <div className="spinner" />
-                  <span>Loading OP.GG Win-Rate Meta...</span>
+                  <span>Loading meta...</span>
                 </div>
               }
             >
@@ -2165,7 +2360,7 @@ export default function App() {
                 meta={opggMeta}
                 loading={loadingOpggMeta}
                 error={opggMetaError}
-                unavailableNames={unavailableNames}
+                unavailableNames={isLiveLcuDraft ? unavailableNames : EMPTY_NAMES}
                 hidePersonalForm={!hasLinkedRiotProfile}
                 onRefresh={handleRefreshExplorerMeta}
                 onCopyChampion={copyChampionName}
@@ -2178,66 +2373,15 @@ export default function App() {
         /* Clean Single-Column Live Standby Dashboard */
         <main className="standby-layout">
           <div className="center-stage">
-            {errorMsg && (
-              <div
-                className="failover-banner"
-                role="alert"
-                style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}
-              >
-                <div className="failover-banner-content">
-                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <div>
-                    <strong>Connection Notice</strong>
-                    <p style={{ color: "#fecaca" }}>{errorMsg}</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--icon"
-                  style={{ color: "#fecaca" }}
-                  onClick={() => setErrorMsg("")}
-                  title="Dismiss notice"
-                  aria-label="Dismiss notice"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            )}
-
-            {failoverAlert && (
-              <div id="failover-alert-banner" className="failover-banner" role="status">
-                <div className="failover-banner-content">
-                  <Zap size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <div>
-                    <strong>
-                      Automatic LLM Failover: {failoverAlert.from_provider} → {failoverAlert.to_provider}
-                    </strong>
-                    <p>{failoverAlert.detail}</p>
-                  </div>
-                </div>
-                <button
-                  className="btn btn--ghost"
-                  style={{ padding: "4px 8px", fontSize: 11.5 }}
-                  onClick={() => setFailoverAlert(null)}
-                >
-                  Dismiss
-                </button>
-              </div>
-            )}
-
             <section className="panel" aria-label="DraftSage Readiness Hub" aria-live="polite">
               <div className="standby-hub">
                 <div className="standby-panel-header">
                   <div className="turn-headline-group">
                     <div className="turn-eyebrow">
-                      <span>{draft?.lcu_connected ? "LEAGUE CLIENT SYNCED" : "LIVE CLIENT STANDBY"}</span>
-                      <span>·</span>
                       <span>{liveStatus.short.toUpperCase()}</span>
                     </div>
                     <h2 className="turn-headline">{liveStatus.headline}</h2>
-                    <p className="standby-desc" style={{ maxWidth: 640, marginTop: 4 }}>
-                      {liveStatus.detail}
-                    </p>
+                    <p className="standby-desc">{liveStatus.detail}</p>
                   </div>
 
                   <div className="turn-actions">
@@ -2247,7 +2391,7 @@ export default function App() {
                       className="btn btn--primary"
                       onClick={() => void handleEnterPractice()}
                       disabled={switchingScenario}
-                      title="Try interactive Ranked Draft, ARAM & Mayhem scenarios without launching League"
+                      title="Open Practice Sandbox"
                     >
                       <Play size={13} /> Draft Practice
                     </button>
@@ -2257,56 +2401,11 @@ export default function App() {
                       className="btn btn--ghost"
                       onClick={handleSyncLiveClient}
                       disabled={loadingRec}
-                      title="Re-check local League of Legends Client status right now"
+                      title="Check League Client status"
                     >
                       <RefreshCw size={13} /> Sync
                     </button>
                   </div>
-                </div>
-
-                <div className="standby-quick-grid standby-quick-grid--3">
-                  <button
-                    id="standby-open-practice-card"
-                    type="button"
-                    className="standby-quick-card"
-                    onClick={() => void handleEnterPractice()}
-                    disabled={switchingScenario}
-                  >
-                    <strong>Draft Practice</strong>
-                    <span>Try Ranked, ARAM &amp; Mayhem scenarios</span>
-                  </button>
-                  <button
-                    id="standby-open-meta-card"
-                    type="button"
-                    className="standby-quick-card"
-                    onClick={() => setAppView("opgg_meta")}
-                  >
-                    <strong>OP.GG Meta</strong>
-                    <span>Live win-rate rankings by lane &amp; mode</span>
-                  </button>
-                  <button
-                    id="standby-open-mayhem-card"
-                    type="button"
-                    className="standby-quick-card"
-                    onClick={handleOpenMayhemInGame}
-                  >
-                    <strong>Mayhem Augments</strong>
-                    <span>In-game augment tiers &amp; refresh odds</span>
-                  </button>
-                </div>
-
-                <div className="standby-footer-status">
-                  <span>
-                    Engine: {shortProviderName(activeProvider?.display_name)} · Patch {ddragonPatch || "latest"}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn--ghost"
-                    style={{ padding: "2px 6px", fontSize: 12 }}
-                    onClick={() => setSettingsOpen(true)}
-                  >
-                    Configure →
-                  </button>
                 </div>
               </div>
             </section>
@@ -2342,57 +2441,9 @@ export default function App() {
             )}
           </div>
 
-          {/* Center Stage: Live Turn Banner + Recommendations / OP.GG Win-Rate Meta + Pool */}
+          {/* Center Stage: Live Turn Banner + Recommendations / OP.GG Win-Rate Meta + Slim Playstyle */}
           <div className="center-stage">
-            {errorMsg && (
-              <div
-                className="failover-banner"
-                role="alert"
-                style={{ borderColor: "var(--red-border)", background: "var(--red-soft)", color: "#fecaca" }}
-              >
-                <div className="failover-banner-content">
-                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <div>
-                    <strong>Connection Notice</strong>
-                    <p style={{ color: "#fecaca" }}>{errorMsg}</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--icon"
-                  style={{ color: "#fecaca" }}
-                  onClick={() => setErrorMsg("")}
-                  title="Dismiss notice"
-                  aria-label="Dismiss notice"
-                >
-                  <X size={14} />
-                </button>
-              </div>
-            )}
-
-            {/* Live Automatic Failover Alert Banner */}
-            {failoverAlert && (
-              <div id="failover-alert-banner" className="failover-banner" role="status">
-                <div className="failover-banner-content">
-                  <Zap size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <div>
-                    <strong>
-                      Automatic LLM Failover: {failoverAlert.from_provider} → {failoverAlert.to_provider}
-                    </strong>
-                    <p>{failoverAlert.detail}</p>
-                  </div>
-                </div>
-                <button
-                  className="btn btn--ghost"
-                  style={{ padding: "4px 8px", fontSize: 11.5 }}
-                  onClick={() => setFailoverAlert(null)}
-                >
-                  Dismiss
-                </button>
-              </div>
-            )}
-
-            {/* Interactive Practice Sandbox Controls (Simulator mode only — never shown in live LCU games) */}
+            {/* Interactive Practice Sandbox Controls (Simulator mode only) */}
             {draft?.source === "simulator" && (() => {
               const curScenario = scenarios.find((s) => s.scenario_id === activeScenarioId);
               const totalSteps = curScenario?.step_count ?? 1;
@@ -2514,11 +2565,21 @@ export default function App() {
                     <select
                       className="inline-role-select"
                       aria-label="Active lane role"
-                      value={(draft.local_role || "MIDDLE").toUpperCase()}
+                      value={currentRoleUpper}
                       disabled={switchingRole}
-                      onChange={(e) => void handleInlineRoleSwitch(e.target.value as RoleName)}
-                      title="Switch analyzed lane role (persists across live polling)"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (META_ROLES.some((r) => r.id === val)) {
+                          void handleInlineRoleSwitch(val as RoleName);
+                        }
+                      }}
+                      title="Switch lane role"
                     >
+                      {!isKnownRole && (
+                        <option value={currentRoleUpper} disabled>
+                          {currentRoleUpper}
+                        </option>
+                      )}
                       {META_ROLES.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.short}
@@ -2551,24 +2612,14 @@ export default function App() {
                     timeLeftMs={draft?.time_left_ms ?? 0}
                     draftFingerprint={draft?.draft_fingerprint ?? ""}
                   />
-                  {isMayhemMode && (
-                    <button
-                      id="mayhem-open-ingame-shortcut"
-                      type="button"
-                      className="btn btn--ghost"
-                      onClick={handleOpenMayhemInGame}
-                      title="Open live OP.GG In-Game Augment & Refresh Advisor (0 AI tokens)"
-                    >
-                      <Sparkles size={13} /> Augments
-                    </button>
-                  )}
                   {draft?.is_my_turn && (
                     <button
                       id="refresh-advice-btn"
+                      type="button"
                       className="btn btn--primary"
                       onClick={() => handleRefreshAdvice()}
                       disabled={loadingRec}
-                      title="Re-analyze your current Ban or Pick turn (Shortcut: R)"
+                      title="Re-analyze turn (R)"
                     >
                       <RefreshCw size={13} /> {loadingRec ? "Analyzing..." : "Re-Analyze"}
                     </button>
@@ -2585,14 +2636,14 @@ export default function App() {
               />
             </section>
 
-            {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem — Read-Only Live Sync, Interactive in Practice) */}
+            {/* Shared Team Bench Strip (ARAM & ARAM: Mayhem) */}
             {isAramMode && (
               <section id="aram-bench-bar" className="panel bench-panel" aria-label="Shared Team Bench">
                 <div className="bench-header">
                   <span className="panel-title" style={{ flexShrink: 0 }}>Bench</span>
                   <div className="bench-chips">
                     {benchChampions.length === 0 ? (
-                      <span className="field-hint">Empty bench</span>
+                      <span className="field-hint">Empty</span>
                     ) : (
                       benchChampions.map((bc) => (
                         <div key={bc.champion_id || bc.champion_name} className="bench-chip">
@@ -2606,8 +2657,8 @@ export default function App() {
                             }
                             title={
                               isPracticeActive
-                                ? `Swap your roll to ${bc.champion_name}`
-                                : `Click to copy ${bc.champion_name}`
+                                ? `Swap roll to ${bc.champion_name}`
+                                : `Copy ${bc.champion_name}`
                             }
                           >
                             <ChampionPortrait name={bc.champion_name} iconUrl={bc.icon_url} size="sm" />
@@ -2619,7 +2670,7 @@ export default function App() {
                               className="bench-chip-remove"
                               onClick={() => void handleBenchRemove(bc.champion_name)}
                               aria-label={`Remove ${bc.champion_name} from bench`}
-                              title={`Remove ${bc.champion_name} from bench`}
+                              title={`Remove ${bc.champion_name}`}
                             >
                               <X size={11} />
                             </button>
@@ -2644,18 +2695,18 @@ export default function App() {
               </section>
             )}
 
-            {/* Main Center Panel: Tabs for AI Recommendations vs OP.GG Win-Rate Meta */}
-            <section className="panel" aria-label="AI Draft Recommendations and OP.GG Win Rate Meta">
+            {/* Main Center Panel: Tabs for Picks/Bans vs OP.GG Meta */}
+            <section className="panel" aria-label="Draft Recommendations and OP.GG Meta">
               <div className="center-tabs-header">
                 <div className="center-tabs" role="tablist">
                   <button
                     id="tab-ai-advice"
+                    type="button"
                     role="tab"
                     aria-selected={centerTab === "advice"}
                     className={`center-tab ${centerTab === "advice" ? "center-tab--active" : ""}`}
                     onClick={() => setCenterTab("advice")}
                   >
-                    <Sparkles size={13} />
                     {isAramMode
                       ? "Rankings"
                       : draft?.is_my_turn
@@ -2666,6 +2717,7 @@ export default function App() {
                   </button>
                   <button
                     id="tab-opgg-meta"
+                    type="button"
                     role="tab"
                     aria-selected={centerTab === "opgg_meta"}
                     className={`center-tab ${centerTab === "opgg_meta" ? "center-tab--active" : ""}`}
@@ -2714,59 +2766,12 @@ export default function App() {
                 )}
               </div>
 
-              {aiPushNotice && (
-                <div id="ai-push-banner" className="ai-push-banner" role="status" aria-live="polite">
-                  <div className="ai-push-banner-left">
-                    <span className="ai-push-icon">
-                      <Sparkles size={14} />
-                    </span>
-                    <div className="ai-push-text">
-                      <div className="ai-push-title">
-                        <span>
-                          AI Agent Pushed {aiPushNotice.turnType === "ban" ? "Bans" : "Picks"} (
-                          {aiPushNotice.role})
-                        </span>
-                        <span className="ai-push-provider">{aiPushNotice.providerLabel}</span>
-                        {aiPushNotice.latencyMs > 0 && (
-                          <span className="field-hint mono">{aiPushNotice.latencyMs}ms</span>
-                        )}
-                      </div>
-                      <div className="ai-push-sub">
-                        {aiPushNotice.topPicks.length > 0
-                          ? `Top AI recommendations: ${aiPushNotice.topPicks.join(" · ")}`
-                          : "Recommendations upgraded with full AI draft analysis."}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="ai-push-actions">
-                    {centerTab !== "advice" && (
-                      <button
-                        className="btn btn--emerald"
-                        style={{ padding: "4px 9px", fontSize: 11.5 }}
-                        onClick={() => setCenterTab("advice")}
-                      >
-                        View AI {aiPushNotice.turnType === "ban" ? "Bans" : "Picks"}
-                      </button>
-                    )}
-                    <button
-                      id="dismiss-ai-push-banner-btn"
-                      className="btn btn--ghost btn--icon"
-                      onClick={clearAiPushNotice}
-                      title="Dismiss AI push notification"
-                      aria-label="Dismiss AI notification"
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {centerTab === "opgg_meta" ? (
                 <Suspense
                   fallback={
                     <div className="loading-state">
                       <div className="spinner" />
-                      <span>Loading OP.GG Win-Rate Meta...</span>
+                      <span>Loading meta...</span>
                     </div>
                   }
                 >
@@ -2778,12 +2783,13 @@ export default function App() {
                     hidePersonalForm={!hasLinkedRiotProfile}
                     onRefresh={handleRefreshDraftMeta}
                     onCopyChampion={copyChampionName}
+                    onInspectAugments={handleInspectMayhemAugments}
                   />
                 </Suspense>
               ) : (
                 <>
-                  {/* Actionable Comp Gap / Lane Read Strip (hidden when nothing actionable) */}
-                  {recommendation && (showCompGapBanner || showLaneReadBanner) && (
+                  {/* Actionable Comp Gap / Quiet Single-Line Lane Read */}
+                  {recommendation && (showCompGapBanner || Boolean(laneReadText)) && (
                     <div className="coverage-strip">
                       {showCompGapBanner && (
                         <div
@@ -2794,125 +2800,20 @@ export default function App() {
                         >
                           <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
                           <span>
-                            <strong>Comp Read:</strong> {compGapText}
+                            <strong>Comp:</strong> {compGapText}
                           </span>
                         </div>
                       )}
 
-                      {/* Summoner's Rift Lane Matchup & Predicted Opponent Read */}
-                      {showLaneReadBanner && laneRead && (() => {
-                        const shortRole = (r?: string) =>
-                          ({
-                            TOP: "TOP",
-                            JUNGLE: "JGL",
-                            MIDDLE: "MID",
-                            BOTTOM: "BOT",
-                            UTILITY: "SUP",
-                          }[(r || "").toUpperCase()] || r || "");
-                        const partnerShort = shortRole(laneRead.partner_role);
-                        return (
-                          <div id="lane-matchup-read" className="lane-read-banner" style={{ width: "100%" }}>
-                            <Crosshair size={13} className="lane-read-icon" />
-                            <div className="lane-read-chips">
-                              {laneRead.pick_position_mode && (
-                                <span
-                                  className={`lane-read-chip ${
-                                    laneRead.pick_position_mode === "blind_pick"
-                                      ? "lane-read-chip--blind"
-                                      : "lane-read-chip--counter"
-                                  }`}
-                                  title="Pick-order context for Summoner's Rift Solo Queue"
-                                >
-                                  {laneRead.pick_position_mode === "blind_pick"
-                                    ? "Blind"
-                                    : laneRead.pick_position_mode === "last_pick"
-                                    ? "Last Pick"
-                                    : laneRead.pick_position_mode === "counter_pick"
-                                    ? "Counter"
-                                    : laneRead.pick_position_mode}
-                                </span>
-                              )}
-
-                              {laneRead.self_intent_champion && (
-                                <span
-                                  className="lane-read-chip lane-read-chip--hover"
-                                  title="Ban targets & checks actively protect your hovered champion"
-                                >
-                                  Hover: <strong>{laneRead.self_intent_champion}</strong>
-                                </span>
-                              )}
-
-                              {(laneRead.ally_comp_archetype || laneRead.enemy_comp_archetype) && (
-                                <span
-                                  className="lane-read-chip lane-read-chip--wincon"
-                                  title="Detected 5v5 Win-Condition Archetype Matchup"
-                                >
-                                  {laneRead.ally_comp_archetype && laneRead.enemy_comp_archetype ? (
-                                    <>
-                                      <strong>{laneRead.ally_comp_archetype}</strong> vs{" "}
-                                      <strong>{laneRead.enemy_comp_archetype}</strong>
-                                    </>
-                                  ) : laneRead.ally_comp_archetype ? (
-                                    <strong>{laneRead.ally_comp_archetype}</strong>
-                                  ) : (
-                                    <>
-                                      vs <strong>{laneRead.enemy_comp_archetype}</strong>
-                                    </>
-                                  )}
-                                </span>
-                              )}
-
-                              {laneRead.enemy_lane_status === "predicted" &&
-                              (laneRead.predicted_lane_opponents?.length ?? 0) > 0 ? (
-                                <span
-                                  className="lane-read-chip lane-read-chip--guess"
-                                  title={laneRead.enemy_lane_reason || "Predicted enemy lane opponent"}
-                                >
-                                  ~vs{" "}
-                                  <strong>
-                                    {laneRead.predicted_lane_opponents!
-                                      .slice(0, 2)
-                                      .map((p) => p.champion)
-                                      .join(" / ")}
-                                  </strong>
-                                </span>
-                              ) : laneRead.enemy_lane_opponent ? (
-                                <span
-                                  className="lane-read-chip lane-read-chip--enemy"
-                                  title={laneRead.enemy_lane_reason || "Inferred enemy lane opponent"}
-                                >
-                                  vs <strong>{laneRead.enemy_lane_opponent}</strong>
-                                </span>
-                              ) : null}
-
-                              {laneRead.enemy_lane_ban_clue?.banned_champion && (
-                                <span
-                                  className="lane-read-chip"
-                                  title={
-                                    laneRead.enemy_lane_ban_clue.reason ||
-                                    `Enemy ${shortRole(laneRead.my_role)} banned ${laneRead.enemy_lane_ban_clue.banned_champion}`
-                                  }
-                                >
-                                  {shortRole(laneRead.my_role || recommendation.role)} ban:{" "}
-                                  <strong>{laneRead.enemy_lane_ban_clue.banned_champion}</strong>
-                                </span>
-                              )}
-
-                              {laneRead.ally_lane_partner && (
-                                <span className="lane-read-chip lane-read-chip--ally">
-                                  Duo: <strong>{laneRead.ally_lane_partner}</strong>
-                                </span>
-                              )}
-
-                              {laneRead.enemy_lane_partner && (
-                                <span className="lane-read-chip lane-read-chip--enemy-duo">
-                                  Enemy {partnerShort}: <strong>{laneRead.enemy_lane_partner}</strong>
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })()}
+                      {laneReadText && (
+                        <div
+                          id="lane-matchup-read"
+                          className="lane-read-line"
+                          title={laneRead?.enemy_lane_reason || "Lane matchup context"}
+                        >
+                          {laneReadText}
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -2921,8 +2822,8 @@ export default function App() {
                       <div className="spinner" />
                       <span>
                         {isAramMode
-                          ? `Evaluating your current roll & ${benchChampions.length} bench champions for ${modeLabel}...`
-                          : "Evaluating all candidates by OP.GG win rate against all 10 draft slots..."}
+                          ? `Scoring roll & ${benchChampions.length} bench...`
+                          : "Scoring candidates..."}
                       </span>
                     </div>
                   ) : recommendation ? (
@@ -2980,13 +2881,14 @@ export default function App() {
                         const subMeta = [
                           rec.win_rate_rank > 0 ? `#${rec.win_rate_rank} WR` : "",
                           rec.opgg_tier > 0 ? `T${rec.opgg_tier}` : "",
-                          rec.personal_games > 0
+                          rec.personal_games > 0 && rec.personal_win_rate != null
                             ? `${rec.personal_win_rate}% (${rec.personal_games}g)`
                             : "",
                           rec.mastery_points > 0 ? formatMastery(rec.mastery_points) : "",
                         ]
                           .filter(Boolean)
                           .join(" · ");
+                        const normMatchupDelta = normalizeDelta(rec.matchup_delta);
                         const allSignalBadges = rec.signal_badges ?? [];
                         const warningBadges = allSignalBadges.filter((b) => b.startsWith("⚠")).slice(0, 1);
                         const detailSignalBadges = allSignalBadges.filter((b) => !b.startsWith("⚠"));
@@ -3035,7 +2937,7 @@ export default function App() {
                                     {dmgLabel && (
                                       <span
                                         className={`dmg-cue dmg-cue--${dmgUpper.toLowerCase()}`}
-                                        title={`Primary damage profile: ${dmgUpper}`}
+                                        title={`Damage: ${dmgUpper}`}
                                       >
                                         {dmgLabel}
                                       </span>
@@ -3070,16 +2972,16 @@ export default function App() {
                                   </span>
                                   <span
                                     className={`kpi-value ${
-                                      rec.matchup_delta > 0
+                                      normMatchupDelta > 0
                                         ? "kpi-value--pos"
-                                        : rec.matchup_delta < 0
+                                        : normMatchupDelta < 0
                                         ? "kpi-value--neg"
                                         : ""
                                     }`}
                                   >
-                                    {rec.matchup_delta > 0
-                                      ? `+${rec.matchup_delta.toFixed(1)}%`
-                                      : `${rec.matchup_delta.toFixed(1)}%`}
+                                    {normMatchupDelta > 0
+                                      ? `+${normMatchupDelta.toFixed(1)}%`
+                                      : `${normMatchupDelta.toFixed(1)}%`}
                                   </span>
                                 </div>
                                 <div className="kpi-cell">
@@ -3088,13 +2990,14 @@ export default function App() {
                                 </div>
 
                                 <button
+                                  type="button"
                                   className="btn btn--ghost btn--icon"
                                   onClick={() => copyChampionName(rec.champion_name)}
                                   aria-label={`Copy ${rec.champion_name}`}
                                   title={
                                     idx < 4
-                                      ? `Copy "${rec.champion_name}" to paste in League Client (Shortcut: ${idx + 1})`
-                                      : `Copy "${rec.champion_name}" to paste in League Client`
+                                      ? `Copy ${rec.champion_name} (${idx + 1})`
+                                      : `Copy ${rec.champion_name}`
                                   }
                                 >
                                   {copiedChamp === rec.champion_name ? (
@@ -3105,11 +3008,12 @@ export default function App() {
                                 </button>
 
                                 <button
+                                  type="button"
                                   className="btn btn--ghost btn--icon"
                                   onClick={() =>
                                     setExpandedCards((prev) => ({ ...prev, [cardKey]: !isExpanded }))
                                   }
-                                  title={isExpanded ? "Collapse details" : "Expand matchup & synergy breakdown"}
+                                  title={isExpanded ? "Collapse" : "Details"}
                                   aria-label={isExpanded ? "Collapse card" : "Expand card"}
                                 >
                                   {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -3123,22 +3027,16 @@ export default function App() {
                               <div className="signal-badge-row" aria-label="Draft warning">
                                 {warningBadges.map((badge) => (
                                   <span key={badge} className="signal-badge signal-badge--warn">
-                                    {badge}
+                                    {badge.replace(/^⚠\s*/, "")}
                                   </span>
                                 ))}
                               </div>
                             )}
 
                             {augments.length > 0 && (
-                              <div className="mayhem-augments-strip" aria-label="Recommended Mayhem Augments">
+                              <div className="mayhem-augments-strip" aria-label="Recommended Augments">
                                 <span className="mayhem-augments-label">Augments</span>
                                 {augments.slice(0, 3).map((aug) => {
-                                  const gradeCls =
-                                    aug.grade === "S+"
-                                      ? "augment-grade--sp"
-                                      : aug.grade === "S"
-                                      ? "augment-grade--s"
-                                      : "augment-grade--a";
                                   const rarityNorm = (aug.rarity || "").trim().toLowerCase();
                                   const hasKnownRarity =
                                     rarityNorm === "prismatic" ||
@@ -3156,10 +3054,10 @@ export default function App() {
                                       title={
                                         aug.description
                                           ? `${aug.name}${rarityLabel ? ` [${rarityLabel}]` : ""} — ${aug.description}`
-                                          : `${aug.name} (${aug.grade}${rarityLabel ? ` · ${rarityLabel}` : ""} Mayhem augment)`
+                                          : `${aug.name} (${aug.grade})`
                                       }
                                     >
-                                      <span className={`augment-grade ${gradeCls}`}>{aug.grade}</span>
+                                      <span className={augmentGradeClass(aug.grade)}>{aug.grade}</span>
                                       {hasKnownRarity && (
                                         <span
                                           className={`augment-rarity-dot augment-rarity-dot--${rarityNorm}`}
@@ -3176,7 +3074,7 @@ export default function App() {
                             {isExpanded && (
                               <>
                                 {detailSignalBadges.length > 0 && (
-                                  <div className="signal-badge-row" aria-label="Draft intelligence signals">
+                                  <div className="signal-badge-row" aria-label="Draft signals">
                                     {detailSignalBadges.map((badge) => (
                                       <span key={badge} className={getSignalBadgeClass(badge)}>
                                         {badge}
@@ -3191,12 +3089,10 @@ export default function App() {
                                       <div className="rec-detail-col">
                                         <strong>
                                           {isBan
-                                            ? "Threat & Counter Impact"
-                                            : isMayhemMode
-                                            ? "Howling Abyss & Mayhem Read"
+                                            ? "Threat"
                                             : isAramMode
-                                            ? "Howling Abyss Strength"
-                                            : "All-Enemy Matchup Read"}
+                                            ? "Mode Fit"
+                                            : "Matchup"}
                                         </strong>
                                         <div>{uniqueCounterNotes.join(" · ")}</div>
                                       </div>
@@ -3205,10 +3101,8 @@ export default function App() {
                                       <div className="rec-detail-col">
                                         <strong>
                                           {isBan
-                                            ? "Pool & Team Protection"
-                                            : isAramMode
-                                            ? "5v5 Team Comp Fit"
-                                            : "All-Ally Team Synergy"}
+                                            ? "Protection"
+                                            : "Synergy"}
                                         </strong>
                                         <div>{uniqueSynergyNotes.join(" · ")}</div>
                                       </div>
@@ -3233,12 +3127,12 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="empty-state" style={{ display: "grid", gap: 10, justifyItems: "center" }}>
-                      <p style={{ margin: 0, maxWidth: 520 }}>
+                      <p style={{ margin: 0 }}>
                         {draft?.phase === "PLANNING"
-                          ? "Declare Intent phase — DraftSage only pushes recommendations when it's your active turn to Ban or Pick."
+                          ? "Advice pushes when your Ban or Pick turn starts."
                           : draft?.phase === "FINALIZATION" || draft?.phase === "GAME_STARTING"
-                          ? "Draft complete — all champions are locked in. Finalize your runes and summoner spells!"
-                          : "Not your turn yet — DraftSage only pushes recommendations when it's your active turn to Ban or Pick. Pre-warming OP.GG matchups in the background so your advice arrives instantly."}
+                          ? "Draft locked. Set runes and spells."
+                          : "Waiting for your turn."}
                       </p>
                       <button
                         type="button"
@@ -3246,7 +3140,7 @@ export default function App() {
                         style={{ padding: "5px 11px", fontSize: 12 }}
                         onClick={() => setCenterTab("opgg_meta")}
                       >
-                        <TrendingUp size={13} /> Browse OP.GG Win-Rate Meta While Waiting
+                        <TrendingUp size={13} /> Browse Meta
                       </button>
                     </div>
                   )}
@@ -3254,7 +3148,7 @@ export default function App() {
               )}
             </section>
 
-            {riotPoolPanel}
+            {draftPlaystyleStrip}
           </div>
 
           {/* Right Column: Enemy Team */}
@@ -3313,17 +3207,19 @@ export default function App() {
                 ? pickerTarget.existingName
                   ? `Edit Ban (${pickerTarget.existingName})`
                   : `Add ${pickerTarget.team === "my" ? "Allied" : "Enemy"} Ban`
-                : "Add Champion to ARAM Bench"
+                : "Add to Bench"
             }
             subtitle={
               pickerTarget.kind === "slot"
-                ? "Pick any champion to recalculate counters, synergy & team comp immediately."
+                ? "Updates counters, synergy, and comp immediately."
                 : pickerTarget.kind === "ban"
-                ? "Add or swap a ban to see how DraftSage adapts your recommendations."
-                : "Adds a champion to the shared team bench for Keep vs Swap testing."
+                ? "Add or swap a ban."
+                : "Add a champion to the shared bench."
             }
             champions={championCatalog}
-            unavailableNames={unavailableNames}
+            catalogError={catalogError}
+            onRetryCatalog={() => void loadChampionCatalog()}
+            unavailableNames={pickerTarget.kind === "bench" ? benchUnavailableNames : unavailableNames}
             currentChampionName={
               pickerTarget.kind === "slot"
                 ? pickerTarget.currentName
@@ -3373,6 +3269,8 @@ export default function App() {
           <ComplianceModal
             report={complianceReport}
             loading={loadingCompliance}
+            error={complianceError}
+            onRetry={() => void openCompliance()}
             onClose={() => setComplianceOpen(false)}
           />
         )}
@@ -3404,31 +3302,31 @@ export default function App() {
             <div className="shortcuts-grid">
               <div className="shortcuts-group">
                 <h3>Global</h3>
-                <div className="shortcut-row"><kbd>?</kbd><span>Toggle this shortcuts guide</span></div>
-                <div className="shortcut-row"><kbd>,</kbd><span>Open Settings drawer</span></div>
-                <div className="shortcut-row"><kbd>Esc</kbd><span>Close any modal, drawer, or popover</span></div>
+                <div className="shortcut-row"><kbd>?</kbd><span>Toggle shortcuts</span></div>
+                <div className="shortcut-row"><kbd>,</kbd><span>Open Settings</span></div>
+                <div className="shortcut-row"><kbd>Esc</kbd><span>Close modal</span></div>
               </div>
               <div className="shortcuts-group">
-                <h3>Live Draft &amp; Practice</h3>
-                <div className="shortcut-row"><kbd>1</kbd>–<kbd>4</kbd><span>Copy recommended champion to clipboard</span></div>
-                <div className="shortcut-row"><kbd>R</kbd><span>Re-analyze your active Ban or Pick turn</span></div>
+                <h3>Draft</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>4</kbd><span>Copy pick</span></div>
+                <div className="shortcut-row"><kbd>R</kbd><span>Re-analyze turn</span></div>
               </div>
               <div className="shortcuts-group">
-                <h3>In-Game Mayhem Augments</h3>
-                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Focus augment offer slot 1, 2, or 3</span></div>
-                <div className="shortcut-row"><kbd>Tab</kbd> / <kbd>Enter</kbd><span>Accept highlighted autocomplete augment</span></div>
-                <div className="shortcut-row"><kbd>C</kbd><span>Clear all 3 augment offer slots</span></div>
+                <h3>Mayhem Augments</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Focus slot</span></div>
+                <div className="shortcut-row"><kbd>Tab</kbd> / <kbd>Enter</kbd><span>Accept match</span></div>
+                <div className="shortcut-row"><kbd>C</kbd><span>Clear slots</span></div>
               </div>
               <div className="shortcuts-group">
-                <h3>Embedded Overlay HUD</h3>
-                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Mark offered card picked</span></div>
-                <div className="shortcut-row"><kbd>R</kbd><span>Trigger screen OCR scan</span></div>
-                <div className="shortcut-row"><kbd>Esc</kbd><span>Hide floating overlay HUD</span></div>
+                <h3>Overlay HUD</h3>
+                <div className="shortcut-row"><kbd>1</kbd>–<kbd>3</kbd><span>Pick card</span></div>
+                <div className="shortcut-row"><kbd>R</kbd><span>Scan screen</span></div>
+                <div className="shortcut-row"><kbd>Esc</kbd><span>Hide HUD</span></div>
               </div>
             </div>
             <div className="modal-footer">
               <button type="button" className="btn btn--primary" onClick={() => setShortcutsOpen(false)}>
-                Got It
+                Done
               </button>
             </div>
           </div>

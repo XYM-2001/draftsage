@@ -852,7 +852,11 @@ async def test_openai_compat_prewarm_max_tokens_and_temperature(
         assert len(res.payload.recommendations) == 3
         assert len(captured_bodies) == 1
         body = captured_bodies[0]
-        assert body["max_tokens"] == 360
+        if model.startswith(("o1", "o3", "o4", "gpt-5")):
+            assert body["max_completion_tokens"] == 1000
+            assert "max_tokens" not in body
+        else:
+            assert body["max_tokens"] == 750
         if expect_temp is None:
             assert "temperature" not in body
         else:

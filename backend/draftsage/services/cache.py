@@ -204,7 +204,7 @@ class SqliteCache:
         if not player_key or not matches:
             return 0
         now = time.time()
-        rows: list[tuple[Any, ...]] = []
+        parsed_rows: list[tuple[Any, ...]] = []
         for item in matches:
             if not isinstance(item, dict):
                 continue
@@ -217,7 +217,7 @@ class SqliteCache:
                 stats_json = json.dumps(stats_dict, separators=(",", ":"))
             except (TypeError, ValueError):
                 stats_json = "{}"
-            rows.append(
+            parsed_rows.append(
                 (
                     player_key,
                     match_id,
@@ -233,36 +233,146 @@ class SqliteCache:
                     float(item.get("fetched_at") or now),
                 )
             )
+        if not parsed_rows:
+            return 0
+
+        # Deduplicate within the incoming batch, always preferring riot_api over opgg_mcp.
+        # Row tuple layout: (pk, match_id, source, qid, creation_ms, dur_s, champ_id, ...)
+        def _same_match(a_ts: int, a_dur: int, b_ts: int, b_dur: int) -> bool:
+            return (
+                a_ts > 0
+                and b_ts > 0
+                and a_dur > 0
+                and b_dur > 0
+                and abs(a_ts - b_ts) <= 120_000
+                and abs(a_dur - b_dur) <= 10
+            )
+
+        batch_riot_fp: dict[int, list[tuple[int, int]]] = {}
+        batch_riot_ids: set[str] = set()
+        rows_by_id: dict[str, tuple[Any, ...]] = {}
+        for row in parsed_rows:
+            mid, src, gc_ms, dur_s, cid = row[1], row[2], row[4], row[5], row[6]
+            if src == "riot_api":
+                batch_riot_ids.add(mid)
+                if cid > 0 and gc_ms > 0 and dur_s > 0:
+                    batch_riot_fp.setdefault(cid, []).append((gc_ms, dur_s))
+                rows_by_id[mid] = row
+        for row in parsed_rows:
+            mid, src, gc_ms, dur_s, cid = row[1], row[2], row[4], row[5], row[6]
+            if src == "riot_api":
+                continue
+            if src == "opgg_mcp":
+                if mid in batch_riot_ids:
+                    continue
+                if cid > 0 and any(
+                    _same_match(gc_ms, dur_s, r_ts, r_dur)
+                    for r_ts, r_dur in batch_riot_fp.get(cid, ())
+                ):
+                    continue
+            elif mid in batch_riot_ids:
+                continue
+            rows_by_id[mid] = row
+
+        rows = list(rows_by_id.values())
         if not rows:
             return 0
         cap = max(1, int(max_per_player))
         with self._lock:
             try:
                 conn = self._get_conn()
-                before = conn.total_changes
-                conn.executemany(
-                    """
-                    INSERT INTO player_matches (
-                        player_key, match_id, source, queue_id, game_creation_ms,
-                        game_duration_s, champion_id, champion_name, role, win,
-                        stats_json, fetched_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(player_key, match_id) DO UPDATE SET
-                        source = excluded.source,
-                        queue_id = excluded.queue_id,
-                        game_creation_ms = excluded.game_creation_ms,
-                        game_duration_s = excluded.game_duration_s,
-                        champion_id = excluded.champion_id,
-                        champion_name = excluded.champion_name,
-                        role = excluded.role,
-                        win = excluded.win,
-                        stats_json = excluded.stats_json,
-                        fetched_at = excluded.fetched_at
-                    """,
-                    rows,
+                champ_ids = sorted(
+                    {
+                        r[6]
+                        for r in rows
+                        if r[2] in {"riot_api", "opgg_mcp"} and r[6] > 0
+                    }
                 )
-                upserted = max(0, conn.total_changes - before)
+                shadowed_opgg_ids: list[str] = []
+                existing_riot_ids: set[str] = set()
+                existing_riot_fp: dict[int, list[tuple[int, int]]] = {}
+                existing_opgg_by_champ: dict[int, list[tuple[str, int, int]]] = {}
+                if champ_ids:
+                    placeholders = ",".join("?" for _ in champ_ids)
+                    ex_rows = conn.execute(
+                        f"""
+                        SELECT match_id, source, champion_id, game_creation_ms, game_duration_s
+                        FROM player_matches
+                        WHERE player_key = ?
+                          AND source IN ('riot_api', 'opgg_mcp')
+                          AND champion_id IN ({placeholders})
+                        """,
+                        (player_key, *champ_ids),
+                    ).fetchall()
+                    for ex_mid, ex_src, ex_cid, ex_ts, ex_dur in ex_rows:
+                        ex_mid_s = str(ex_mid)
+                        ex_cid_i = int(ex_cid or 0)
+                        ex_ts_i = int(ex_ts or 0)
+                        ex_dur_i = int(ex_dur or 0)
+                        if ex_src == "riot_api":
+                            existing_riot_ids.add(ex_mid_s)
+                            if ex_cid_i > 0 and ex_ts_i > 0 and ex_dur_i > 0:
+                                existing_riot_fp.setdefault(ex_cid_i, []).append((ex_ts_i, ex_dur_i))
+                        elif ex_src == "opgg_mcp":
+                            existing_opgg_by_champ.setdefault(ex_cid_i, []).append(
+                                (ex_mid_s, ex_ts_i, ex_dur_i)
+                            )
+
+                final_rows: list[tuple[Any, ...]] = []
+                for row in rows:
+                    mid, src, gc_ms, dur_s, cid = row[1], row[2], row[4], row[5], row[6]
+                    if src == "riot_api":
+                        if cid > 0 and gc_ms > 0 and dur_s > 0:
+                            for ex_mid_s, ex_ts_i, ex_dur_i in existing_opgg_by_champ.get(cid, ()):
+                                if ex_mid_s != mid and _same_match(gc_ms, dur_s, ex_ts_i, ex_dur_i):
+                                    shadowed_opgg_ids.append(ex_mid_s)
+                        final_rows.append(row)
+                    elif src == "opgg_mcp":
+                        if mid in existing_riot_ids:
+                            continue
+                        if cid > 0 and any(
+                            _same_match(gc_ms, dur_s, r_ts, r_dur)
+                            for r_ts, r_dur in existing_riot_fp.get(cid, ())
+                        ):
+                            continue
+                        final_rows.append(row)
+                    else:
+                        final_rows.append(row)
+
+                if shadowed_opgg_ids:
+                    unique_del = list(dict.fromkeys(shadowed_opgg_ids))
+                    del_placeholders = ",".join("?" for _ in unique_del)
+                    conn.execute(
+                        f"DELETE FROM player_matches WHERE player_key = ? AND source = 'opgg_mcp' AND match_id IN ({del_placeholders})",
+                        (player_key, *unique_del),
+                    )
+
+                upserted = 0
+                if final_rows:
+                    before = conn.total_changes
+                    conn.executemany(
+                        """
+                        INSERT INTO player_matches (
+                            player_key, match_id, source, queue_id, game_creation_ms,
+                            game_duration_s, champion_id, champion_name, role, win,
+                            stats_json, fetched_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(player_key, match_id) DO UPDATE SET
+                            source = excluded.source,
+                            queue_id = excluded.queue_id,
+                            game_creation_ms = excluded.game_creation_ms,
+                            game_duration_s = excluded.game_duration_s,
+                            champion_id = excluded.champion_id,
+                            champion_name = excluded.champion_name,
+                            role = excluded.role,
+                            win = excluded.win,
+                            stats_json = excluded.stats_json,
+                            fetched_at = excluded.fetched_at
+                        """,
+                        final_rows,
+                    )
+                    upserted = max(0, conn.total_changes - before)
                 conn.execute(
                     """
                     DELETE FROM player_matches
@@ -278,6 +388,21 @@ class SqliteCache:
                 )
                 conn.commit()
                 return upserted
+            except sqlite3.Error:
+                return 0
+
+    def count_player_matches(self, player_key: str) -> int:
+        """Return the total number of persisted matches stored for a player."""
+        if not player_key:
+            return 0
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM player_matches WHERE player_key = ?",
+                    (player_key,),
+                ).fetchone()
+                return int(row[0]) if row and row[0] is not None else 0
             except sqlite3.Error:
                 return 0
 

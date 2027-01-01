@@ -1,4 +1,4 @@
-import { Search, Trash2, X } from "lucide-react";
+import { AlertTriangle, RefreshCw, Search, Trash2, X } from "lucide-react";
 import { memo, useDeferredValue, useMemo, useState } from "react";
 import type { ChampionCatalogItem } from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
@@ -7,6 +7,8 @@ interface ChampionPickerModalProps {
   title: string;
   subtitle?: string;
   champions: ChampionCatalogItem[];
+  catalogError?: string;
+  onRetryCatalog?: () => void;
   unavailableNames: Set<string>;
   currentChampionName?: string;
   clearLabel?: string;
@@ -28,6 +30,8 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
   title,
   subtitle,
   champions,
+  catalogError = "",
+  onRetryCatalog,
   unavailableNames,
   currentChampionName,
   clearLabel,
@@ -103,12 +107,16 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   const q = e.currentTarget.value.trim().toLowerCase();
+                  if (!q) return;
+                  const currentLow = (currentChampionName || "").toLowerCase();
                   const firstMatch = indexedChampions.find((entry) => {
                     if (roleFilter !== "ALL" && !entry.rolesUpper.has(roleFilter)) {
                       return false;
                     }
-                    if (!q) return true;
-                    return entry.nameLow.includes(q) || entry.keyLow.includes(q);
+                    if (!entry.nameLow.includes(q) && !entry.keyLow.includes(q)) {
+                      return false;
+                    }
+                    return !unavailableNames.has(entry.nameLow) || entry.nameLow === currentLow;
                   });
                   if (firstMatch) {
                     e.preventDefault();
@@ -119,7 +127,7 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
                   onClose();
                 }
               }}
-              placeholder="Search champion (Enter to select first match)..."
+              placeholder="Search champion..."
               autoFocus
             />
             {query && (
@@ -149,10 +157,20 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
         </div>
 
         <div className="picker-grid-wrap">
-          {champions.length === 0 ? (
+          {catalogError && champions.length === 0 ? (
+            <div className="empty-state" role="alert" style={{ minHeight: 180 }}>
+              <AlertTriangle size={18} color="#fca5a5" />
+              <p>{catalogError}</p>
+              {onRetryCatalog && (
+                <button type="button" className="btn btn--primary" onClick={onRetryCatalog}>
+                  <RefreshCw size={12} /> Retry
+                </button>
+              )}
+            </div>
+          ) : champions.length === 0 ? (
             <div className="loading-state" style={{ minHeight: 180 }}>
               <div className="spinner" />
-              <span>Loading champion catalog...</span>
+              <span>Loading champions...</span>
             </div>
           ) : filtered.length === 0 ? (
             <div className="empty-state" style={{ padding: "28px 16px" }}>
@@ -167,6 +185,7 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
                 );
                 const isTaken = unavailableNames.has(low) && !isCurrent;
                 const dmgUpper = (c.damage_type || "").toUpperCase();
+                const dmgLabel = dmgUpper === "MIXED" ? "MIX" : dmgUpper === "UTILITY" ? "UTIL" : dmgUpper;
                 return (
                   <button
                     key={c.champion_id}
@@ -174,16 +193,17 @@ export const ChampionPickerModal = memo(function ChampionPickerModal({
                     className={`picker-champ-btn ${isCurrent ? "picker-champ-btn--current" : ""} ${
                       isTaken ? "picker-champ-btn--taken" : ""
                     }`}
+                    disabled={isTaken}
                     onClick={() => onSelect(c.name)}
-                    title={isTaken ? `${c.name} (already on board)` : `Select ${c.name}`}
+                    title={isTaken ? `${c.name} (unavailable)` : `Select ${c.name}`}
                   >
                     <ChampionPortrait name={c.name} iconUrl={c.icon_url} size="sm" />
                     <div className="picker-champ-meta">
                       <span className="picker-champ-name">{c.name}</span>
                       <span className="picker-champ-tags">
-                        {dmgUpper && (
-                          <span className={`dmg-pill dmg-pill--${dmgUpper.toLowerCase()}`}>
-                            {dmgUpper}
+                        {dmgLabel && (
+                          <span className={`dmg-cue dmg-cue--${dmgUpper.toLowerCase()}`}>
+                            {dmgLabel}
                           </span>
                         )}
                         {isTaken && <span className="taken-tag">On Board</span>}

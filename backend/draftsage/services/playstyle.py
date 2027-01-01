@@ -26,8 +26,16 @@ from draftsage.services.ddragon import DataDragonService, _CORE_CHAMPIONS
 logger = logging.getLogger(__name__)
 
 _SR_ROLES: frozenset[str] = frozenset({"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"})
+_SR_QUEUES: frozenset[int] = frozenset({400, 420, 430, 440, 480, 490, 700})
+_OPGG_SR_TYPES: frozenset[str] = frozenset(
+    {"SOLORANKED", "FLEXRANKED", "NORMAL", "SWIFTPLAY", "CLASH", "DRAFT"}
+)
 _EXCLUDED_OPGG_TYPES: frozenset[str] = frozenset(
     {"CUSTOM", "CUSTOM_GAME", "ARENA", "CHERRY", "BRAWL"}
+)
+_MATCH_ID_PREFIXES: tuple[str, ...] = (
+    "OPGG_", "NA1_", "EUW1_", "EUN1_", "KR_", "JP1_", "BR1_", "LA1_", "LA2_",
+    "OC1_", "TR1_", "RU_", "SG2_", "TW2_", "VN2_", "ME1_", "PH2_", "TH2_",
 )
 _OPGG_QUEUE_MAP: dict[str, int] = {
     "SOLORANKED": 420,
@@ -36,6 +44,7 @@ _OPGG_QUEUE_MAP: dict[str, int] = {
     "RANKED_FLEX_SR": 440,
     "ARAM": 450,
     "NORMAL": 400,
+    "DRAFT": 400,
     "QUICKPLAY": 490,
     "SWIFTPLAY": 480,
     "CLASH": 700,
@@ -458,7 +467,7 @@ def extract_riot_match_features(
     metadata = metadata if isinstance(metadata, dict) else {}
 
     queue_id = _safe_int(info.get("queueId"), 0)
-    if queue_id in EXCLUDED_QUEUE_IDS:
+    if queue_id in EXCLUDED_QUEUE_IDS or (queue_id not in _SR_QUEUES and queue_id != 450):
         return None
     if bool(info.get("gameEndedInEarlySurrender")):
         return None
@@ -681,7 +690,15 @@ def extract_opgg_match_features(
     game_type = str(match_row.get("game_type") or match_row.get("queue_type") or "").strip().upper()
     if game_type in _EXCLUDED_OPGG_TYPES:
         return None
-    queue_id = _OPGG_QUEUE_MAP.get(game_type, _safe_int(match_row.get("queue_id"), 420))
+    raw_qid = _safe_int(match_row.get("queue_id"), -1)
+    if game_type in _OPGG_QUEUE_MAP:
+        queue_id = _OPGG_QUEUE_MAP[game_type]
+    elif game_type in _OPGG_SR_TYPES:
+        queue_id = raw_qid if raw_qid in _SR_QUEUES else 400
+    elif not game_type and raw_qid in (_SR_QUEUES | {450}):
+        queue_id = raw_qid
+    else:
+        return None
     if queue_id in EXCLUDED_QUEUE_IDS:
         return None
 
@@ -760,7 +777,8 @@ def extract_opgg_match_features(
     gold = _safe_float(_pick("gold_earned", "gold", default=0.0), 0.0)
     dmg = _safe_float(_pick("total_damage_dealt_to_champions", "damage_to_champion", "damage", default=0.0), 0.0)
     dmg_taken = _safe_float(_pick("total_damage_taken", "damage_taken", default=0.0), 0.0)
-    heal_shield = _safe_float(_pick("total_heal", "heal", default=0.0), 0.0)
+    # OP.GG per-match `total_heal` includes self-healing rather than ally heal/shield; leave 0.0.
+    heal_shield = 0.0
     cc_time = _safe_float(_pick("time_ccing_others", "cc_time", default=0.0), 0.0)
     wards = _safe_float(_pick("ward_place", "wards_placed", default=0.0), 0.0)
     ctrl_wards = _safe_float(_pick("vision_wards_bought_in_game", "vision_ward", default=0.0), 0.0)
@@ -792,7 +810,7 @@ def extract_opgg_match_features(
     tl_last = str(tl_analysis.get("last") or "").strip().upper()
 
     raw_id = str(match_row.get("game_id") or match_row.get("match_id") or match_row.get("id") or "").strip()
-    if raw_id and not raw_id.startswith(("OPGG_", "NA1_", "EUW1_", "KR_")):
+    if raw_id and not raw_id.startswith(_MATCH_ID_PREFIXES):
         match_id = f"OPGG_{raw_id}"
     elif raw_id:
         match_id = raw_id
@@ -983,7 +1001,7 @@ def _axes_from_season_row(
     """Normalize one OP.GG `ranked_most_champions.my_champion_stats[]` row (season sums -> per-game)."""
     play = max(0, _safe_int(row.get("play"), 0))
     wins = max(0, _safe_int(row.get("win"), 0))
-    game_sec = _safe_int(row.get("game_second"), play * 1800)
+    game_sec = _safe_int(row.get("game_second") or row.get("game_length_second"), play * 1800)
     cname = str(row.get("champion_name") or "").strip()
     if not cname and ddragon is not None:
         cid = _safe_int(row.get("id") or row.get("champion_id"), 0)
@@ -995,7 +1013,7 @@ def _axes_from_season_row(
     if play <= 0:
         return (cname, role, 0, 0, 0, {}, 0.0)
 
-    basic = row.get("basic") if isinstance(row.get("basic"), dict) else {}
+    basic = row.get("basic") if isinstance(row.get("basic"), dict) else row
     ext = row.get("extend") if isinstance(row.get("extend"), dict) else {}
     avg_dur_s = max(600.0, game_sec / play) if game_sec > 0 else 1800.0
 
@@ -1212,12 +1230,12 @@ def compute_playstyle_profile(
         return PlayerPlaystyleProfile(confidence=0.0, updated_at=time.time())
 
     season_list = list(season_stats or [])
-    sr_matches: list[dict[str, Any]] = []
+    raw_sr_matches: list[dict[str, Any]] = []
     for m in stored_matches or []:
         if not isinstance(m, dict):
             continue
-        qid = _safe_int(m.get("queue_id"), 420)
-        if qid in EXCLUDED_QUEUE_IDS or qid == 450:
+        qid = _safe_int(m.get("queue_id"), -1)
+        if qid in EXCLUDED_QUEUE_IDS or qid not in _SR_QUEUES:
             continue
         dur = _safe_int(m.get("game_duration_s"), 0)
         if dur < 300:
@@ -1225,7 +1243,35 @@ def compute_playstyle_profile(
         role = _normalize_role(m.get("role"), queue_id=qid)
         if role not in _SR_ROLES:
             continue
-        sr_matches.append({**m, "role": role, "queue_id": qid, "game_duration_s": dur})
+        raw_sr_matches.append({**m, "role": role, "queue_id": qid, "game_duration_s": dur})
+
+    # Defensive cross-source dedup: prefer riot_api over opgg_mcp on same
+    # (champion_id, |ts diff| <= 120_000ms, |dur diff| <= 10s).
+    riot_fp_by_champ: dict[int, list[tuple[int, int]]] = {}
+    sr_matches: list[dict[str, Any]] = []
+    for m in raw_sr_matches:
+        src = str(m.get("source") or "")
+        if src == "opgg_mcp":
+            continue
+        sr_matches.append(m)
+        if src == "riot_api":
+            cid = _safe_int(m.get("champion_id"), 0)
+            ts_ms = _safe_int(m.get("game_creation_ms"), 0)
+            dur_s = _safe_int(m.get("game_duration_s"), 0)
+            if cid > 0 and ts_ms > 0 and dur_s > 0:
+                riot_fp_by_champ.setdefault(cid, []).append((ts_ms, dur_s))
+    for m in raw_sr_matches:
+        if str(m.get("source") or "") != "opgg_mcp":
+            continue
+        cid = _safe_int(m.get("champion_id"), 0)
+        ts_ms = _safe_int(m.get("game_creation_ms"), 0)
+        dur_s = _safe_int(m.get("game_duration_s"), 0)
+        if cid > 0 and ts_ms > 0 and dur_s > 0 and any(
+            abs(ts_ms - r_ts) <= 120_000 and abs(dur_s - r_dur) <= 10
+            for r_ts, r_dur in riot_fp_by_champ.get(cid, ())
+        ):
+            continue
+        sr_matches.append(m)
 
     # Order newest first by game_creation_ms
     sr_matches.sort(key=lambda x: _safe_int(x.get("game_creation_ms"), 0), reverse=True)
@@ -1873,6 +1919,8 @@ async def refine_playstyle_with_ai(
     router: Any,
     cache: Any | None = None,
     player_key: str = "",
+    newest_match_id: str = "",
+    new_matches_since_ai: int | None = None,
 ) -> PlayerPlaystyleProfile:
     """Optionally polish deterministic Playstyle DNA copy using an enabled remote LLM (cached in SQLite)."""
     if playstyle.sample_games < 10 or playstyle.confidence < 0.45:
@@ -1886,10 +1934,19 @@ async def refine_playstyle_with_ai(
             cached_entry = None
 
     if isinstance(cached_entry, dict) and isinstance(cached_entry.get("ai_summary"), dict):
-        cached_count = _safe_int(cached_entry.get("match_count"), 0)
-        cached_fp = str(cached_entry.get("data_fingerprint") or "")
-        if cached_fp == playstyle.data_fingerprint or (playstyle.sample_games - cached_count) < 5:
-            ai_sum = cached_entry["ai_summary"]
+        ai_sum = cached_entry["ai_summary"]
+        cached_ai_count = _safe_int(
+            ai_sum.get("ai_match_count") if "ai_match_count" in ai_sum else cached_entry.get("match_count"),
+            0,
+        )
+        cached_ai_fp = str(ai_sum.get("ai_fingerprint") or cached_entry.get("data_fingerprint") or "")
+        fp_matches = bool(cached_ai_fp) and cached_ai_fp == playstyle.data_fingerprint
+        within_window = (
+            new_matches_since_ai < 5
+            if new_matches_since_ai is not None
+            else abs(int(playstyle.sample_games) - cached_ai_count) < 5
+        )
+        if fp_matches or within_window:
             arch = str(ai_sum.get("archetype") or "").strip()[:28]
             summ = str(ai_sum.get("summary") or "").strip()[:96]
             hls = [
@@ -1979,16 +2036,40 @@ async def refine_playstyle_with_ai(
 
     if cache is not None and player_key and hasattr(cache, "set_playstyle_cache"):
         try:
+            persist_newest_mid = (
+                str(newest_match_id or "").strip()
+                or (str(cached_entry.get("newest_match_id") or "") if isinstance(cached_entry, dict) else "")
+            )
+            existing_sv = (
+                cached_entry.get("stats_vector")
+                if isinstance(cached_entry, dict) and isinstance(cached_entry.get("stats_vector"), dict)
+                else {}
+            )
+            full_sv = refined.model_dump(mode="json")
+            if len(existing_sv) > len(full_sv):
+                persist_sv = {
+                    **existing_sv,
+                    "archetype": refined.archetype,
+                    "summary": refined.summary,
+                    "highlights": refined.highlights,
+                    "ai_refined": True,
+                    "ai_model": refined.ai_model,
+                }
+            else:
+                persist_sv = full_sv
             cache.set_playstyle_cache(
                 player_key,
                 match_count=refined.sample_games,
-                newest_match_id="",
+                newest_match_id=persist_newest_mid,
                 data_fingerprint=refined.data_fingerprint,
-                stats_vector=refined.axes.model_dump(),
+                stats_vector=persist_sv,
                 ai_summary={
                     "archetype": refined.archetype,
                     "summary": refined.summary,
                     "highlights": refined.highlights,
+                    "ai_fingerprint": refined.data_fingerprint,
+                    "ai_newest_match_id": persist_newest_mid,
+                    "ai_match_count": int(refined.sample_games),
                 },
                 ai_model=refined.ai_model,
             )

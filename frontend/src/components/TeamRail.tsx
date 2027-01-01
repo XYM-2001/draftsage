@@ -226,9 +226,11 @@ export const TeamRail = memo(function TeamRail({
                       className={`meta-pill ${
                         comp.damage_skew_severity === "critical" ? "meta-pill--danger" : "meta-pill--gold"
                       }`}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
                       title={comp.gap_summary}
                     >
-                      {comp.damage_skew_severity === "critical" ? "⚠ " : ""}Need {comp.needed_damage_type}
+                      {comp.damage_skew_severity === "critical" && <AlertTriangle size={10} />}
+                      Need {comp.needed_damage_type}
                     </span>
                   ) : !isEnemyComp && comp.needs_cc ? (
                     <span className="meta-pill meta-pill--gold" title={comp.gap_summary}>
@@ -270,12 +272,6 @@ export const TeamRail = memo(function TeamRail({
               })()}
 
               <div className="comp-metrics">
-                <div className="comp-stat">
-                  <span>AD/AP</span>
-                  <strong>
-                    {comp.ad_count}/{comp.ap_count}
-                  </strong>
-                </div>
                 <div className="comp-stat">
                   <span>Tank</span>
                   <strong>{comp.tank_count}</strong>

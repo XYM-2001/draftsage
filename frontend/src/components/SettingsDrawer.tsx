@@ -1,6 +1,14 @@
 import { AlertTriangle, CheckCircle2, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
-import type { AppConfig, BootstrapPayload, PlayerProfile, ProviderHealth, RoleName, UpdateStatus } from "../types/draft";
+import type {
+  AppConfig,
+  BootstrapPayload,
+  ConfigUpdate,
+  PlayerProfile,
+  ProviderHealth,
+  RoleName,
+  UpdateStatus,
+} from "../types/draft";
 
 interface SettingsDrawerProps {
   config: AppConfig;
@@ -8,25 +16,32 @@ interface SettingsDrawerProps {
   providers: ProviderHealth[];
   updateStatus: UpdateStatus | null;
   onClose: () => void;
-  onSaveConfig: (patch: {
-    riot?: Partial<AppConfig["riot"]>;
-    opgg?: Partial<AppConfig["opgg"]>;
-    lcu?: Partial<AppConfig["lcu"]>;
-    llm?: Partial<AppConfig["llm"]>;
-    notifications?: Partial<AppConfig["notifications"]>;
-    updates?: Partial<NonNullable<AppConfig["updates"]>>;
-    overlay?: Partial<NonNullable<AppConfig["overlay"]>>;
-    secrets?: Record<string, string>;
-    persist_secrets?: boolean;
-  }) => Promise<void>;
+  onSaveConfig: (patch: ConfigUpdate) => Promise<void>;
   onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<PlayerProfile | void>;
-  onResetProviders?: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
   onOpenCompliance?: () => void;
 }
 
-const PLATFORMS = ["na1", "euw1", "eun1", "kr", "jp1", "br1", "la1", "la2", "oc1", "sg2", "tw2", "vn2", "tr1"];
+const PLATFORMS = [
+  "br1",
+  "eun1",
+  "euw1",
+  "jp1",
+  "kr",
+  "la1",
+  "la2",
+  "me1",
+  "na1",
+  "oc1",
+  "ph2",
+  "ru",
+  "sg2",
+  "th2",
+  "tr1",
+  "tw2",
+  "vn2",
+];
 const ROLES: RoleName[] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
 
 const ANTIGRAVITY_MODELS: { id: string; label: string }[] = [
@@ -51,6 +66,18 @@ function formatEngineLabel(health?: ProviderHealth): string {
   return health.display_name || "Instant Engine";
 }
 
+function splitRiotId(rawName: string, rawTag: string): { name: string; tag: string } {
+  const trimmedName = rawName.trim();
+  const trimmedTag = rawTag.trim().replace(/^#+/, "");
+  const hashIdx = trimmedName.indexOf("#");
+  if (hashIdx >= 0) {
+    const parsedName = trimmedName.slice(0, hashIdx).trim();
+    const parsedTag = trimmedName.slice(hashIdx + 1).trim().replace(/^#+/, "");
+    return { name: parsedName, tag: parsedTag || trimmedTag };
+  }
+  return { name: trimmedName, tag: trimmedTag };
+}
+
 export function SettingsDrawer({
   config,
   secretsStatus,
@@ -59,13 +86,10 @@ export function SettingsDrawer({
   onClose,
   onSaveConfig,
   onSyncRiot,
-  onResetProviders,
   onCheckUpdates,
   onInstallUpdate,
   onOpenCompliance,
 }: SettingsDrawerProps) {
-  void onResetProviders;
-
   const [agyModel, setAgyModel] = useState(
     config.llm.providers.antigravity_cli?.model || "gemini-helium-low"
   );
@@ -85,6 +109,7 @@ export function SettingsDrawer({
 
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [clearingKey, setClearingKey] = useState<string>("");
   const [syncing, setSyncing] = useState(false);
   const [feedback, setFeedback] = useState<string>("");
   const [feedbackTone, setFeedbackTone] = useState<"success" | "error">("success");
@@ -106,71 +131,95 @@ export function SettingsDrawer({
         Boolean(agyConfig.model))
   );
 
+  const handleNameChange = (val: string) => {
+    const hashIdx = val.indexOf("#");
+    if (hashIdx >= 0) {
+      const nextName = val.slice(0, hashIdx).trimStart();
+      const nextTag = val.slice(hashIdx + 1).replace(/^#+/, "").trimStart();
+      setGameName(nextName);
+      if (nextTag) setTagLine(nextTag);
+    } else {
+      setGameName(val);
+    }
+  };
+
+  const handleTagChange = (val: string) => {
+    setTagLine(val.replace(/^#+/, ""));
+  };
+
+  const handleClearSecret = async (envKey: "RIOT_API_KEY" | "GEMINI_API_KEY", label: string) => {
+    setClearingKey(envKey);
+    setFeedback("");
+    try {
+      await onSaveConfig({
+        clear_secrets: [envKey],
+        persist_secrets: true,
+      });
+      if (envKey === "RIOT_API_KEY") setRiotApiKey("");
+      if (envKey === "GEMINI_API_KEY") setGeminiApiKey("");
+      setFeedbackTone("success");
+      setFeedback(`${label} cleared.`);
+    } catch (err) {
+      setFeedbackTone("error");
+      setFeedback(err instanceof Error ? err.message : `Failed to clear ${label}.`);
+    } finally {
+      setClearingKey("");
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setFeedback("");
     try {
+      const normalized = splitRiotId(gameName, tagLine);
+      setGameName(normalized.name);
+      setTagLine(normalized.tag);
+
       const secrets: Record<string, string> = {};
       if (riotApiKey.trim()) secrets.RIOT_API_KEY = riotApiKey.trim();
       if (geminiApiKey.trim()) secrets.GEMINI_API_KEY = geminiApiKey.trim();
 
-      const nextProviders = { ...config.llm.providers };
-      if (nextProviders.antigravity_cli) {
+      const nextProviders: Record<string, Partial<AppConfig["llm"]["providers"][string]>> = {};
+      if (config.llm.providers.antigravity_cli) {
         nextProviders.antigravity_cli = {
-          ...nextProviders.antigravity_cli,
-          model: agyModel || nextProviders.antigravity_cli.model || "gemini-helium-low",
-          timeout_seconds: 12,
+          model: agyModel || config.llm.providers.antigravity_cli.model || "gemini-helium-low",
         };
       }
-      if (nextProviders.gemini_api) {
+      if (config.llm.providers.gemini_api) {
         nextProviders.gemini_api = {
-          ...nextProviders.gemini_api,
-          model: geminiModel || nextProviders.gemini_api.model || "gemini-helium",
-          thinking_level: "minimal",
-          timeout_seconds: 10,
+          model: geminiModel || config.llm.providers.gemini_api.model || "gemini-helium",
         };
       }
 
-      await onSaveConfig({
-        riot: { game_name: gameName, tag_line: tagLine, platform, preferred_role: role },
-        opgg: {
-          mcp_url: config.opgg.mcp_url,
-          tier: "emerald_plus",
-          ranking_priority: "win_rate",
-          min_pick_rate: 1.0,
-        },
-        llm: {
-          provider_order: config.llm.provider_order,
-          providers: nextProviders,
-          simulate_antigravity_exhausted: false,
+      const patch: ConfigUpdate = {
+        riot: {
+          game_name: normalized.name,
+          tag_line: normalized.tag,
+          platform,
+          preferred_role: role,
         },
         notifications: {
-          auto_push_on_turn: true,
           sound_alerts: soundAlerts,
-          browser_notifications: config.notifications.browser_notifications,
         },
         overlay: {
           enabled: overlayEnabled,
           auto_scan_ocr: overlayEnabled,
           auto_show_on_augment: overlayEnabled,
-          auto_hide_after_pick: true,
-          position: "top",
-          compact_mode: false,
-          opacity: 0.94,
         },
-        updates: {
-          enabled: true,
-          auto_install: true,
-        },
-        secrets: Object.keys(secrets).length > 0 ? secrets : undefined,
         persist_secrets: true,
-      });
+      };
+      if (Object.keys(nextProviders).length > 0) {
+        patch.llm = { providers: nextProviders };
+      }
+      if (Object.keys(secrets).length > 0) {
+        patch.secrets = secrets;
+      }
+
+      await onSaveConfig(patch);
       setRiotApiKey("");
       setGeminiApiKey("");
       setFeedbackTone("success");
-      setFeedback(
-        Object.keys(secrets).length > 0 ? "Settings and API keys saved locally." : "Settings saved."
-      );
+      setFeedback(Object.keys(secrets).length > 0 ? "Settings and API keys saved." : "Settings saved.");
     } catch (err) {
       setFeedbackTone("error");
       setFeedback(err instanceof Error ? err.message : "Failed to save settings.");
@@ -180,6 +229,16 @@ export function SettingsDrawer({
   };
 
   const handleSync = async () => {
+    const normalized = splitRiotId(gameName, tagLine);
+    setGameName(normalized.name);
+    setTagLine(normalized.tag);
+
+    if (!normalized.name || !normalized.tag) {
+      setFeedbackTone("error");
+      setFeedback("Enter both Riot Name and Tag (e.g. Faker#KR1) before syncing.");
+      return;
+    }
+
     setSyncing(true);
     setFeedback("");
     try {
@@ -190,17 +249,14 @@ export function SettingsDrawer({
         });
         setRiotApiKey("");
       }
-      const updatedProfile = await onSyncRiot(gameName, tagLine, platform, role);
+      const updatedProfile = await onSyncRiot(normalized.name, normalized.tag, platform, role);
+      if (updatedProfile && updatedProfile.data_source === "demo_profile") {
+        throw new Error("Could not fetch a live Riot profile for that Riot ID.");
+      }
       setFeedbackTone("success");
       const archetype = updatedProfile?.playstyle?.archetype?.trim();
-      const syncedId = updatedProfile?.riot_id || (gameName && tagLine ? `${gameName}#${tagLine}` : "");
-      setFeedback(
-        archetype
-          ? `Synced ${syncedId || "profile"} · ${archetype}`
-          : syncedId
-          ? `Synced ${syncedId}.`
-          : "Synced Riot match history and mastery."
-      );
+      const syncedId = updatedProfile?.riot_id || `${normalized.name}#${normalized.tag}`;
+      setFeedback(archetype ? `Synced ${syncedId} · ${archetype}` : `Synced ${syncedId}.`);
     } catch (err) {
       setFeedbackTone("error");
       setFeedback(err instanceof Error ? err.message : "Sync failed.");
@@ -244,22 +300,13 @@ export function SettingsDrawer({
         <div className="drawer-body">
           {feedback && (
             <div
-              className={`status-chip ${feedbackTone === "error" ? "" : "status-chip--live"}`}
+              className={`drawer-feedback ${
+                feedbackTone === "error" ? "drawer-feedback--error" : "drawer-feedback--success"
+              }`}
               role={feedbackTone === "error" ? "alert" : "status"}
-              style={
-                feedbackTone === "error"
-                  ? {
-                      borderRadius: 8,
-                      padding: "8px 11px",
-                      justifyContent: "flex-start",
-                      borderColor: "var(--red-border)",
-                      background: "var(--red-soft)",
-                      color: "#fecaca",
-                    }
-                  : { borderRadius: 8, padding: "8px 11px", justifyContent: "flex-start" }
-              }
             >
-              {feedbackTone === "error" ? <AlertTriangle size={14} /> : <CheckCircle2 size={14} />} {feedback}
+              {feedbackTone === "error" ? <AlertTriangle size={14} /> : <CheckCircle2 size={14} />}
+              <span>{feedback}</span>
             </div>
           )}
 
@@ -316,9 +363,22 @@ export function SettingsDrawer({
             </div>
 
             <div className="field">
-              <label htmlFor="gemini-api-key">
-                Gemini API Key {secretsStatus.gemini_api_key_configured ? "(Saved)" : "(Optional)"}
-              </label>
+              <div className="secret-field-label">
+                <label htmlFor="gemini-api-key">
+                  Gemini API Key {secretsStatus.gemini_api_key_configured ? "(Saved)" : "(Optional)"}
+                </label>
+                {secretsStatus.gemini_api_key_configured && (
+                  <button
+                    id="clear-gemini-key-btn"
+                    type="button"
+                    className="secret-clear-btn"
+                    disabled={clearingKey === "GEMINI_API_KEY"}
+                    onClick={() => void handleClearSecret("GEMINI_API_KEY", "Gemini API key")}
+                  >
+                    {clearingKey === "GEMINI_API_KEY" ? "Clearing..." : "Clear"}
+                  </button>
+                )}
+              </div>
               <input
                 id="gemini-api-key"
                 type="password"
@@ -326,8 +386,8 @@ export function SettingsDrawer({
                 onChange={(e) => setGeminiApiKey(e.target.value)}
                 placeholder={
                   secretsStatus.gemini_api_key_configured
-                    ? "•••••••• (leave blank to keep)"
-                    : "AIza... (optional)"
+                    ? "Leave blank to keep saved key"
+                    : "AIza..."
                 }
               />
             </div>
@@ -335,9 +395,9 @@ export function SettingsDrawer({
 
           {/* Section 2: Riot Account (Optional) */}
           <div className="form-section">
-            <h3>Riot Account (Optional)</h3>
+            <h3>Riot Account</h3>
             <span className="field-hint" style={{ marginTop: -2 }}>
-              No API key needed — Riot ID syncs via OP.GG &amp; auto-detects when League is open.
+              Syncs via OP.GG without an API key, or auto-detects when League is open.
             </span>
             <div className="form-grid">
               <div className="field">
@@ -345,8 +405,8 @@ export function SettingsDrawer({
                 <input
                   id="riot-game-name"
                   value={gameName}
-                  onChange={(e) => setGameName(e.target.value)}
-                  placeholder="e.g. Faker"
+                  onChange={(e) => handleNameChange(e.target.value)}
+                  placeholder="Name or Name#Tag"
                 />
               </div>
               <div className="field">
@@ -354,13 +414,16 @@ export function SettingsDrawer({
                 <input
                   id="riot-tag-line"
                   value={tagLine}
-                  onChange={(e) => setTagLine(e.target.value)}
-                  placeholder="e.g. NA1"
+                  onChange={(e) => handleTagChange(e.target.value)}
+                  placeholder="NA1"
                 />
               </div>
               <div className="field">
                 <label htmlFor="riot-platform">Region</label>
                 <select id="riot-platform" value={platform} onChange={(e) => setPlatform(e.target.value)}>
+                  {!PLATFORMS.includes(platform) && platform && (
+                    <option value={platform}>{platform.toUpperCase()}</option>
+                  )}
                   {PLATFORMS.map((p) => (
                     <option key={p} value={p}>
                       {p.toUpperCase()}
@@ -381,9 +444,22 @@ export function SettingsDrawer({
             </div>
 
             <div className="field">
-              <label htmlFor="riot-api-key">
-                Riot API Key {secretsStatus.riot_api_key_configured ? "(Saved)" : "(Optional)"}
-              </label>
+              <div className="secret-field-label">
+                <label htmlFor="riot-api-key">
+                  Riot API Key {secretsStatus.riot_api_key_configured ? "(Saved)" : "(Optional)"}
+                </label>
+                {secretsStatus.riot_api_key_configured && (
+                  <button
+                    id="clear-riot-key-btn"
+                    type="button"
+                    className="secret-clear-btn"
+                    disabled={clearingKey === "RIOT_API_KEY"}
+                    onClick={() => void handleClearSecret("RIOT_API_KEY", "Riot API key")}
+                  >
+                    {clearingKey === "RIOT_API_KEY" ? "Clearing..." : "Clear"}
+                  </button>
+                )}
+              </div>
               <input
                 id="riot-api-key"
                 type="password"
@@ -391,14 +467,14 @@ export function SettingsDrawer({
                 onChange={(e) => setRiotApiKey(e.target.value)}
                 placeholder={
                   secretsStatus.riot_api_key_configured
-                    ? "•••••••• (leave blank to keep)"
+                    ? "Leave blank to keep saved key"
                     : "RGAPI-..."
                 }
               />
             </div>
 
             <div>
-              <button id="sync-riot-btn" type="button" className="btn" onClick={handleSync} disabled={syncing}>
+              <button id="sync-riot-btn" type="button" className="btn" onClick={() => void handleSync()} disabled={syncing}>
                 <RefreshCw size={13} className={syncing ? "spin" : ""} /> {syncing ? "Syncing..." : "Sync"}
               </button>
             </div>
@@ -406,7 +482,7 @@ export function SettingsDrawer({
 
           {/* Section 3: Preferences & Updates */}
           <div className="form-section">
-            <h3>Preferences &amp; Updates</h3>
+            <h3>Preferences</h3>
 
             <label className="settings-toggle-row" htmlFor="overlay-enabled-toggle">
               <span>In-Game Augment Overlay</span>
@@ -431,14 +507,14 @@ export function SettingsDrawer({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-primary)" }}>Updates</span>
-                <span className="meta-pill">v{updateStatus?.current_version || "0.5.15"}</span>
+                <span className="meta-pill">v{updateStatus?.current_version || "0.5.16"}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button
                   id="check-updates-btn"
                   type="button"
                   className="btn"
-                  onClick={handleManualUpdateCheck}
+                  onClick={() => void handleManualUpdateCheck()}
                   disabled={isBusyUpdating}
                 >
                   <RefreshCw size={13} className={isBusyUpdating ? "spin" : ""} />
@@ -450,7 +526,7 @@ export function SettingsDrawer({
                     ? "Verifying..."
                     : updateStatus?.state === "installing"
                     ? "Installing..."
-                    : "Check for Updates"}
+                    : "Check"}
                 </button>
 
                 {updateStatus?.update_available && updateStatus.can_auto_install && (
@@ -467,7 +543,7 @@ export function SettingsDrawer({
                   >
                     <Download size={13} />
                     {updateStatus.state === "ready_to_install"
-                      ? `Restart & Update v${updateStatus.latest_version}`
+                      ? `Restart v${updateStatus.latest_version}`
                       : `Install v${updateStatus.latest_version}`}
                   </button>
                 )}
@@ -506,7 +582,7 @@ export function SettingsDrawer({
             )}
 
             <div className="settings-compliance-row">
-              <span>12/12 Riot Games Compliant</span>
+              <span>Riot Games Compliance</span>
               {onOpenCompliance && (
                 <button
                   id="settings-open-compliance-btn"
@@ -526,7 +602,13 @@ export function SettingsDrawer({
           <button type="button" className="btn btn--ghost" onClick={onClose}>
             Cancel
           </button>
-          <button id="save-settings-btn" type="button" className="btn btn--primary" onClick={handleSave} disabled={saving}>
+          <button
+            id="save-settings-btn"
+            type="button"
+            className="btn btn--primary"
+            onClick={() => void handleSave()}
+            disabled={saving}
+          >
             {saving ? "Saving..." : "Save"}
           </button>
         </div>

@@ -49,6 +49,10 @@ def test_websocket_auto_push_on_simulator_turn_and_simulated_failover(tmp_path):
             assert init_msg["type"] == "draft_state"
             init_prov = ws.receive_json()
             assert init_prov["type"] == "provider_status"
+            init_live = ws.receive_json()
+            assert init_live["type"] == "live_game_state"
+            init_clr = ws.receive_json()
+            assert init_clr["type"] == "recommendation_cleared"
 
             # Enable simulated Antigravity exhaustion
             sim_resp = client.post(

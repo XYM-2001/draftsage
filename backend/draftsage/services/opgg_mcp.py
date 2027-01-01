@@ -1758,7 +1758,7 @@ class OpggMcpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "DraftSage", "version": "0.5.15"},
+                    "clientInfo": {"name": "DraftSage", "version": "0.5.16"},
                 },
             )
 
@@ -1812,7 +1812,7 @@ class OpggMcpClient:
             "lang": "en_US",
             "position": "all",
             "desired_output_fields": _LANE_META_OUTPUT_FIELDS,
-            "client_app": "DraftSage/0.5.15",
+            "client_app": "DraftSage/0.5.16",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -1903,7 +1903,7 @@ class OpggMcpClient:
                     "desired_output_fields": [
                         f"data.positions.{opgg_pos}[].{{ban_rate,champion,is_rip,kda,pick_rate,play,rank,role_rate,tier,win,win_rate}}"
                     ],
-                    "client_app": "DraftSage/0.5.15",
+                    "client_app": "DraftSage/0.5.16",
                 }
                 if self.tier and self.tier != "all":
                     single_args["tier"] = self.tier
@@ -2202,7 +2202,7 @@ class OpggMcpClient:
             "position": opgg_pos,
             "lang": "en_US",
             "desired_output_fields": desired_fields,
-            "client_app": "DraftSage/0.5.15",
+            "client_app": "DraftSage/0.5.16",
         }
         if self.tier and self.tier != "all":
             args["tier"] = self.tier
@@ -2373,7 +2373,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.synergies[].{champion_name,play,score,score_rank,synergy_champion_name,win,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.15",
+                        "client_app": "DraftSage/0.5.16",
                     },
                 )
                 rows = (raw.get("data") or {}).get("synergies") if isinstance(raw, dict) else None
@@ -2545,7 +2545,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.augments[].{desc,id,name,performance,popular,tier}"
                         ],
-                        "client_app": "DraftSage/0.5.15",
+                        "client_app": "DraftSage/0.5.16",
                     },
                 )
                 rows = (raw.get("data") or {}).get("augments") if isinstance(raw, dict) else None
@@ -2683,7 +2683,7 @@ class OpggMcpClient:
                         "desired_output_fields": [
                             "data.summary.average_stats.{kda,pick_rate,play,rank,tier,win_rate}"
                         ],
-                        "client_app": "DraftSage/0.5.15",
+                        "client_app": "DraftSage/0.5.16",
                     },
                 )
                 avg = ((raw.get("data") or {}).get("summary") or {}).get("average_stats") if isinstance(raw, dict) else None
@@ -2865,18 +2865,21 @@ class OpggMcpClient:
         region_map: dict[str, str] = {
             "na": "na1", "na1": "na1",
             "euw": "euw1", "euw1": "euw1",
-            "eune": "eun1", "eun1": "eun1",
-            "oce": "oc1", "oc1": "oc1",
+            "eune": "eun1", "eun": "eun1", "eun1": "eun1",
+            "oce": "oc1", "oc": "oc1", "oc1": "oc1",
             "lan": "la1", "la1": "la1",
             "las": "la2", "la2": "la2",
             "jp": "jp1", "jp1": "jp1",
             "br": "br1", "br1": "br1",
             "tr": "tr1", "tr1": "tr1",
-            "ru": "ru",
-            "sg": "sg2", "sg2": "sg2",
+            "ru": "ru", "ru1": "ru",
+            "me": "me1", "me1": "me1",
+            "sg": "sg2", "sg2": "sg2", "sea": "sg2",
+            "ph": "ph2", "ph2": "ph2",
+            "th": "th2", "th2": "th2",
             "tw": "tw2", "tw2": "tw2",
             "vn": "vn2", "vn2": "vn2",
-            "kr": "kr",
+            "kr": "kr", "kr1": "kr",
         }
         plat_low = (platform or "na1").strip().lower()
         region = region_map.get(plat_low, plat_low)
@@ -2907,7 +2910,7 @@ class OpggMcpClient:
                 "region": region,
                 "lang": "en_US",
                 "desired_output_fields": profile_fields,
-                "client_app": "DraftSage/0.5.15",
+                "client_app": "DraftSage/0.5.16",
             },
         )
         matches_task = self.call_tool(
@@ -2919,7 +2922,7 @@ class OpggMcpClient:
                 "lang": "en_US",
                 "limit": clamped_limit,
                 "desired_output_fields": match_fields,
-                "client_app": "DraftSage/0.5.15",
+                "client_app": "DraftSage/0.5.16",
             },
         )
 
@@ -2932,6 +2935,7 @@ class OpggMcpClient:
 
         puuid = ""
         season_stats: list[dict[str, Any]] = []
+        season_stats_ranked = False
         if isinstance(profile_res, dict):
             summ = (profile_res.get("data") or {}).get("summoner")
             if isinstance(summ, dict):
@@ -2940,11 +2944,14 @@ class OpggMcpClient:
                 raw_ranked = rmc.get("my_champion_stats") if isinstance(rmc, dict) else None
                 if isinstance(raw_ranked, list):
                     season_stats = [row for row in raw_ranked if isinstance(row, dict)]
+                    if season_stats:
+                        season_stats_ranked = True
                 if not season_stats:
                     mc = summ.get("most_champions")
                     raw_most = mc.get("champion_stats") if isinstance(mc, dict) else None
                     if isinstance(raw_most, list):
                         season_stats = [row for row in raw_most if isinstance(row, dict)]
+                        season_stats_ranked = False
         elif isinstance(profile_res, Exception):
             logger.debug("OP.GG summoner profile fetch failed (%s): %s", region, profile_res)
 
@@ -2967,6 +2974,7 @@ class OpggMcpClient:
         return {
             "puuid": puuid,
             "season_stats": season_stats,
+            "season_stats_ranked": season_stats_ranked,
             "matches": matches,
         }
 

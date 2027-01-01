@@ -24,11 +24,12 @@ from draftsage.compliance.policy import (
     EXCLUDED_QUEUE_IDS,
     assert_riot_api_path_compliant,
 )
-from draftsage.config import PLATFORM_TO_REGION, SecretStore
+from draftsage.config import PLATFORM_TO_REGION, SecretStore, account_region_for_platform
 from draftsage.services.cache import SqliteCache
 from draftsage.services.ddragon import DataDragonService
 from draftsage.services.playstyle import (
     PlayerPlaystyleProfile,
+    _SR_QUEUES,
     compute_playstyle_profile,
     extract_opgg_match_features,
     extract_riot_match_features,
@@ -37,6 +38,18 @@ from draftsage.services.playstyle import (
 logger = logging.getLogger(__name__)
 
 _SR_ROLES: frozenset[str] = frozenset({"TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"})
+
+
+def normalize_riot_id(game_name: str, tag_line: str = "") -> tuple[str, str]:
+    """Normalize Riot ID inputs (NBSP->space, strip, auto-split Name#Tag, strip leading '#')."""
+    g = (game_name or "").replace("\u00a0", " ").strip()
+    t = (tag_line or "").replace("\u00a0", " ").strip()
+    if not t and "#" in g:
+        head, tail = g.split("#", 1)
+        g = head.strip()
+        t = tail.strip()
+    t = t.lstrip("#").strip()
+    return (g, t)
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -187,8 +200,9 @@ class RiotApiClient:
         player_key: str,
         playstyle: PlayerPlaystyleProfile,
         newest_match_id: str,
+        stored_matches: list[dict[str, Any]] | None = None,
     ) -> PlayerPlaystyleProfile:
-        """Merge cached AI playstyle summary when fingerprint matches or <5 new games elapsed."""
+        """Merge cached AI playstyle summary when fingerprint matches or <5 new SR games elapsed."""
         if not self.cache or not hasattr(self.cache, "get_playstyle_cache"):
             return playstyle
 
@@ -197,13 +211,32 @@ class RiotApiClient:
         preserve_model = ""
         cached_ps = self.cache.get_playstyle_cache(player_key)
         if isinstance(cached_ps, dict) and isinstance(cached_ps.get("ai_summary"), dict):
-            cached_fp = str(cached_ps.get("data_fingerprint") or "")
-            cached_count = int(cached_ps.get("match_count") or 0)
-            if (
-                (cached_fp and cached_fp == playstyle.data_fingerprint)
-                or abs(int(playstyle.sample_games) - cached_count) < 5
-            ):
-                ai_sum = cached_ps["ai_summary"]
+            ai_sum = cached_ps["ai_summary"]
+            ai_fp = str(ai_sum.get("ai_fingerprint") or cached_ps.get("data_fingerprint") or "")
+            ai_mid = str(ai_sum.get("ai_newest_match_id") or cached_ps.get("newest_match_id") or "")
+            ai_count = _safe_int(
+                ai_sum.get("ai_match_count") if "ai_match_count" in ai_sum else cached_ps.get("match_count"),
+                0,
+            )
+            fp_match = bool(ai_fp) and ai_fp == playstyle.data_fingerprint
+            new_matches_since_ai = abs(int(playstyle.sample_games) - ai_count)
+            if not fp_match and ai_mid and stored_matches:
+                sr_sorted = sorted(
+                    (
+                        m
+                        for m in stored_matches
+                        if isinstance(m, dict)
+                        and _safe_int(m.get("queue_id"), -1) in _SR_QUEUES
+                        and _safe_int(m.get("game_duration_s"), 0) >= 300
+                        and str(m.get("role") or "").strip().upper() in _SR_ROLES
+                    ),
+                    key=lambda x: _safe_int(x.get("game_creation_ms"), 0),
+                    reverse=True,
+                )
+                sr_ids = [str(m.get("match_id") or "") for m in sr_sorted]
+                if ai_mid in sr_ids:
+                    new_matches_since_ai = sr_ids.index(ai_mid)
+            if fp_match or new_matches_since_ai < 5:
                 preserve_ai = ai_sum
                 preserve_model = str(cached_ps.get("ai_model") or "")
                 updates: dict[str, Any] = {
@@ -253,13 +286,15 @@ class RiotApiClient:
                 continue
             won = bool(m.get("win", False))
             raw_role = str(m.get("role") or "").strip().upper()
+            is_sr_queue = queue_id in _SR_QUEUES
             is_aram_queue = queue_id == 450 or raw_role == "ARAM"
-            if raw_role in _SR_ROLES:
-                role = raw_role
-                if not is_aram_queue:
-                    role_counts[role] += 1
-            elif is_aram_queue:
+            if not is_sr_queue and not is_aram_queue:
+                continue
+            if is_aram_queue:
                 role = "ARAM"
+            elif raw_role in _SR_ROLES:
+                role = raw_role
+                role_counts[role] += 1
             else:
                 role = preferred_role
                 role_counts[role] += 1
@@ -406,8 +441,10 @@ class RiotApiClient:
         """Fetch the user's own Riot or zero-key OP.GG profile, mastery, recent matches, and Playstyle DNA."""
         import time
 
+        game_name, tag_line = normalize_riot_id(game_name, tag_line)
         plat = platform.lower()
         region = PLATFORM_TO_REGION.get(plat, "americas")
+        account_region = account_region_for_platform(plat)
         riot_id = f"{game_name}#{tag_line}"
         pkey = _player_key(plat, game_name, tag_line)
         has_riot_key = self.secrets.has_key("RIOT_API_KEY")
@@ -442,6 +479,20 @@ class RiotApiClient:
                 preferred_role=preferred_role,
             )
 
+        def _newest_sr_match_id(rows: list[dict[str, Any]]) -> str:
+            sr_rows = [
+                m
+                for m in rows
+                if isinstance(m, dict)
+                and _safe_int(m.get("queue_id"), -1) in _SR_QUEUES
+                and _safe_int(m.get("game_duration_s"), 0) >= 300
+                and str(m.get("role") or "").strip().upper() in _SR_ROLES
+            ]
+            if not sr_rows:
+                return ""
+            sr_rows.sort(key=lambda x: _safe_int(x.get("game_creation_ms"), 0), reverse=True)
+            return str(sr_rows[0].get("match_id") or "")
+
         # Zero-key OP.GG MCP path when RIOT_API_KEY is not configured.
         if not has_riot_key:
             if self.opgg is not None and hasattr(self.opgg, "get_summoner_profile_and_matches"):
@@ -457,6 +508,7 @@ class RiotApiClient:
                     opgg_data = None
                 if isinstance(opgg_data, dict) and (opgg_data.get("matches") or opgg_data.get("season_stats")):
                     season_stats = opgg_data.get("season_stats") or []
+                    season_stats_ranked = bool(opgg_data.get("season_stats_ranked", True))
                     raw_matches = opgg_data.get("matches") or []
                     extracted: list[dict[str, Any]] = []
                     for row in raw_matches:
@@ -478,32 +530,42 @@ class RiotApiClient:
                         )
                     else:
                         recent_champions, inferred_role, total_games, recent_wr = (
-                            self._build_recent_from_season_stats(season_stats, preferred_role)
+                            self._build_recent_from_season_stats(
+                                season_stats if season_stats_ranked else [],
+                                preferred_role,
+                            )
                         )
 
                     comfort_pool: list[str] = []
-                    for rc in recent_champions[:8]:
+                    for rc in recent_champions:
+                        if rc.primary_role == "ARAM":
+                            continue
                         if rc.champion_name not in comfort_pool:
                             comfort_pool.append(rc.champion_name)
-                    for row in season_stats[:10]:
-                        if not isinstance(row, dict):
-                            continue
-                        cid = _safe_int(row.get("id"), 0)
-                        info = self.ddragon.get_by_id(cid) if cid > 0 else None
-                        cname = info.name if info else str(row.get("champion_name") or "").strip()
-                        if cname and cname not in comfort_pool:
-                            comfort_pool.append(cname)
+                        if len(comfort_pool) >= 8:
+                            break
+                    if season_stats_ranked:
+                        for row in season_stats[:10]:
+                            if not isinstance(row, dict):
+                                continue
+                            cid = _safe_int(row.get("id"), 0)
+                            info = self.ddragon.get_by_id(cid) if cid > 0 else None
+                            cname = info.name if info else str(row.get("champion_name") or "").strip()
+                            if cname and cname not in comfort_pool:
+                                comfort_pool.append(cname)
 
                     playstyle = compute_playstyle_profile(
                         stored_matches=stored_matches,
-                        season_stats=season_stats,
+                        season_stats=season_stats if season_stats_ranked else None,
                         recent_champions=recent_champions,
                         masteries=[],
                         ddragon=self.ddragon,
                         is_demo=False,
                     )
-                    newest_mid = str(stored_matches[0]["match_id"]) if stored_matches else ""
-                    playstyle = self._merge_and_persist_playstyle(pkey, playstyle, newest_mid)
+                    newest_mid = _newest_sr_match_id(stored_matches)
+                    playstyle = self._merge_and_persist_playstyle(
+                        pkey, playstyle, newest_mid, stored_matches=stored_matches
+                    )
 
                     profile = PlayerProfile(
                         riot_id=riot_id,
@@ -535,214 +597,221 @@ class RiotApiClient:
                 preferred_role=preferred_role,
             )
 
-        account_host = f"{region}.api.riotgames.com"
+        account_host = f"{account_region}.api.riotgames.com"
+        match_host = f"{region}.api.riotgames.com"
         platform_host = f"{plat}.api.riotgames.com"
 
-        try:
-            # 1. ACCOUNT-V1: Resolve Riot ID -> PUUID
-            account = await self._get(
-                account_host,
-                f"/riot/account/v1/accounts/by-riot-id/{quote(game_name)}/{quote(tag_line)}",
-            )
-            if not isinstance(account, dict) or not account.get("puuid"):
-                raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
-            puuid = str(account["puuid"])
+        # 1. ACCOUNT-V1: Resolve Riot ID -> PUUID (uses americas/asia/europe only)
+        account = await self._get(
+            account_host,
+            f"/riot/account/v1/accounts/by-riot-id/{quote(game_name, safe='')}/{quote(tag_line, safe='')}",
+        )
+        if not isinstance(account, dict) or not account.get("puuid"):
+            raise RiotApiError(f"Riot account lookup returned unexpected payload for {riot_id}.")
+        puuid = str(account["puuid"])
+        canon_game_name = str(account.get("gameName") or game_name).strip() or game_name
+        canon_tag_line = str(account.get("tagLine") or tag_line).strip() or tag_line
+        canon_riot_id = f"{canon_game_name}#{canon_tag_line}"
 
-            # 2. CHAMPION-MASTERY-V4: Top 40 masteries by PUUID (single call, captures off-role/secondary mains)
-            raw_masteries = await self._get(
-                platform_host,
-                f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
-                params={"count": 40},
-            )
-            masteries: list[ChampionMasterySummary] = []
-            for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
-                if not isinstance(entry, dict):
-                    continue
-                cid = _safe_int(entry.get("championId"), 0)
-                if cid <= 0:
-                    continue
-                info = self.ddragon.get_by_id(cid)
-                masteries.append(
-                    ChampionMasterySummary(
-                        champion_id=cid,
-                        champion_name=info.name if info else f"Champion {cid}",
-                        champion_key=info.key if info else str(cid),
-                        icon_url=info.icon_url if info else "",
-                        mastery_level=_safe_int(entry.get("championLevel"), 0),
-                        mastery_points=_safe_int(entry.get("championPoints"), 0),
-                        last_play_time=_safe_int(entry.get("lastPlayTime"), 0),
-                    )
+        # 2. CHAMPION-MASTERY-V4: Top 40 masteries by PUUID (single call, captures off-role/secondary mains)
+        raw_masteries = await self._get(
+            platform_host,
+            f"/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}/top",
+            params={"count": 40},
+        )
+        masteries: list[ChampionMasterySummary] = []
+        for entry in (raw_masteries if isinstance(raw_masteries, list) else []):
+            if not isinstance(entry, dict):
+                continue
+            cid = _safe_int(entry.get("championId"), 0)
+            if cid <= 0:
+                continue
+            info = self.ddragon.get_by_id(cid)
+            masteries.append(
+                ChampionMasterySummary(
+                    champion_id=cid,
+                    champion_name=info.name if info else f"Champion {cid}",
+                    champion_key=info.key if info else str(cid),
+                    icon_url=info.icon_url if info else "",
+                    mastery_level=_safe_int(entry.get("championLevel"), 0),
+                    mastery_points=_safe_int(entry.get("championPoints"), 0),
+                    last_play_time=_safe_int(entry.get("lastPlayTime"), 0),
                 )
-
-            # 3. MATCH-V5: Incremental fetch of unseen match IDs (up to 20 per sync)
-            raw_match_ids = await self._get(
-                account_host,
-                f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
-                params={"start": 0, "count": min(max(match_count, 25), 40)},
             )
-            match_ids = raw_match_ids if isinstance(raw_match_ids, list) else []
-            target_match_ids = [
-                mid.strip()
-                for mid in match_ids
-                if isinstance(mid, str) and mid.strip()
-            ]
-            existing_ids = (
-                self.cache.get_player_match_ids(pkey)
-                if (self.cache and hasattr(self.cache, "get_player_match_ids"))
-                else set()
-            )
-            missing_match_ids = [mid for mid in target_match_ids if mid not in existing_ids][:20]
 
-            fresh_extracted: list[dict[str, Any]] = []
-            if missing_match_ids:
-                sem = asyncio.Semaphore(4)
+        # 3. MATCH-V5: Incremental fetch of unseen match IDs (up to 20 per sync)
+        raw_match_ids = await self._get(
+            match_host,
+            f"/lol/match/v5/matches/by-puuid/{puuid}/ids",
+            params={"start": 0, "count": min(max(match_count, 25), 40)},
+        )
+        match_ids = raw_match_ids if isinstance(raw_match_ids, list) else []
+        target_match_ids = [
+            mid.strip()
+            for mid in match_ids
+            if isinstance(mid, str) and mid.strip()
+        ]
+        existing_ids = (
+            self.cache.get_player_match_ids(pkey)
+            if (self.cache and hasattr(self.cache, "get_player_match_ids"))
+            else set()
+        )
+        missing_match_ids = [mid for mid in target_match_ids if mid not in existing_ids][:20]
 
-                async def _fetch_match(mid: str) -> tuple[str, dict[str, Any] | None]:
-                    async with sem:
+        fresh_extracted: list[dict[str, Any]] = []
+        if missing_match_ids:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_match(mid: str) -> tuple[str, dict[str, Any] | None]:
+                async with sem:
+                    try:
+                        raw_match = await self._get(
+                            match_host, f"/lol/match/v5/matches/{mid}"
+                        )
+                        return mid, raw_match if isinstance(raw_match, dict) else None
+                    except Exception as exc:
+                        logger.debug("Skipping match %s due to fetch error: %s", mid, exc)
+                        return mid, None
+
+            fetched_results = await asyncio.gather(*(_fetch_match(mid) for mid in missing_match_ids))
+            cache_batch: list[tuple[str, Any, int]] = []
+            for mid, match_data in fetched_results:
+                if not isinstance(match_data, dict):
+                    continue
+                info_raw = match_data.get("info")
+                # Keep slim riot:match:{mid} entry in cache_entries for storage hygiene & backwards compat
+                if self.cache and isinstance(info_raw, dict):
+                    raw_parts = info_raw.get("participants")
+                    slim_parts = [
+                        {
+                            "puuid": p.get("puuid"),
+                            "championId": p.get("championId"),
+                            "win": p.get("win"),
+                            "teamPosition": p.get("teamPosition"),
+                            "individualPosition": p.get("individualPosition"),
+                            "totalMinionsKilled": p.get("totalMinionsKilled", 0),
+                            "neutralMinionsKilled": p.get("neutralMinionsKilled", 0),
+                            "kills": p.get("kills", 0),
+                            "deaths": p.get("deaths", 0),
+                            "assists": p.get("assists", 0),
+                        }
+                        for p in (raw_parts if isinstance(raw_parts, list) else [])
+                        if isinstance(p, dict)
+                    ]
+                    slim_match = {
+                        "info": {
+                            "queueId": info_raw.get("queueId", 0),
+                            "gameDuration": info_raw.get("gameDuration"),
+                            "participants": slim_parts,
+                        }
+                    }
+                    cache_batch.append((f"riot:match:{mid}", slim_match, 86400 * 7))
+
+                # Ensure match_data has metadata.matchId and safe gameDuration if None/invalid
+                match_for_extract = match_data
+                if isinstance(info_raw, dict):
+                    raw_dur = info_raw.get("gameDuration")
+                    bad_dur = raw_dur is None or isinstance(raw_dur, bool)
+                    if not bad_dur:
                         try:
-                            raw_match = await self._get(
-                                account_host, f"/lol/match/v5/matches/{mid}"
-                            )
-                            return mid, raw_match if isinstance(raw_match, dict) else None
-                        except Exception as exc:
-                            logger.debug("Skipping match %s due to fetch error: %s", mid, exc)
-                            return mid, None
+                            fdur = float(raw_dur)
+                            bad_dur = not math.isfinite(fdur) or fdur <= 0
+                        except (TypeError, ValueError, OverflowError):
+                            bad_dur = True
+                    if bad_dur:
+                        patched_info = {**info_raw, "gameDuration": 1800}
+                        match_for_extract = {**match_data, "info": patched_info}
+                if "metadata" not in match_for_extract or not isinstance(match_for_extract.get("metadata"), dict):
+                    match_for_extract = {**match_for_extract, "metadata": {"matchId": mid}}
+                elif not match_for_extract["metadata"].get("matchId"):
+                    match_for_extract = {
+                        **match_for_extract,
+                        "metadata": {**match_for_extract["metadata"], "matchId": mid},
+                    }
+                feat = extract_riot_match_features(match_for_extract, puuid, self.ddragon)
+                if feat is not None:
+                    fresh_extracted.append(feat)
 
-                fetched_results = await asyncio.gather(*(_fetch_match(mid) for mid in missing_match_ids))
-                cache_batch: list[tuple[str, Any, int]] = []
-                for mid, match_data in fetched_results:
-                    if not isinstance(match_data, dict):
-                        continue
-                    info_raw = match_data.get("info")
-                    # Keep slim riot:match:{mid} entry in cache_entries for storage hygiene & backwards compat
-                    if self.cache and isinstance(info_raw, dict):
-                        raw_parts = info_raw.get("participants")
-                        slim_parts = [
-                            {
-                                "puuid": p.get("puuid"),
-                                "championId": p.get("championId"),
-                                "win": p.get("win"),
-                                "teamPosition": p.get("teamPosition"),
-                                "individualPosition": p.get("individualPosition"),
-                                "totalMinionsKilled": p.get("totalMinionsKilled", 0),
-                                "neutralMinionsKilled": p.get("neutralMinionsKilled", 0),
-                                "kills": p.get("kills", 0),
-                                "deaths": p.get("deaths", 0),
-                                "assists": p.get("assists", 0),
-                            }
-                            for p in (raw_parts if isinstance(raw_parts, list) else [])
-                            if isinstance(p, dict)
-                        ]
-                        slim_match = {
-                            "info": {
-                                "queueId": info_raw.get("queueId", 0),
-                                "gameDuration": info_raw.get("gameDuration"),
-                                "participants": slim_parts,
-                            }
-                        }
-                        cache_batch.append((f"riot:match:{mid}", slim_match, 86400 * 7))
+            if self.cache and cache_batch:
+                self.cache.set_many(cache_batch)
+            if self.cache and fresh_extracted and hasattr(self.cache, "upsert_player_matches"):
+                self.cache.upsert_player_matches(pkey, fresh_extracted)
 
-                    # Ensure match_data has metadata.matchId and safe gameDuration if None/invalid
-                    match_for_extract = match_data
-                    if isinstance(info_raw, dict):
-                        raw_dur = info_raw.get("gameDuration")
-                        bad_dur = raw_dur is None or isinstance(raw_dur, bool)
-                        if not bad_dur:
-                            try:
-                                fdur = float(raw_dur)
-                                bad_dur = not math.isfinite(fdur) or fdur <= 0
-                            except (TypeError, ValueError, OverflowError):
-                                bad_dur = True
-                        if bad_dur:
-                            patched_info = {**info_raw, "gameDuration": 1800}
-                            match_for_extract = {**match_data, "info": patched_info}
-                    if "metadata" not in match_for_extract or not isinstance(match_for_extract.get("metadata"), dict):
-                        match_for_extract = {**match_for_extract, "metadata": {"matchId": mid}}
-                    elif not match_for_extract["metadata"].get("matchId"):
-                        match_for_extract = {
-                            **match_for_extract,
-                            "metadata": {**match_for_extract["metadata"], "matchId": mid},
-                        }
-                    feat = extract_riot_match_features(match_for_extract, puuid, self.ddragon)
-                    if feat is not None:
-                        fresh_extracted.append(feat)
+        stored_matches = (
+            self.cache.get_player_matches(pkey, limit=150)
+            if (self.cache and hasattr(self.cache, "get_player_matches"))
+            else fresh_extracted
+        )
+        recent_champions, inferred_role, total_games, recent_wr = (
+            self._build_recent_from_matches(stored_matches, preferred_role, window=30)
+        )
 
-                if self.cache and cache_batch:
-                    self.cache.set_many(cache_batch)
-                if self.cache and fresh_extracted and hasattr(self.cache, "upsert_player_matches"):
-                    self.cache.upsert_player_matches(pkey, fresh_extracted)
+        # Build comfort pool from intersection/union of top mastery + recent SR played
+        comfort_pool: list[str] = []
+        for rc in recent_champions:
+            if rc.primary_role == "ARAM":
+                continue
+            if rc.champion_name not in comfort_pool:
+                comfort_pool.append(rc.champion_name)
+            if len(comfort_pool) >= 8:
+                break
+        for m in masteries[:8]:
+            if m.champion_name not in comfort_pool:
+                comfort_pool.append(m.champion_name)
 
-            stored_matches = (
-                self.cache.get_player_matches(pkey, limit=150)
-                if (self.cache and hasattr(self.cache, "get_player_matches"))
-                else fresh_extracted
-            )
-            recent_champions, inferred_role, total_games, recent_wr = (
-                self._build_recent_from_matches(stored_matches, preferred_role, window=30)
-            )
+        season_stats: list[dict[str, Any]] | None = None
+        if (
+            len(stored_matches) < 6
+            and self.opgg is not None
+            and hasattr(self.opgg, "get_summoner_profile_and_matches")
+        ):
+            try:
+                opgg_supp = await self.opgg.get_summoner_profile_and_matches(
+                    game_name=canon_game_name,
+                    tag_line=canon_tag_line,
+                    platform=plat,
+                    limit=10,
+                )
+                if isinstance(opgg_supp, dict) and opgg_supp.get("season_stats_ranked", True):
+                    season_stats = opgg_supp.get("season_stats") or None
+            except Exception:
+                season_stats = None
 
-            # Build comfort pool from intersection/union of top mastery + recent played
-            comfort_pool: list[str] = []
-            for rc in recent_champions[:8]:
-                if rc.champion_name not in comfort_pool:
-                    comfort_pool.append(rc.champion_name)
-            for m in masteries[:8]:
-                if m.champion_name not in comfort_pool:
-                    comfort_pool.append(m.champion_name)
+        playstyle = compute_playstyle_profile(
+            stored_matches=stored_matches,
+            season_stats=season_stats,
+            recent_champions=recent_champions,
+            masteries=masteries,
+            ddragon=self.ddragon,
+            is_demo=False,
+        )
+        newest_mid = _newest_sr_match_id(stored_matches)
+        playstyle = self._merge_and_persist_playstyle(
+            pkey, playstyle, newest_mid, stored_matches=stored_matches
+        )
 
-            season_stats: list[dict[str, Any]] | None = None
-            if (
-                len(stored_matches) < 6
-                and self.opgg is not None
-                and hasattr(self.opgg, "get_summoner_profile_and_matches")
-            ):
-                try:
-                    opgg_supp = await self.opgg.get_summoner_profile_and_matches(
-                        game_name=game_name,
-                        tag_line=tag_line,
-                        platform=plat,
-                        limit=10,
-                    )
-                    if isinstance(opgg_supp, dict):
-                        season_stats = opgg_supp.get("season_stats") or None
-                except Exception:
-                    season_stats = None
+        profile = PlayerProfile(
+            riot_id=canon_riot_id,
+            game_name=canon_game_name,
+            tag_line=canon_tag_line,
+            platform=plat,
+            region=region,
+            puuid=puuid,
+            primary_role=inferred_role,
+            total_recent_games=total_games,
+            recent_win_rate=recent_wr,
+            masteries=masteries,
+            recent_champions=recent_champions,
+            comfort_pool=comfort_pool[:12],
+            playstyle=playstyle,
+            auto_detected=auto_detected,
+            data_source="riot_api",
+            synced_at=time.time(),
+        )
 
-            playstyle = compute_playstyle_profile(
-                stored_matches=stored_matches,
-                season_stats=season_stats,
-                recent_champions=recent_champions,
-                masteries=masteries,
-                ddragon=self.ddragon,
-                is_demo=False,
-            )
-            newest_mid = str(stored_matches[0]["match_id"]) if stored_matches else (target_match_ids[0] if target_match_ids else "")
-            playstyle = self._merge_and_persist_playstyle(pkey, playstyle, newest_mid)
-
-            profile = PlayerProfile(
-                riot_id=riot_id,
-                game_name=account.get("gameName", game_name),
-                tag_line=account.get("tagLine", tag_line),
-                platform=plat,
-                region=region,
-                puuid=puuid,
-                primary_role=inferred_role,
-                total_recent_games=total_games,
-                recent_win_rate=recent_wr,
-                masteries=masteries,
-                recent_champions=recent_champions,
-                comfort_pool=comfort_pool[:12],
-                playstyle=playstyle,
-                auto_detected=auto_detected,
-                data_source="riot_api",
-                synced_at=time.time(),
-            )
-
-            if self.cache:
-                self.cache.set(cache_key, profile.model_dump(mode="json"), ttl_seconds=900)
-            return profile
-        finally:
-            await self.aclose()
+        if self.cache:
+            self.cache.set(cache_key, profile.model_dump(mode="json"), ttl_seconds=900)
+        return profile
 
 
 def build_demo_player_profile(

@@ -12,6 +12,7 @@ export interface DraftSlot {
   champion_name: string;
   champion_key: string;
   icon_url: string;
+  intent_champion_id?: number;
   intent_champion_name: string;
   banned_champion_id?: number;
   banned_champion_name?: string;
@@ -38,6 +39,9 @@ export interface BenchChampion {
 export interface TeamCompSummary {
   ad_count: number;
   ap_count: number;
+  pure_ad_count?: number;
+  pure_ap_count?: number;
+  mixed_count?: number;
   tank_count: number;
   engage_count: number;
   peel_count: number;
@@ -48,6 +52,9 @@ export interface TeamCompSummary {
   healing_count?: number;
   shield_count?: number;
   splitpush_count?: number;
+  waveclear_count?: number;
+  enchanter_count?: number;
+  hypercarry_count?: number;
   early_count?: number;
   scaling_count?: number;
   auto_attacker_count?: number;
@@ -239,7 +246,19 @@ export interface OpggMetaEntry {
   strong_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   weak_against: { opponent: string; win_rate: number; delta: number; games: number }[];
   synergies: { ally: string; win_rate: number; synergy_delta: number }[];
-  top_augments?: { id: number; name: string; description: string; tier: number; performance?: number }[];
+  top_augments?: {
+    id: number;
+    name: string;
+    key?: string;
+    description: string;
+    icon_url?: string;
+    rarity?: string;
+    tier: number;
+    performance?: number;
+    popular?: number;
+    strength_score?: number;
+    percentile?: number;
+  }[];
   personal_win_rate: number | null;
   personal_games: number;
   mastery_points: number;
@@ -290,6 +309,7 @@ export interface ChampionMasterySummary {
   icon_url: string;
   mastery_level: number;
   mastery_points: number;
+  last_play_time?: number;
 }
 
 export interface RecentChampionPerf {
@@ -698,8 +718,42 @@ export interface MayhemOverlayActionPayload {
   rarity?: "auto" | "silver" | "gold" | "prismatic";
   refreshes_available?: boolean[];
   picked_augments?: string[];
+  already_seen?: string[];
   champion_name?: string;
   command_line_headliner?: boolean;
+}
+
+export interface PlayerSyncRequest {
+  game_name: string;
+  tag_line: string;
+  platform: string;
+  preferred_role: string;
+  force_refresh?: boolean;
+  persist?: boolean;
+}
+
+export interface ConfigUpdate {
+  riot?: Partial<AppConfig["riot"]>;
+  opgg?: Partial<AppConfig["opgg"]>;
+  lcu?: Partial<AppConfig["lcu"]>;
+  llm?: {
+    provider_order?: string[];
+    providers?: Record<string, Partial<ProviderConfig>>;
+    simulate_antigravity_exhausted?: boolean;
+  };
+  notifications?: Partial<AppConfig["notifications"]>;
+  updates?: Partial<NonNullable<AppConfig["updates"]>>;
+  overlay?: Partial<NonNullable<AppConfig["overlay"]>>;
+  secrets?: Record<string, string>;
+  clear_secrets?: string[];
+  persist?: boolean;
+  persist_secrets?: boolean;
+}
+
+export interface SimulatorStepResponse {
+  draft_state: DraftState;
+  latest_recommendation: DraftRecommendationResponse | null;
+  step_index?: number;
 }
 
 export interface BootstrapPayload {

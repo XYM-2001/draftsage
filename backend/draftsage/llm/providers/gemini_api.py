@@ -143,10 +143,11 @@ class GeminiApiProvider(LLMProvider):
         schema = compact_llm_json_schema()
         client = self._get_client(api_key)
 
+        thinking_level = resolve_gemini_thinking_level(model, self.config.thinking_level)
         gen_cfg: dict[str, Any] = {
-            "thinking_level": resolve_gemini_thinking_level(model, self.config.thinking_level),
+            "thinking_level": thinking_level,
             "thinking_summaries": "none",
-            "max_output_tokens": 650,
+            "max_output_tokens": 1200 if thinking_level == "minimal" else 2048,
         }
         resp_fmt: dict[str, Any] = {
             "type": "text",
@@ -269,7 +270,7 @@ class GeminiApiProvider(LLMProvider):
         gen_cfg: dict[str, Any] = {
             "thinking_level": resolve_gemini_thinking_level(model, self.config.thinking_level),
             "thinking_summaries": "none",
-            "max_output_tokens": 450,
+            "max_output_tokens": 800,
         }
         resp_fmt: dict[str, Any] = {
             "type": "text",

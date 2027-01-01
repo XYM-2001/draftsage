@@ -22,6 +22,8 @@ from draftsage.llm.schemas import (
 )
 
 _COMPACT_SCHEMA_STR = json.dumps(compact_llm_json_schema(), separators=(",", ":"))
+_REASONING_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5")
+_NO_TEMP_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gemini-4", "gemini-helium")
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -98,9 +100,9 @@ class OpenAICompatibleProvider(LLMProvider):
             headers["Authorization"] = f"Bearer {api_key}"
 
         model_name = self.config.model or "qwen2.5:14b"
+        model_low = model_name.lower()
         body: dict[str, Any] = {
             "model": model_name,
-            "max_tokens": 360,
             "response_format": {"type": "json_object"},
             "messages": [
                 {
@@ -110,9 +112,11 @@ class OpenAICompatibleProvider(LLMProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if not (self.config.model or "").lower().startswith(
-            ("o1", "o3", "o4", "gpt-5", "gemini-4", "gemini-helium")
-        ):
+        if model_low.startswith(_REASONING_MODEL_PREFIXES):
+            body["max_completion_tokens"] = 1000
+        else:
+            body["max_tokens"] = 750
+        if not model_low.startswith(_NO_TEMP_MODEL_PREFIXES):
             body["temperature"] = 0.2
 
         try:
@@ -193,10 +197,10 @@ class OpenAICompatibleProvider(LLMProvider):
             headers["Authorization"] = f"Bearer {api_key}"
 
         model_name = self.config.model or "qwen2.5:14b"
+        model_low = model_name.lower()
         schema_str = json.dumps(json_schema, separators=(",", ":"))
         body: dict[str, Any] = {
             "model": model_name,
-            "max_tokens": 320,
             "response_format": {"type": "json_object"},
             "messages": [
                 {
@@ -206,9 +210,11 @@ class OpenAICompatibleProvider(LLMProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if not model_name.lower().startswith(
-            ("o1", "o3", "o4", "gpt-5", "gemini-4", "gemini-helium")
-        ):
+        if model_low.startswith(_REASONING_MODEL_PREFIXES):
+            body["max_completion_tokens"] = 1000
+        else:
+            body["max_tokens"] = 750
+        if not model_low.startswith(_NO_TEMP_MODEL_PREFIXES):
             body["temperature"] = 0.2
 
         try:

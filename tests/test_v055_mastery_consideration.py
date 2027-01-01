@@ -246,7 +246,8 @@ async def test_competitive_proven_main_earns_spot_naturally_via_personal_ev(tmp_
     assert ahri.tag == "Comfort + Meta"
     assert ahri.mastery_points == 95_000
     assert ahri.personal_games == 10
-    assert "vs baseline" in ahri.rationale
+    assert "70% personal WR" in ahri.rationale or "70.0%" in ahri.rationale
+    assert not ahri.rationale.startswith("Combines ")
     assert any(b in {"Hot Streak", "Proven Main"} for b in ahri.signal_badges)
 
 
