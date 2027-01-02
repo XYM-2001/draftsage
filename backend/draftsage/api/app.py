@@ -672,9 +672,11 @@ class AppStateContainer:
             if self_slot and not self_slot.locked_in
             else (0, "")
         )
+        prof_cur = getattr(self, "current_profile", None)
         prewarm_sig = json.dumps(
             {
                 "role": draft.local_role,
+                "profile_synced_at": int(getattr(prof_cur, "synced_at", 0) or 0),
                 "self_intent_champion": self_intent,
                 "their_picks": sorted(
                     (s.cell_id, s.champion_id, s.banned_champion_id)
@@ -704,7 +706,11 @@ class AppStateContainer:
             try:
                 while cur is not None:
                     try:
-                        await self.agent.prewarm_draft_matchups(cur)
+                        fn = self.agent.prewarm_draft_matchups
+                        if getattr(fn, "__func__", None) is DraftAdvisorAgent.prewarm_draft_matchups:
+                            await fn(cur, profile=getattr(self, "current_profile", None))
+                        else:
+                            await fn(cur)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:

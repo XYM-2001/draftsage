@@ -139,6 +139,28 @@ class GameLengthBucket(BaseModel):
     avg_dpm: float = 0.0
 
 
+class WinConditionProfile(BaseModel):
+    """Self-only win-vs-loss diagnostic breakdown (how you win lanes & convert leads)."""
+
+    win_games: int = 0
+    loss_games: int = 0
+    lane_win_method: str = ""
+    win_lane_avg: float = 0.0
+    loss_lane_avg: float = 0.0
+    win_tf_avg: float = 0.0
+    loss_tf_avg: float = 0.0
+    win_surv_avg: float = 0.0
+    loss_surv_avg: float = 0.0
+    ahead_lane_games: int = 0
+    ahead_lane_win_rate: float | None = None
+    behind_lane_games: int = 0
+    behind_lane_win_rate: float | None = None
+    account_streak: str = ""
+    recent_10_win_rate: float | None = None
+    momentum_delta: float = 0.0
+    primary_win_path: str = ""
+
+
 class PlayerPlaystyleProfile(BaseModel):
     """Longitudinal descriptive Playstyle DNA computed strictly from the player's own SR matches."""
 
@@ -156,6 +178,7 @@ class PlayerPlaystyleProfile(BaseModel):
             "late_32": GameLengthBucket(),
         }
     )
+    win_conditions: WinConditionProfile = Field(default_factory=WinConditionProfile)
     highlights: list[str] = Field(default_factory=list)
     preferred_traits: list[str] = Field(default_factory=list)
     ban_vulnerabilities: list[str] = Field(default_factory=list)
@@ -1073,6 +1096,7 @@ def _derive_descriptors(
     axes: PlaystyleAxes,
     duration_curve: dict[str, GameLengthBucket],
     role_counts: dict[str, int],
+    win_conditions: WinConditionProfile | None = None,
 ) -> tuple[str, str, list[str], list[str], list[str]]:
     """Build deterministic archetype (<=28 chars), summary (<=16 words), <=3 highlights, traits, vulns."""
     # Archetype
@@ -1137,6 +1161,22 @@ def _derive_descriptors(
         highlights.append(f"32m+ {round(late_b.win_rate)}% WR")
     elif early_b and early_b.games >= 3 and (axes.scale <= -0.15 or early_b.win_rate >= 55.0):
         highlights.append(f"<25m {round(early_b.win_rate)}% WR")
+
+    if win_conditions is not None:
+        if (
+            win_conditions.ahead_lane_games >= 4
+            and win_conditions.ahead_lane_win_rate is not None
+            and win_conditions.ahead_lane_win_rate >= 68.0
+            and len(highlights) < 2
+        ):
+            highlights.append(f"{round(win_conditions.ahead_lane_win_rate)}% WR ahead")
+        elif (
+            win_conditions.behind_lane_games >= 4
+            and win_conditions.behind_lane_win_rate is not None
+            and win_conditions.behind_lane_win_rate >= 55.0
+            and len(highlights) < 2
+        ):
+            highlights.append(f"{round(win_conditions.behind_lane_win_rate)}% comeback")
 
     axis_labels = [
         ("tf", "Teamfight" if axes.tf >= 0 else "Split/Pick", abs(axes.tf)),
@@ -1297,6 +1337,20 @@ def compute_playstyle_profile(
     role_pool_obs: dict[str, dict[str, list[tuple[float, float]]]] = {}
     by_role_games: dict[str, int] = {}
 
+    win_games = 0
+    loss_games = 0
+    win_obs: dict[str, list[float]] = {k: [] for k in ("lane", "tf", "surv", "aggro", "macro")}
+    loss_obs: dict[str, list[float]] = {k: [] for k in ("lane", "tf", "surv", "aggro", "macro")}
+    win_raw_solo: list[float] = []
+    win_raw_plates: list[float] = []
+    win_raw_cs_adv: list[float] = []
+    win_raw_lane_gx: list[float] = []
+    win_raw_kp: list[float] = []
+    ahead_games = 0
+    ahead_wins = 0
+    behind_games = 0
+    behind_wins = 0
+
     sample_games = 0
     if sr_matches:
         sample_games = len(sr_matches)
@@ -1314,6 +1368,9 @@ def compute_playstyle_profile(
             bucket.games += 1
             if win:
                 bucket.wins += 1
+                win_games += 1
+            else:
+                loss_games += 1
             bucket_dpm_sums[b_key] += _safe_float(stats.get("dpm"), 0.0)
 
             r_stat = role_stat_obs.setdefault(role, {k: [] for k in axis_names})
@@ -1326,6 +1383,31 @@ def compute_playstyle_profile(
                     avg_v = sum(vals) / len(vals)
                     stat_obs[ax].append((avg_v, w))
                     r_stat[ax].append((avg_v, w))
+                    if ax in win_obs:
+                        if win:
+                            win_obs[ax].append(avg_v)
+                        else:
+                            loss_obs[ax].append(avg_v)
+
+            if per_match_obs["lane"]:
+                lv = sum(per_match_obs["lane"]) / len(per_match_obs["lane"])
+                if lv >= 0.20:
+                    ahead_games += 1
+                    if win:
+                        ahead_wins += 1
+                elif lv <= -0.20:
+                    behind_games += 1
+                    if win:
+                        behind_wins += 1
+
+            if win:
+                win_raw_solo.append(_safe_float(stats.get("solo_kills"), 0.0))
+                win_raw_plates.append(_safe_float(stats.get("plates"), 0.0))
+                win_raw_cs_adv.append(_safe_float(stats.get("cs_adv_lane"), 0.0))
+                win_raw_lane_gx.append(_safe_float(stats.get("lane_gold_xp_adv"), 0.0))
+                kp_v = _safe_float(stats.get("kp"), 0.0)
+                if kp_v > 0.0:
+                    win_raw_kp.append(kp_v)
 
             # Pool vector weighted by recency & slight win preference
             c_vec = get_champion_playstyle_vector(cname, role, ddragon)
@@ -1470,8 +1552,109 @@ def compute_playstyle_profile(
             r_shrink,
         )
 
+    # Compute self-only WinConditionProfile ("how you win" vs "how you lose" + SR momentum)
+    def _mean(xs: list[float]) -> float:
+        return round(sum(xs) / len(xs), 3) if xs else 0.0
+
+    win_lane_avg = _mean(win_obs["lane"])
+    loss_lane_avg = _mean(loss_obs["lane"])
+    win_tf_avg = _mean(win_obs["tf"])
+    loss_tf_avg = _mean(loss_obs["tf"])
+    win_surv_avg = _mean(win_obs["surv"])
+    loss_surv_avg = _mean(loss_obs["surv"])
+    win_aggro_avg = _mean(win_obs["aggro"])
+    win_macro_avg = _mean(win_obs["macro"])
+    ahead_wr = round((ahead_wins / ahead_games) * 100.0, 1) if ahead_games >= 3 else None
+    behind_wr = round((behind_wins / behind_games) * 100.0, 1) if behind_games >= 3 else None
+
+    acct_streak = ""
+    rec10_wr: float | None = None
+    mom_delta = 0.0
+    if sr_matches:
+        first_res = bool(sr_matches[0].get("win", False))
+        st_len = 0
+        for mm in sr_matches:
+            if bool(mm.get("win", False)) == first_res:
+                st_len += 1
+            else:
+                break
+        acct_streak = f"{'W' if first_res else 'L'}{st_len}" if st_len >= 2 else ""
+        if len(sr_matches) >= 5:
+            last10 = sr_matches[:10]
+            l10_wr = (sum(1 for mm in last10 if bool(mm.get("win", False))) / len(last10)) * 100.0
+            rec10_wr = round(l10_wr, 1)
+            if len(sr_matches) >= 12:
+                older = sr_matches[10:40]
+                if len(older) >= 4:
+                    o_wr = (sum(1 for mm in older if bool(mm.get("win", False))) / len(older)) * 100.0
+                    mom_delta = round(max(-30.0, min(30.0, l10_wr - o_wr)), 1)
+
+    lane_win_method = ""
+    if win_games >= 4:
+        avg_win_solo = _mean(win_raw_solo)
+        avg_win_plates = _mean(win_raw_plates)
+        avg_win_cs_adv = _mean(win_raw_cs_adv)
+        avg_win_lane_gx = _mean(win_raw_lane_gx)
+        avg_win_kp = _mean(win_raw_kp)
+        if avg_win_solo >= 1.2 or (win_lane_avg >= 0.25 and win_aggro_avg >= 0.30):
+            lane_win_method = "solo_kill_snowball"
+        elif win_lane_avg >= 0.20 and (
+            avg_win_cs_adv >= 10.0
+            or avg_win_plates >= 1.2
+            or avg_win_lane_gx >= 500.0
+            or win_lane_avg >= 0.28
+        ):
+            lane_win_method = "cs_plate_lead"
+        elif win_macro_avg >= 0.35 and avg_win_kp >= 0.55:
+            lane_win_method = "roam_utility"
+        elif (
+            win_lane_avg <= 0.05
+            or (behind_wr is not None and behind_wr >= 52.0)
+            or (late_b.games >= 3 and late_b.win_rate >= 55.0)
+        ) and (win_tf_avg >= 0.20 or axes.scale >= 0.25):
+            lane_win_method = "farm_and_scale"
+        else:
+            lane_win_method = "balanced"
+
+    primary_win_path = ""
+    if ahead_wr is not None and ahead_wr >= 68.0 and behind_wr is not None and behind_wr <= 42.0:
+        primary_win_path = f"Snowballs leads ({round(ahead_wr)}% WR ahead)"
+    elif behind_wr is not None and behind_wr >= 55.0 and axes.scale >= 0.20:
+        primary_win_path = "Strong comebacks & late scaling"
+    elif lane_win_method == "cs_plate_lead":
+        primary_win_path = "Wins lane via CS & plate leads"
+    elif lane_win_method == "solo_kill_snowball":
+        primary_win_path = "Wins lane via solo-kill pressure"
+    elif lane_win_method == "roam_utility":
+        primary_win_path = "Wins through vision, CC & roams"
+    elif lane_win_method == "farm_and_scale":
+        primary_win_path = "Absorbs lane, carries mid/late fights"
+    elif (win_surv_avg - loss_surv_avg) >= 0.45:
+        primary_win_path = "Wins cleanly when deaths stay low"
+    primary_win_path = primary_win_path[:44]
+
+    win_conditions = WinConditionProfile(
+        win_games=win_games,
+        loss_games=loss_games,
+        lane_win_method=lane_win_method,
+        win_lane_avg=win_lane_avg,
+        loss_lane_avg=loss_lane_avg,
+        win_tf_avg=win_tf_avg,
+        loss_tf_avg=loss_tf_avg,
+        win_surv_avg=win_surv_avg,
+        loss_surv_avg=loss_surv_avg,
+        ahead_lane_games=ahead_games,
+        ahead_lane_win_rate=ahead_wr,
+        behind_lane_games=behind_games,
+        behind_lane_win_rate=behind_wr,
+        account_streak=acct_streak,
+        recent_10_win_rate=rec10_wr,
+        momentum_delta=mom_delta,
+        primary_win_path=primary_win_path,
+    )
+
     archetype, summary, highlights, pref_traits, vulns = _derive_descriptors(
-        axes, duration_curve, by_role_games
+        axes, duration_curve, by_role_games, win_conditions=win_conditions
     )
     return PlayerPlaystyleProfile(
         archetype=archetype,
@@ -1482,6 +1665,7 @@ def compute_playstyle_profile(
         by_role=by_role,
         by_role_games=by_role_games,
         duration_curve=duration_curve,
+        win_conditions=win_conditions,
         highlights=highlights,
         preferred_traits=pref_traits,
         ban_vulnerabilities=vulns,
@@ -1638,7 +1822,41 @@ def score_champion_playstyle_fit(
         hits = sum(1 for t in pref_list if t in champ_traits)
         trait_bonus = min(0.14, hits * 0.045)
 
-    raw_align = scale_term + tf_term + aggro_term + macro_term + lane_term + surv_term + trait_bonus
+    # Bounded win-condition diagnostic lift ("how you win" vs "how you lose")
+    wc = raw_dict.get("win_conditions")
+    wc_adj = 0.0
+    if isinstance(wc, dict):
+        method = str(wc.get("lane_win_method") or "")
+        ahead_wr = wc.get("ahead_lane_win_rate")
+        behind_wr = wc.get("behind_lane_win_rate")
+        win_surv = _safe_float(wc.get("win_surv_avg"), 0.0)
+        loss_surv = _safe_float(wc.get("loss_surv_avg"), 0.0)
+        if method == "cs_plate_lead" and (
+            c.lane >= 0.35 or "waveclear" in champ_traits or "poke" in champ_traits
+        ):
+            wc_adj += 0.08
+        elif method == "solo_kill_snowball" and (
+            c.aggro >= 0.45 or bool(champ_traits & {"duelist", "assassin", "snowball"})
+        ):
+            wc_adj += 0.08
+        if (
+            ahead_wr is not None
+            and behind_wr is not None
+            and _safe_float(ahead_wr, 0.0) >= 68.0
+            and _safe_float(behind_wr, 100.0) <= 42.0
+        ):
+            if c.lane >= 0.30:
+                wc_adj += 0.08
+            elif c.lane <= -0.55:
+                wc_adj -= 0.10
+        if (win_surv - loss_surv) >= 0.45:
+            if c.surv >= 0.30 or bool(champ_traits & {"mobility", "anti_dive"}):
+                wc_adj += 0.07
+            elif c.surv <= -0.35 or "immobile" in champ_traits:
+                wc_adj -= 0.07
+        wc_adj = max(-0.18, min(0.18, wc_adj))
+
+    raw_align = scale_term + tf_term + aggro_term + macro_term + lane_term + surv_term + trait_bonus + wc_adj
     raw_fit = _clamp(raw_align * 11.5 * conf, -3.5, 5.5)
 
     # Anti-double-count taper for already-played champions (100% transfer for unplayed <3g!)
@@ -1892,6 +2110,38 @@ def format_playstyle_for_prompt(
         prefs = [str(p)[:14] for p in (raw_dict.get("preferred_traits") or []) if p][:3]
         if prefs:
             out["pref"] = ",".join(prefs)
+
+    wc = raw_dict.get("win_conditions")
+    if isinstance(wc, dict):
+        method_short_map = {
+            "cs_plate_lead": "cs_lead",
+            "solo_kill_snowball": "solo_kill",
+            "farm_and_scale": "scale",
+            "roam_utility": "roam",
+        }
+        w_parts: list[str] = []
+        m_short = method_short_map.get(str(wc.get("lane_win_method") or ""), "")
+        if m_short:
+            w_parts.append(m_short)
+        ahead_wr = wc.get("ahead_lane_win_rate")
+        behind_wr = wc.get("behind_lane_win_rate")
+        if ahead_wr is not None and _safe_float(ahead_wr, 0.0) >= 68.0:
+            w_parts.append(f"{round(_safe_float(ahead_wr, 0.0))}%ahead")
+        elif behind_wr is not None and _safe_float(behind_wr, 0.0) >= 55.0:
+            w_parts.append(f"{round(_safe_float(behind_wr, 0.0))}%cbk")
+        if w_parts:
+            out["win"] = ",".join(w_parts)[:22]
+
+        mom_parts: list[str] = []
+        a_streak = str(wc.get("account_streak") or "").strip().upper()
+        if a_streak:
+            mom_parts.append(a_streak)
+        m_delta = _safe_float(wc.get("momentum_delta"), 0.0)
+        if abs(m_delta) >= 15.0:
+            tag = "hot" if m_delta > 0 else "cold"
+            mom_parts.append(f"{tag}:{round(m_delta):+}%")
+        if mom_parts:
+            out["mom"] = ",".join(mom_parts)[:14]
     return out
 
 
@@ -1974,7 +2224,7 @@ async def refine_playstyle_with_ai(
     if router is None or not hasattr(router, "route_structured_json"):
         return playstyle
 
-    prompt_payload = {
+    prompt_payload: dict[str, Any] = {
         "games": playstyle.sample_games,
         "axes": playstyle.axes.model_dump(),
         "roles": playstyle.by_role_games,
@@ -1985,6 +2235,15 @@ async def refine_playstyle_with_ai(
         "preferred_traits": playstyle.preferred_traits,
         "ban_vulnerabilities": playstyle.ban_vulnerabilities,
     }
+    if playstyle.win_conditions.win_games >= 4:
+        wc = playstyle.win_conditions
+        prompt_payload["win_cond"] = {
+            "method": wc.lane_win_method,
+            "path": wc.primary_win_path,
+            "ahead_wr": wc.ahead_lane_win_rate,
+            "behind_wr": wc.behind_lane_win_rate,
+            "streak": wc.account_streak,
+        }
     try:
         data, _pid, model_used, _usage = await router.route_structured_json(
             system_instruction=_AI_PLAYSTYLE_SYSTEM,

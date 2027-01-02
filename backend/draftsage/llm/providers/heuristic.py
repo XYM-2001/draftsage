@@ -467,6 +467,8 @@ class StatisticalFallbackProvider(LLMProvider):
                     "partner_softened": False,
                     "fit_tags": fit_tags,
                     "pool_bonus": 0.0,
+                    "pool_shield_seen": set(),
+                    "pool_targets_hit": [],
                     "hover_bonus": 0.0,
                     "ally_shield_bonus": 0.0,
                     "ally_shield_seen": set(),
@@ -684,31 +686,92 @@ class StatisticalFallbackProvider(LLMProvider):
                     entry["comp_denial"].append(f"High-priority multi-role flex threat ({roles_lbl})")
                     _add_tag(entry, "FLEX_THREAT")
 
-        # Secondary tie-breaker: moderate boost for enemies countering personal comfort pool (capped <= 9.0 pts)
-        comfort_lower = {c.lower() for c in comfort_pool}
-        for stat in meta_stats:
-            if stat["champion_name"].lower() not in comfort_lower:
+        # Recency-weighted personal pool protection (live OP.GG recent_pool_weaknesses first, comfort_pool fallback)
+        pool_cap = 18.0 if not self_intent_low else 10.0
+        pool_mult = 3.8 if not self_intent_low else 2.6
+        combined_personal_cap = 22.0 if not self_intent_low else 15.0
+        covered_pool_lows: set[str] = set()
+
+        recent_pool_targets: list[dict[str, Any]] = list(context.get("recent_pool_targets") or [])
+        recent_pool_weaknesses: dict[str, list[dict[str, Any]]] = context.get("recent_pool_weaknesses") or {}
+        for rt in recent_pool_targets:
+            target_name = str(rt.get("champion") or "").strip()
+            target_low = target_name.lower()
+            if not target_name or target_low == self_intent_low:
                 continue
-            for weak in stat.get("weak_against", []):
-                opp = weak["opponent"]
+            covered_pool_lows.add(target_low)
+            weight = max(0.3, min(1.0, float(rt.get("weight", 0.8) or 0.8)))
+            w_edges = recent_pool_weaknesses.get(target_name) or recent_pool_weaknesses.get(target_low) or []
+            for weak in w_edges:
+                opp = str(weak.get("opponent", "") or "").strip()
                 opp_low = opp.lower()
-                if opp_low in never_ban_lower:
+                if not opp or opp_low in never_ban_lower:
                     continue
-                delta = abs(float(weak.get("delta", -2.5)))
-                opp_stat = _find_meta_stat(opp_low, 100.0 - float(weak.get("win_rate", 47.0)), display_name=opp)
-                entry = _ensure_entry(opp_stat, same_role=True)
-                add_pts = min(9.0 - entry["pool_bonus"], delta * 2.6)
-                if add_pts > 0:
+                my_wr = float(weak.get("win_rate", 50.0))
+                raw_d = float(weak.get("delta", 0.0) or 0.0)
+                if my_wr >= 50.0 or raw_d >= 0.0:
+                    continue
+                delta = abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - my_wr)
+                opp_stat = _find_meta_stat(opp_low, 100.0 - my_wr, display_name=opp)
+                entry = _ensure_entry(opp_stat, same_role=(opp_low in lane_meta_low))
+                dedup_key = (opp_low, target_low)
+                if dedup_key in entry["pool_shield_seen"]:
+                    continue
+                entry["pool_shield_seen"].add(dedup_key)
+                if target_name not in entry["pool_targets_hit"]:
+                    entry["pool_targets_hit"].append(target_name)
+                add_pts = min(pool_cap - entry["pool_bonus"], delta * pool_mult * weight)
+                if add_pts > 0.0:
                     entry["score"] += add_pts
                     entry["pool_bonus"] += add_pts
-                enemy_wr = 100.0 - float(weak.get("win_rate", 47.0))
+                if len(entry["pool_targets_hit"]) == 2:
+                    multi_bonus = min(pool_cap - entry["pool_bonus"], 2.5)
+                    if multi_bonus > 0.0:
+                        entry["score"] += multi_bonus
+                        entry["pool_bonus"] += multi_bonus
+                enemy_wr = 100.0 - my_wr
                 entry["counters_pool"].append(
-                    f"Counters your {stat['champion_name']} ({enemy_wr:.1f}% WR vs {stat['champion_name']})"
+                    f"Hard-counters your recent {target_name} ({enemy_wr:.1f}% WR vs {target_name})"
                 )
                 entry["delta"] = max(entry["delta"], delta)
                 _add_tag(entry, "POOL_PROTECT")
 
-        # Playstyle-Shield Bans: protect the player's longitudinal vulnerabilities (capped pool+style <= 15.0)
+        comfort_lower = {c.lower() for c in comfort_pool} - covered_pool_lows - ({self_intent_low} if self_intent_low else set())
+        for stat in meta_stats:
+            st_name = str(stat.get("champion_name") or "").strip()
+            st_low = st_name.lower()
+            if st_low not in comfort_lower:
+                continue
+            for weak in stat.get("weak_against", []):
+                opp = str(weak.get("opponent", "") or "").strip()
+                opp_low = opp.lower()
+                if not opp or opp_low in never_ban_lower:
+                    continue
+                my_wr = float(weak.get("win_rate", 50.0))
+                raw_d = float(weak.get("delta", 0.0) or 0.0)
+                if my_wr >= 50.0 or raw_d >= 0.0:
+                    continue
+                delta = abs(raw_d) if raw_d != 0.0 else max(0.5, 50.0 - my_wr)
+                opp_stat = _find_meta_stat(opp_low, 100.0 - my_wr, display_name=opp)
+                entry = _ensure_entry(opp_stat, same_role=True)
+                dedup_key = (opp_low, st_low)
+                if dedup_key in entry["pool_shield_seen"]:
+                    continue
+                entry["pool_shield_seen"].add(dedup_key)
+                if st_name not in entry["pool_targets_hit"]:
+                    entry["pool_targets_hit"].append(st_name)
+                add_pts = min(pool_cap - entry["pool_bonus"], delta * pool_mult * 0.50)
+                if add_pts > 0.0:
+                    entry["score"] += add_pts
+                    entry["pool_bonus"] += add_pts
+                enemy_wr = 100.0 - my_wr
+                entry["counters_pool"].append(
+                    f"Counters your {st_name} ({enemy_wr:.1f}% WR vs {st_name})"
+                )
+                entry["delta"] = max(entry["delta"], delta)
+                _add_tag(entry, "POOL_PROTECT")
+
+        # Playstyle-Shield Bans: protect the player's longitudinal vulnerabilities (capped pool+style <= combined_personal_cap)
         player_playstyle = context.get("player_playstyle")
         if player_playstyle:
             from draftsage.services.playstyle import (
@@ -768,7 +831,7 @@ class StatisticalFallbackProvider(LLMProvider):
                     )
                     if not shield["is_style_shield"]:
                         continue
-                    headroom = max(0.0, 15.0 - float(entry["pool_bonus"]))
+                    headroom = max(0.0, combined_personal_cap - float(entry["pool_bonus"]))
                     applied_bonus = min(headroom, float(shield["ban_bonus"]))
                     if applied_bonus <= 0.0:
                         continue
@@ -813,16 +876,28 @@ class StatisticalFallbackProvider(LLMProvider):
             hover_threats = list(dict.fromkeys(item["counters_hover"]))
             ally_threats = list(dict.fromkeys(item["ally_threats"]))
             pool_threats = list(dict.fromkeys(item["counters_pool"]))
+            pool_targets = list(dict.fromkeys(item.get("pool_targets_hit") or []))
             comp_denials = list(dict.fromkeys(item["comp_denial"]))
             synergy_denials = list(dict.fromkeys(item["synergy_denial"]))
             style_shields = list(dict.fromkeys(item.get("style_shield") or []))
             all_threats = [*hover_threats, *ally_threats, *comp_denials, *style_shields, *pool_threats]
 
+            def _pool_rationale() -> str:
+                wr_match_p = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\b", pool_threats[0]) if pool_threats else None
+                wr_txt = f" ({wr_match_p.group(1)}% WR)" if wr_match_p else ""
+                if len(pool_targets) >= 2:
+                    return f"Hard-counters your recent {pool_targets[0]} & {pool_targets[1]}{wr_txt}."
+                if pool_threats and pool_threats[0].startswith("Hard-counters your recent "):
+                    p_name = pool_threats[0].split("(")[0].removeprefix("Hard-counters your recent ").strip()
+                    return f"Hard-counters your recent {p_name}{wr_txt}."
+                p_name = pool_threats[0].split("(")[0].removeprefix("Counters your ").strip() if pool_threats else "main"
+                return f"Checks your {p_name} comfort pick{wr_txt}."
+
             stat_role = str(stat.get("role") or role).upper()
             wr_label = f"{wr:.1f}% OP.GG WR" + (f" (#{wr_rank} in {stat_role})" if wr_rank else "")
             if hover_threats:
                 tag = "Hover Counter Ban"
-                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", hover_threats[0])
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\b", hover_threats[0])
                 planned = self_intent or "pick"
                 rationale = (
                     f"Hard-counters your planned {planned} ({wr_match.group(1)}% WR)."
@@ -832,7 +907,7 @@ class StatisticalFallbackProvider(LLMProvider):
             elif ally_threats:
                 tag = "Team Counter Ban"
                 first_ally = ally_threats[0].split("(")[0].removeprefix("Counters ally ").strip()
-                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", ally_threats[0])
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\b", ally_threats[0])
                 if len(ally_threats) >= 2:
                     second_ally = ally_threats[1].split("(")[0].removeprefix("Counters ally ").strip()
                     rationale = f"Punishes both {first_ally} and {second_ally} in draft."
@@ -843,7 +918,7 @@ class StatisticalFallbackProvider(LLMProvider):
             elif synergy_denials:
                 tag = "Combo Denial Ban"
                 combo_raw = synergy_denials[0].split("(")[0].removeprefix("Denies ").removesuffix(" combo").strip()
-                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", synergy_denials[0])
+                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\b", synergy_denials[0])
                 rationale = (
                     f"Breaks up the {combo_raw} duo ({wr_match.group(1)}% WR)."
                     if wr_match
@@ -863,6 +938,13 @@ class StatisticalFallbackProvider(LLMProvider):
             elif "FIRST_PICK_DENY" in item["fit_tags"]:
                 tag = "First-Pick Power Ban"
                 rationale = "Denies Blue-side B1 priority on a strong blind pick."
+            elif (
+                not self_intent
+                and pool_threats
+                and (float(item.get("pool_bonus", 0.0) or 0.0) >= 8.0 or len(pool_threats) >= 2)
+            ):
+                tag = "Pool Protector Ban"
+                rationale = _pool_rationale()
             elif wr >= 52.3:
                 tag = "Top Win-Rate Ban"
                 rationale = (
@@ -885,13 +967,7 @@ class StatisticalFallbackProvider(LLMProvider):
                 rationale = f"{style_shields[0].rstrip('.')}."
             elif pool_threats:
                 tag = "Pool Protector Ban"
-                p_raw = pool_threats[0].split("(")[0].removeprefix("Counters your ").strip()
-                wr_match = re.search(r"\((\d+(?:\.\d+)?)%\s*WR\)", pool_threats[0])
-                rationale = (
-                    f"Checks your {p_raw} comfort pick ({wr_match.group(1)}% WR)."
-                    if wr_match
-                    else f"Checks your {p_raw} comfort pick."
-                )
+                rationale = _pool_rationale()
             else:
                 tag = "High-Threat Ban"
                 rationale = (
@@ -1207,6 +1283,8 @@ class StatisticalFallbackProvider(LLMProvider):
             personal_kda = float(rec.get("kda", 0.0) or 0.0) if rec else 0.0
             personal_role = str(rec.get("primary_role", "") or "").upper() if rec else ""
             recent_streak = str(rec.get("recent_streak", "") or "") if rec else ""
+            trend_delta = float(rec.get("trend_delta", 0.0) or 0.0) if rec else 0.0
+            recent_games_cnt = int(rec.get("recent_games", 0) or 0) if rec else 0
             mastery_pts = int(mast["mastery_points"]) if mast else 0
             mastery_level = int(mast.get("mastery_level", 0) or 0) if mast else 0
             last_play_time = int(mast.get("last_play_time", 0) or 0) if mast else 0
@@ -2107,7 +2185,17 @@ class StatisticalFallbackProvider(LLMProvider):
                 if is_counter_pick and weighted_counter_pts >= 2.0:
                     comp_bonus += 2.0
 
-            # 4. Personal Readiness (Empirical Bayes WR edge vs OP.GG baseline, recency decay, KDA/streak, complexity, draft-suitability gate)
+            # 4. Personal Readiness (Empirical Bayes WR edge vs OP.GG baseline, recency decay, KDA/streak/trajectory, complexity, draft-suitability gate)
+            _ps_wc = (
+                (player_playstyle.get("win_conditions") if isinstance(player_playstyle, dict) else None)
+                or {}
+            )
+            acct_streak_ctx = str(context.get("account_streak") or _ps_wc.get("account_streak") or "")
+            mom_delta_ctx = float(
+                context.get("momentum_delta")
+                if context.get("momentum_delta") is not None
+                else (_ps_wc.get("momentum_delta") or 0.0)
+            )
             readiness = StatisticalFallbackProvider.compute_personal_readiness(
                 mastery_pts=mastery_pts,
                 mastery_level=mastery_level,
@@ -2117,6 +2205,10 @@ class StatisticalFallbackProvider(LLMProvider):
                 personal_kda=personal_kda,
                 personal_role=personal_role,
                 recent_streak=recent_streak,
+                trend_delta=trend_delta,
+                recent_games=recent_games_cnt,
+                account_streak=acct_streak_ctx,
+                momentum_delta=mom_delta_ctx,
                 target_role=role,
                 meta_wr=meta_wr,
                 traits=traits,
@@ -2565,6 +2657,10 @@ class StatisticalFallbackProvider(LLMProvider):
         personal_kda: float = 0.0,
         personal_role: str = "",
         recent_streak: str = "",
+        trend_delta: float = 0.0,
+        recent_games: int = 0,
+        account_streak: str = "",
+        momentum_delta: float = 0.0,
         target_role: str = "MIDDLE",
         meta_wr: float = 50.0,
         traits: set[str] | frozenset[str] = frozenset(),
@@ -2593,6 +2689,9 @@ class StatisticalFallbackProvider(LLMProvider):
         meta_wr = StatisticalFallbackProvider._finite_float(meta_wr, 50.0)
         weighted_counter_pts = StatisticalFallbackProvider._finite_float(weighted_counter_pts, 0.0)
         comp_bonus = StatisticalFallbackProvider._finite_float(comp_bonus, 0.0)
+        trend_delta = max(-35.0, min(35.0, StatisticalFallbackProvider._finite_float(trend_delta, 0.0)))
+        momentum_delta = max(-30.0, min(30.0, StatisticalFallbackProvider._finite_float(momentum_delta, 0.0)))
+        eff_recent_games = recent_games if recent_games > 0 else personal_games
 
         # Normalize epoch-seconds timestamps (0 < ts < 1e11) to epoch milliseconds
         raw_lpt = StatisticalFallbackProvider._finite_float(last_play_time_ms, 0.0)
@@ -2650,7 +2749,7 @@ class StatisticalFallbackProvider(LLMProvider):
             raw_ev_delta = (posterior_wr - prior_wr) * trust * role_form_factor
             form_pts = max(-6.0, min(6.5, raw_ev_delta * 0.65))
 
-        # 3. KDA execution & recent streak momentum
+        # 3. KDA execution, recent streak momentum & trajectory
         momentum_pts = 0.0
         if personal_games >= 3 and personal_kda > 0.0:
             if personal_kda >= 3.5:
@@ -2679,6 +2778,12 @@ class StatisticalFallbackProvider(LLMProvider):
                     momentum_pts -= 0.7 * role_form_factor
                 elif s_len >= 2:
                     momentum_pts -= 0.25 * role_form_factor
+
+        if personal_games >= 5:
+            if trend_delta >= 12.0:
+                momentum_pts += 0.75 * role_form_factor
+            elif trend_delta <= -12.0:
+                momentum_pts -= 0.75 * role_form_factor
 
         # 4. Logarithmic mastery × champion complexity × recency
         if mastery_pts >= 10_000:
@@ -2713,10 +2818,6 @@ class StatisticalFallbackProvider(LLMProvider):
         )
 
         # 6. Combine and gate ONLY positive bonuses by draft suitability (never suppress negative warnings!)
-        raw_comfort = form_pts + momentum_pts + mastery_pts_bonus
-        if high_skill_novice:
-            raw_comfort -= 2.5
-
         if tag_set & {"WARN_4AP", "WARN_4AD"}:
             draft_suitability = 0.0
         elif (
@@ -2730,6 +2831,55 @@ class StatisticalFallbackProvider(LLMProvider):
             draft_suitability = 0.5
         else:
             draft_suitability = 1.0
+
+        # Account-level streak & momentum stabilization (cold tilt -> steady comfort; hot streak -> ride hot main)
+        acct_str = str(account_streak or "").strip().upper()
+        acct_win_streak = 0
+        acct_loss_streak = 0
+        if (
+            len(acct_str) >= 2
+            and acct_str[0] in {"W", "L"}
+            and acct_str[1:].isascii()
+            and acct_str[1:].isdigit()
+        ):
+            if acct_str[0] == "W":
+                acct_win_streak = int(acct_str[1:])
+            else:
+                acct_loss_streak = int(acct_str[1:])
+
+        acct_penalty = 0.0
+        if acct_loss_streak >= 3 or momentum_delta <= -15.0:
+            if (
+                role_match
+                and not is_cold_form
+                and not is_rusty
+                and draft_suitability >= 0.8
+                and (
+                    mastery_pts >= 25_000
+                    or (personal_games >= 4 and (personal_wr or 0.0) >= 50.0)
+                )
+            ):
+                momentum_pts += 0.8
+            elif (
+                "high_skill" in traits
+                and personal_games < 3
+                and mastery_pts < 15_000
+                and has_real_riot_profile
+            ):
+                acct_penalty = 0.8
+        elif acct_win_streak >= 3 or momentum_delta >= 15.0:
+            if (
+                role_match
+                and not is_cold_form
+                and eff_recent_games >= 3
+                and is_valid_streak
+                and streak_upper.startswith("W")
+            ):
+                momentum_pts += 0.5
+
+        raw_comfort = form_pts + momentum_pts + mastery_pts_bonus - acct_penalty
+        if high_skill_novice:
+            raw_comfort -= 2.5
 
         if raw_comfort > 0.0:
             comfort_score = min(8.5, raw_comfort * draft_suitability)
@@ -2767,6 +2917,10 @@ class StatisticalFallbackProvider(LLMProvider):
             my_parts.append(f"{personal_games}g/{round(personal_wr)}%")
         if is_valid_streak and int(streak_upper[1:]) >= 2 and personal_games >= 3:
             my_parts.append(streak_upper)
+        if personal_games >= 5 and trend_delta >= 15.0:
+            my_parts.append("up")
+        elif personal_games >= 5 and trend_delta <= -15.0:
+            my_parts.append("dn")
         if is_cold_form:
             my_parts.append("cold")
         elif is_rusty:
@@ -3290,6 +3444,8 @@ class StatisticalFallbackProvider(LLMProvider):
             personal_games = int(rec["games"]) if rec else 0
             personal_kda = float(rec.get("kda", 0.0) or 0.0) if rec else 0.0
             recent_streak = str(rec.get("recent_streak", "") or "") if rec else ""
+            trend_delta_aram = float(rec.get("trend_delta", 0.0) or 0.0) if rec else 0.0
+            recent_games_aram = int(rec.get("recent_games", 0) or 0) if rec else 0
             mastery_pts = int(mast["mastery_points"]) if mast else 0
             mastery_level = int(mast.get("mastery_level", 0) or 0) if mast else 0
             last_play_time = int(mast.get("last_play_time", 0) or 0) if mast else 0
@@ -3427,6 +3583,8 @@ class StatisticalFallbackProvider(LLMProvider):
                 personal_wr=personal_wr,
                 personal_kda=personal_kda,
                 recent_streak=recent_streak,
+                trend_delta=trend_delta_aram,
+                recent_games=recent_games_aram,
                 target_role="ARAM",
                 meta_wr=meta_wr,
                 traits=traits,

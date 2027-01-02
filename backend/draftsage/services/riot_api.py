@@ -99,6 +99,10 @@ class RecentChampionPerf(BaseModel):
     avg_cs_per_min: float
     primary_role: str
     recent_streak: str = ""  # e.g. "W3" or "L2"
+    recent_games: int = 0
+    recent_win_rate: float | None = None
+    last_played_ms: int = 0
+    trend_delta: float = 0.0
 
 
 class PlayerProfile(BaseModel):
@@ -111,6 +115,9 @@ class PlayerProfile(BaseModel):
     primary_role: str = "MIDDLE"
     total_recent_games: int = 0
     recent_win_rate: float = 0.0
+    account_streak: str = ""
+    recent_10_win_rate: float | None = None
+    momentum_delta: float = 0.0
     masteries: list[ChampionMasterySummary] = Field(default_factory=list)
     recent_champions: list[RecentChampionPerf] = Field(default_factory=list)
     comfort_pool: list[str] = Field(default_factory=list)
@@ -118,6 +125,44 @@ class PlayerProfile(BaseModel):
     auto_detected: bool = False
     data_source: str = "riot_api"  # "riot_api" | "riot_api_cached" | "opgg_profile" | "opgg_profile_cached" | "demo_profile"
     synced_at: float = 0.0
+
+
+def _compute_sr_account_momentum(matches: list[dict[str, Any]]) -> tuple[str, float | None, float]:
+    """Compute SR-only (account_streak, recent_10_win_rate, momentum_delta) from stored matches."""
+    sr_rows = [
+        m
+        for m in (matches or [])
+        if isinstance(m, dict)
+        and _safe_int(m.get("queue_id"), -1) not in EXCLUDED_QUEUE_IDS
+        and _safe_int(m.get("queue_id"), -1) in _SR_QUEUES
+        and _safe_int(m.get("game_duration_s"), 0) >= 300
+    ]
+    if not sr_rows:
+        return ("", None, 0.0)
+    sr_rows.sort(key=lambda x: _safe_int(x.get("game_creation_ms"), 0), reverse=True)
+
+    first_res = bool(sr_rows[0].get("win", False))
+    streak_len = 0
+    for m in sr_rows:
+        if bool(m.get("win", False)) == first_res:
+            streak_len += 1
+        else:
+            break
+    account_streak = f"{'W' if first_res else 'L'}{streak_len}" if streak_len >= 2 else ""
+
+    recent_10_wr: float | None = None
+    momentum_delta = 0.0
+    if len(sr_rows) >= 5:
+        last10 = sr_rows[:10]
+        last10_wr = (sum(1 for m in last10 if bool(m.get("win", False))) / len(last10)) * 100.0
+        recent_10_wr = round(last10_wr, 1)
+        if len(sr_rows) >= 12:
+            older = sr_rows[10:40]
+            if len(older) >= 4:
+                older_wr = (sum(1 for m in older if bool(m.get("win", False))) / len(older)) * 100.0
+                momentum_delta = round(max(-30.0, min(30.0, last10_wr - older_wr)), 1)
+
+    return (account_streak, recent_10_wr, momentum_delta)
 
 
 class RiotApiError(RuntimeError):
@@ -273,10 +318,25 @@ class RiotApiClient:
     ) -> tuple[list[RecentChampionPerf], str, int, float]:
         """Aggregate RecentChampionPerf, inferred primary SR role, total games, and WR from stored matches."""
         champ_sr_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        champ_sr_full_buckets: dict[int, list[tuple[int, bool]]] = defaultdict(list)
         champ_all_buckets: dict[int, list[dict[str, Any]]] = defaultdict(list)
         role_counts: dict[str, int] = defaultdict(int)
         total_games = 0
         total_wins = 0
+
+        # Gather full stored SR history per champion for trajectory (trend_delta)
+        for m in matches:
+            if not isinstance(m, dict):
+                continue
+            cid_f = _safe_int(m.get("champion_id"), 0)
+            qid_f = _safe_int(m.get("queue_id"), 0)
+            if cid_f <= 0 or qid_f in EXCLUDED_QUEUE_IDS or qid_f not in _SR_QUEUES:
+                continue
+            if _safe_int(m.get("game_duration_s"), 0) < 300:
+                continue
+            champ_sr_full_buckets[cid_f].append(
+                (_safe_int(m.get("game_creation_ms"), 0), bool(m.get("win", False)))
+            )
 
         for m in matches[:window]:
             if not isinstance(m, dict):
@@ -317,6 +377,7 @@ class RiotApiClient:
                 "assists": _safe_int(stats.get("assists"), 0),
                 "cs_per_min": float(cs_pm or 0.0),
                 "role": role,
+                "game_creation_ms": _safe_int(m.get("game_creation_ms"), 0),
             }
             champ_all_buckets[cid].append(entry)
             if not is_aram_queue:
@@ -332,6 +393,7 @@ class RiotApiClient:
             info = self.ddragon.get_by_id(cid)
             n = len(games)
             wins = sum(1 for g in games if g["win"])
+            wr_pct = round((wins / n) * 100.0, 1)
             avg_k = sum(g["kills"] for g in games) / n
             avg_d = sum(g["deaths"] for g in games) / n
             avg_a = sum(g["assists"] for g in games) / n
@@ -345,6 +407,20 @@ class RiotApiClient:
                 else:
                     break
             streak_label = f"{'W' if first_res else 'L'}{streak_len}"
+            last_ms = max((g["game_creation_ms"] for g in games), default=0)
+
+            trend_delta = 0.0
+            full_sr = champ_sr_full_buckets.get(cid) or []
+            if sr_games and len(full_sr) >= 8:
+                full_sr_sorted = sorted(full_sr, key=lambda x: x[0], reverse=True)
+                k = min(5, len(full_sr_sorted) // 2)
+                new_slice = full_sr_sorted[:k]
+                old_slice = full_sr_sorted[k:]
+                if new_slice and old_slice:
+                    new_wr = (sum(1 for _, w in new_slice if w) / len(new_slice)) * 100.0
+                    old_wr = (sum(1 for _, w in old_slice if w) / len(old_slice)) * 100.0
+                    trend_delta = round(max(-35.0, min(35.0, new_wr - old_wr)), 1)
+
             if sr_games:
                 top_role = max(
                     {g["role"] for g in sr_games},
@@ -361,7 +437,7 @@ class RiotApiClient:
                     games=n,
                     wins=wins,
                     losses=n - wins,
-                    win_rate=round((wins / n) * 100.0, 1),
+                    win_rate=wr_pct,
                     avg_kills=round(avg_k, 1),
                     avg_deaths=round(avg_d, 1),
                     avg_assists=round(avg_a, 1),
@@ -369,10 +445,17 @@ class RiotApiClient:
                     avg_cs_per_min=round(avg_cs, 1),
                     primary_role=top_role,
                     recent_streak=streak_label,
+                    recent_games=n,
+                    recent_win_rate=wr_pct,
+                    last_played_ms=last_ms,
+                    trend_delta=trend_delta,
                 )
             )
 
-        recent_champions.sort(key=lambda c: (c.games, c.win_rate), reverse=True)
+        recent_champions.sort(
+            key=lambda c: (c.recent_games > 0, c.recent_games, c.games, c.win_rate),
+            reverse=True,
+        )
         inferred_role = (
             max(role_counts.items(), key=lambda kv: kv[1])[0]
             if role_counts
@@ -616,7 +699,7 @@ class RiotApiClient:
                     by_cid: dict[int, RecentChampionPerf] = {
                         rc.champion_id: rc for rc in recent_champions
                     }
-                    # 1. Merge ranked season_stats (higher sample count wins; ranked SR beats ARAM-only match role)
+                    # 1. Merge ranked season_stats (higher sample count wins; preserve recent-window stats & trend!)
                     if season_stats_ranked:
                         for row in season_stats:
                             parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=False)
@@ -635,14 +718,35 @@ class RiotApiClient:
                                     if has_explicit_sr_role
                                     else existing.primary_role
                                 )
+                                trend_d = existing.trend_delta
+                                if (
+                                    trend_d == 0.0
+                                    and existing.recent_games >= 3
+                                    and existing.recent_win_rate is not None
+                                    and sr_entry.games >= existing.recent_games + 4
+                                ):
+                                    older_games = sr_entry.games - existing.games
+                                    older_wins = sr_entry.wins - existing.wins
+                                    if older_games >= 4 and 0 <= older_wins <= older_games:
+                                        baseline_wr = (older_wins / older_games) * 100.0
+                                    else:
+                                        baseline_wr = sr_entry.win_rate
+                                    trend_d = round(
+                                        max(-35.0, min(35.0, existing.recent_win_rate - baseline_wr)),
+                                        1,
+                                    )
                                 by_cid[cid] = sr_entry.model_copy(
                                     update={
                                         "primary_role": kept_role,
                                         "recent_streak": existing.recent_streak or sr_entry.recent_streak,
+                                        "recent_games": existing.recent_games,
+                                        "recent_win_rate": existing.recent_win_rate,
+                                        "last_played_ms": existing.last_played_ms,
+                                        "trend_delta": trend_d,
                                     }
                                 )
 
-                    # 2. Merge recent_champion_stats (preserving SR role & higher sample count)
+                    # 2. Merge recent_champion_stats (preserving SR role, recent-window fields & higher sample count)
                     for row in recent_champ_stats:
                         parsed = self._parse_opgg_champ_stat_row(row, preferred_role, force_aram=False)
                         if parsed is None:
@@ -659,10 +763,31 @@ class RiotApiClient:
                                     if has_explicit_sr_role
                                     else existing.primary_role
                                 )
+                                trend_d = existing.trend_delta
+                                if (
+                                    trend_d == 0.0
+                                    and existing.recent_games >= 3
+                                    and existing.recent_win_rate is not None
+                                    and rec_entry.games >= existing.recent_games + 4
+                                ):
+                                    older_games = rec_entry.games - existing.games
+                                    older_wins = rec_entry.wins - existing.wins
+                                    if older_games >= 4 and 0 <= older_wins <= older_games:
+                                        baseline_wr = (older_wins / older_games) * 100.0
+                                    else:
+                                        baseline_wr = rec_entry.win_rate
+                                    trend_d = round(
+                                        max(-35.0, min(35.0, existing.recent_win_rate - baseline_wr)),
+                                        1,
+                                    )
                                 by_cid[cid] = rec_entry.model_copy(
                                     update={
                                         "primary_role": kept_role,
                                         "recent_streak": existing.recent_streak or rec_entry.recent_streak,
+                                        "recent_games": existing.recent_games,
+                                        "recent_win_rate": existing.recent_win_rate,
+                                        "last_played_ms": existing.last_played_ms,
+                                        "trend_delta": trend_d,
                                     }
                                 )
                         elif rec_entry.primary_role in _SR_ROLES or rec_entry.games > existing.games:
@@ -691,12 +816,17 @@ class RiotApiClient:
                             by_cid[cid] = aram_entry
                         elif existing.primary_role == "ARAM" and aram_entry.games > existing.games:
                             by_cid[cid] = aram_entry.model_copy(
-                                update={"recent_streak": existing.recent_streak or aram_entry.recent_streak}
+                                update={
+                                    "recent_streak": existing.recent_streak or aram_entry.recent_streak,
+                                    "recent_games": existing.recent_games,
+                                    "recent_win_rate": existing.recent_win_rate,
+                                    "last_played_ms": existing.last_played_ms,
+                                }
                             )
 
                     recent_champions = sorted(
                         by_cid.values(),
-                        key=lambda c: (c.games, c.win_rate),
+                        key=lambda c: (c.recent_games > 0, c.recent_games, c.games, c.win_rate),
                         reverse=True,
                     )
 
@@ -718,6 +848,9 @@ class RiotApiClient:
                             if cname and cname not in comfort_pool:
                                 comfort_pool.append(cname)
 
+                    account_streak, recent_10_wr, momentum_delta = _compute_sr_account_momentum(
+                        stored_matches
+                    )
                     playstyle = compute_playstyle_profile(
                         stored_matches=stored_matches,
                         season_stats=season_stats if season_stats_ranked else None,
@@ -741,6 +874,9 @@ class RiotApiClient:
                         primary_role=inferred_role,
                         total_recent_games=total_games,
                         recent_win_rate=recent_wr,
+                        account_streak=account_streak,
+                        recent_10_win_rate=recent_10_wr,
+                        momentum_delta=momentum_delta,
                         masteries=[],
                         recent_champions=recent_champions,
                         comfort_pool=comfort_pool[:12],
@@ -949,6 +1085,7 @@ class RiotApiClient:
             except Exception:
                 season_stats = None
 
+        account_streak, recent_10_wr, momentum_delta = _compute_sr_account_momentum(stored_matches)
         playstyle = compute_playstyle_profile(
             stored_matches=stored_matches,
             season_stats=season_stats,
@@ -972,6 +1109,9 @@ class RiotApiClient:
             primary_role=inferred_role,
             total_recent_games=total_games,
             recent_win_rate=recent_wr,
+            account_streak=account_streak,
+            recent_10_win_rate=recent_10_wr,
+            momentum_delta=momentum_delta,
             masteries=masteries,
             recent_champions=recent_champions,
             comfort_pool=comfort_pool[:12],

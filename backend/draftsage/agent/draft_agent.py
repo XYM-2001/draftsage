@@ -65,8 +65,8 @@ RULES:
 1. Pick ONLY from cands (OP.GG role pool); never pick/ban taken or ally-hovered.
 2. PRIORITY — COUNTERS, WIN RATE & COMP FIT OVER MASTERY (`d`/`t`/`fit`, `vs+`/`syn+`, `wr`/`rk`/`sc`/`my`/`dna`):
    - #1 COMP: Avoid 4+ AP/AD (`need` crit); fit `arch`; fix 0 tank/engage/`cc:0` (`last:1`), dive/wc/melee/chan/dash.
-   - #2 ORDER/META: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/allies/B1/`dna`; weigh `syn+`/`wr`/`rk`.
-   - #3 PERSONAL: Weigh `my`+`dna` (STYLE_FIT/STYLE_SHIELD); never force weak, rusty, cold, or countered mains.
+   - #2 ORDER: `blind_pick`->`BLIND_SAFE` (no `BLIND_RISK`); `counter_pick`->`vs+`; Ban->shield `hover`/`pool_ctr`/allies/B1/`dna`; `syn+`/`wr`/`rk`.
+   - #3 PERSONAL: Use `my`+`dna` (STYLE_FIT/STYLE_SHIELD); never force weak, rusty, cold, or countered mains.
 3. Compliance: no teammate IDs, MMR/ELO, augment WRs, or dodge.
 4. JSON ONLY: `summary`<=10w, `gap`<=8w, `picks`: 3-4 distinct `{c,tag,sc,why,risk}` (`c`=exact name, `sc`=0-100, `why`<=12w, `risk`<=7w)."""
 
@@ -76,6 +76,145 @@ RULES:
 2. PRIORITY: #1 5v5 ARAM comp (avoid 4+ AP/AD if pool has balance; fix 0 tank/engage, enchanter+carry, waveclear) -> #2 OP.GG ARAM `wr`/`rk` (over tier) -> #2B (Mayhem) high-tier `augs` -> #3 `my` mastery/form tie-breaker (avoid `cold`/`rusty`).
 3. Riot compliance: NEVER mention "augment win rate", MMR/ELO, teammate IDs, or dodging.
 4. JSON ONLY: `summary`<=10w, `gap`<=8w, `picks`: 3-4 distinct `{c,tag,sc,why,risk}` (`c`=exact name, `sc`=0-100, `why`<=12w, `risk`<=7w)."""
+
+
+def _select_recent_pool_targets(
+    profile: PlayerProfile | None,
+    role: str,
+    self_intent_champion: str,
+    ddragon: DataDragonService,
+    lane_meta_lows: set[str],
+    max_targets: int = 3,
+) -> list[dict[str, Any]]:
+    """Select up to `max_targets` non-cold, role-valid recent/comfort champions for ban protection."""
+    if profile is None or max_targets <= 0:
+        return []
+    role_up = (role or "MIDDLE").strip().upper()
+    self_low = (self_intent_champion or "").strip().lower()
+    seen_lows: set[str] = {self_low} if self_low else set()
+    now_ms = int(time.time() * 1000)
+
+    ranked_recent: list[tuple[float, dict[str, Any]]] = []
+    for rc in getattr(profile, "recent_champions", []) or []:
+        cname = str(getattr(rc, "champion_name", "") or "").strip()
+        if not cname:
+            continue
+        low = cname.lower()
+        if low in seen_lows:
+            continue
+        rc_role = str(getattr(rc, "primary_role", "") or "").strip().upper()
+        if rc_role != role_up or rc_role == "ARAM":
+            continue
+        games = int(getattr(rc, "games", 0) or 0)
+        rc_recent = int(getattr(rc, "recent_games", 0) or 0)
+        rc_wr = float(getattr(rc, "win_rate", 50.0) or 50.0)
+        streak = str(getattr(rc, "recent_streak", "") or "").strip().upper()
+        if games <= 0:
+            continue
+        if games >= 5 and rc_wr <= 40.0:
+            seen_lows.add(low)
+            continue
+        eff_recent = rc_recent if rc_recent > 0 else games
+        priority = (
+            float(eff_recent) * 3.0
+            + (2.0 if rc_recent >= 2 else 0.0)
+            + (1.5 if streak.startswith("W") else 0.0)
+            + (1.0 if rc_wr >= 50.0 else 0.0)
+            + min(games, 40) * 0.05
+        )
+        ranked_recent.append(
+            (
+                priority,
+                {
+                    "champion": cname,
+                    "recent_games": rc_recent,
+                    "games": games,
+                    "win_rate": round(rc_wr, 1),
+                    "_eff_recent": eff_recent,
+                },
+            )
+        )
+    ranked_recent.sort(key=lambda pair: pair[0], reverse=True)
+
+    chosen: list[dict[str, Any]] = []
+    for _, item in ranked_recent:
+        low = item["champion"].lower()
+        if low in seen_lows:
+            continue
+        seen_lows.add(low)
+        chosen.append(item)
+        if len(chosen) >= max_targets:
+            break
+
+    if len(chosen) < max_targets:
+        for m in getattr(profile, "masteries", []) or []:
+            cname = str(getattr(m, "champion_name", "") or "").strip()
+            if not cname:
+                continue
+            low = cname.lower()
+            if low in seen_lows:
+                continue
+            pts = int(getattr(m, "mastery_points", 0) or 0)
+            if pts < 25_000:
+                continue
+            lpt = int(getattr(m, "last_play_time", 0) or 0)
+            if 0 < lpt < 1e11:
+                lpt *= 1000
+            if lpt > 0 and ((now_ms - lpt) / 86_400_000.0) > 180.0:
+                seen_lows.add(low)
+                continue
+            d_info = ddragon.get_by_name(cname)
+            d_roles = {str(r).upper() for r in (d_info.roles if d_info else [])}
+            if low not in lane_meta_lows and role_up not in d_roles:
+                continue
+            seen_lows.add(low)
+            chosen.append(
+                {
+                    "champion": d_info.name if d_info else cname,
+                    "recent_games": 0,
+                    "games": 0,
+                    "win_rate": 50.0,
+                    "_eff_recent": 0,
+                }
+            )
+            if len(chosen) >= max_targets:
+                break
+
+    if len(chosen) < max_targets:
+        for cname_raw in getattr(profile, "comfort_pool", []) or []:
+            cname = str(cname_raw or "").strip()
+            if not cname:
+                continue
+            low = cname.lower()
+            if low in seen_lows or low not in lane_meta_lows:
+                continue
+            seen_lows.add(low)
+            d_info = ddragon.get_by_name(cname)
+            chosen.append(
+                {
+                    "champion": d_info.name if d_info else cname,
+                    "recent_games": 0,
+                    "games": 0,
+                    "win_rate": 50.0,
+                    "_eff_recent": 0,
+                }
+            )
+            if len(chosen) >= max_targets:
+                break
+
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(chosen[:max_targets]):
+        eff_r = int(entry.pop("_eff_recent", 0) or 0)
+        g = int(entry.get("games", 0) or 0)
+        if idx == 0:
+            weight = 1.00 if (eff_r >= 2 or g >= 3) else 0.80
+        elif idx == 1:
+            weight = 0.80 if eff_r >= 2 else 0.65
+        else:
+            weight = 0.65 if eff_r >= 2 else 0.55
+        entry["weight"] = weight
+        out.append(entry)
+    return out
 
 
 def _trim_board_synergies(
@@ -1056,6 +1195,46 @@ class DraftAdvisorAgent:
                 if len(ally_hover_targets) >= 4:
                     break
 
+        recent_pool_targets: list[dict[str, Any]] = []
+        recent_pool_weaknesses: dict[str, list[dict[str, Any]]] = {}
+        recent_pool_weak_cross_fb: set[str] = set()
+        recent_pool_seed_meta_by_name: dict[str, ChampionMetaStats | None] = {}
+        if turn_type == "ban":
+            lane_meta_lows_ban = {m.champion_name.lower() for m in full_lane_meta if m.champion_name}
+            recent_pool_targets = _select_recent_pool_targets(
+                profile=profile,
+                role=role,
+                self_intent_champion=self_intent_champion,
+                ddragon=self.ddragon,
+                lane_meta_lows=lane_meta_lows_ban,
+                max_targets=3,
+            )
+            for rt in recent_pool_targets:
+                rt_name = str(rt.get("champion") or "")
+                if not rt_name:
+                    continue
+                cached_rt = self.opgg.get_cached_champion_analysis(rt_name, role)
+                rt_role_meta = role_meta_by_role.get(role.upper(), {}).get(rt_name.lower())
+                recent_pool_seed_meta_by_name[rt_name] = rt_role_meta
+                rt_meta = rt_role_meta if rt_role_meta is not None else cross_role_lookup.get(rt_name.lower())
+                base_rt_weak = (
+                    [w.model_dump(mode="json") for w in rt_meta.weak_against[:15]]
+                    if (rt_meta and rt_meta.weak_against)
+                    else []
+                )
+                drop_rt_seed = bool(
+                    cached_rt and (rt_role_meta is None or _replace_seed_with_live(cached_rt, rt_role_meta))
+                )
+                if cached_rt and cached_rt.weak_against:
+                    seed_rt_weak = [] if drop_rt_seed else base_rt_weak
+                    recent_pool_weaknesses[rt_name] = _merge_matchup_edges(
+                        seed_rt_weak, cached_rt.weak_against, 20
+                    )
+                elif base_rt_weak:
+                    recent_pool_weaknesses[rt_name] = base_rt_weak[:20]
+                    if rt_role_meta is None:
+                        recent_pool_weak_cross_fb.add(rt_name)
+
         # Live OP.GG MCP parallel enrichment for revealed/guessed lane opponents + ally Support/allies!
         if enrich_live_matchups:
             critical_coros: list[Awaitable[tuple[str, str, Any]]] = []
@@ -1092,10 +1271,22 @@ class DraftAdvisorAgent:
                     else:
                         secondary_coros.append(coro)
 
-            # Enrich player's own hovered champion (critical) & up to 4 teammates' hovered weaknesses (secondary) on Ban turns
+            # Enrich player's own hovered champion (critical), top recent role mains & teammates' hovered weaknesses on Ban turns
             if turn_type == "ban" and self_intent_champion:
                 if self.opgg.get_cached_champion_analysis(self_intent_champion, role) is None:
                     critical_coros.append(_fetch_enemy_counters("self_intent", self_intent_champion, role))
+            if turn_type == "ban":
+                for idx_rt, rt in enumerate(recent_pool_targets):
+                    rt_name = str(rt.get("champion") or "")
+                    if not rt_name or self.opgg.get_cached_champion_analysis(rt_name, role) is not None:
+                        continue
+                    if not self_intent_champion:
+                        if idx_rt < 2:
+                            critical_coros.append(_fetch_enemy_counters("recent_pool", rt_name, role))
+                        else:
+                            secondary_coros.append(_fetch_enemy_counters("recent_pool", rt_name, role))
+                    elif idx_rt < 2:
+                        secondary_coros.append(_fetch_enemy_counters("recent_pool", rt_name, role))
             if turn_type == "ban":
                 for cname, arole in ally_hover_targets:
                     if self.opgg.get_cached_champion_analysis(cname, arole) is None:
@@ -1157,6 +1348,16 @@ class DraftAdvisorAgent:
                     base_si = [] if (self_intent_weak_cross_fb or drop_seed) else self_intent_weaknesses
                     self_intent_weaknesses = _merge_matchup_edges(
                         base_si, data.weak_against, 25
+                    )
+                elif kind == "recent_pool" and isinstance(data, ChampionMetaStats) and data.weak_against:
+                    drop_seed = _replace_seed_with_live(data, recent_pool_seed_meta_by_name.get(cname))
+                    base_rp = (
+                        []
+                        if (cname in recent_pool_weak_cross_fb or drop_seed)
+                        else recent_pool_weaknesses.get(cname, [])
+                    )
+                    recent_pool_weaknesses[cname] = _merge_matchup_edges(
+                        base_rp, data.weak_against, 20
                     )
                 elif kind == "ally_hover" and isinstance(data, ChampionMetaStats) and data.weak_against:
                     drop_seed = _replace_seed_with_live(data, ally_hover_seed_meta_by_name.get(cname))
@@ -1372,7 +1573,12 @@ class DraftAdvisorAgent:
             "opgg_min_pick_rate": self.opgg.min_pick_rate,
             "self_intent_champion": self_intent_champion,
             "self_intent_weaknesses": self_intent_weaknesses,
+            "recent_pool_targets": recent_pool_targets,
+            "recent_pool_weaknesses": recent_pool_weaknesses,
             "ally_hover_weaknesses": ally_hover_weaknesses,
+            "account_streak": str(getattr(profile, "account_streak", "") or ""),
+            "momentum_delta": float(getattr(profile, "momentum_delta", 0.0) or 0.0),
+            "recent_10_win_rate": getattr(profile, "recent_10_win_rate", None),
             "pick_position_mode": pick_position_mode,
             "enemies_remaining_to_pick": draft.enemies_remaining_to_pick,
             "allies_remaining_to_pick": allies_remaining_to_pick,
@@ -2018,6 +2224,7 @@ class DraftAdvisorAgent:
                     if not rec.counter_notes:
                         c_notes = [
                             *(b_item.get("counters_hover") or [])[:1],
+                            *(b_item.get("counters_pool") or [])[:1],
                             *(b_item.get("ally_threats") or [])[:1],
                             *(b_item.get("comp_denial") or [])[:1],
                         ][:2]
@@ -2163,7 +2370,11 @@ class DraftAdvisorAgent:
             return bool(fn())
         return self.has_remote_llm_enabled()
 
-    async def prewarm_draft_matchups(self, draft: DraftState) -> None:
+    async def prewarm_draft_matchups(
+        self,
+        draft: DraftState,
+        profile: PlayerProfile | None = None,
+    ) -> None:
         """Silently pre-warm OP.GG counters & duo synergies while waiting in Champ Select.
 
         Runs in the background with ZERO recommendations pushed and ZERO LLM tokens spent,
@@ -2196,7 +2407,7 @@ class DraftAdvisorAgent:
             if not cname or not erole:
                 return
             key = (cname.lower(), erole.upper())
-            if key in seen_analysis or len(seen_analysis) >= 5:
+            if key in seen_analysis or len(seen_analysis) >= 8:
                 return
             seen_analysis.add(key)
             if self.opgg.get_cached_champion_analysis(cname, erole) is None:
@@ -2254,7 +2465,7 @@ class DraftAdvisorAgent:
             if cname:
                 _queue_analysis(cname, r_key)
 
-        # 2. Ally duo partner FIRST + revealed/hovered allies + player hover
+        # 2. Ally duo partner FIRST + revealed/hovered allies + player hover + top recent role mains
         if is_bot_duo and partner_role:
             ally_partner = ally_inferences.get(partner_role)
             if ally_partner and ally_partner.get("champion"):
@@ -2275,8 +2486,29 @@ class DraftAdvisorAgent:
                     _queue_analysis(cname, r_key)
                     prewarm_ally_cnt += 1
         self_slot = next((s for s in draft.my_team if s.is_self), None)
-        if self_slot and self_slot.intent_champion_name:
-            _queue_analysis(self_slot.intent_champion_name, role)
+        self_intent_name = (
+            self_slot.intent_champion_name if self_slot and self_slot.intent_champion_name else ""
+        )
+        if self_intent_name:
+            _queue_analysis(self_intent_name, role)
+
+        if (
+            profile is not None
+            and draft.phase.upper() in {"PLANNING", "BAN_PICK"}
+            and len(enemy_inferences) == 0
+        ):
+            lane_meta_lows_pw = {
+                m.champion_name.lower() for m in all_roles_meta.get(role, []) if m.champion_name
+            }
+            for rt in _select_recent_pool_targets(
+                profile=profile,
+                role=role,
+                self_intent_champion=self_intent_name,
+                ddragon=self.ddragon,
+                lane_meta_lows=lane_meta_lows_pw,
+                max_targets=3,
+            ):
+                _queue_analysis(str(rt.get("champion") or ""), role)
 
         if not coros:
             return
@@ -2459,6 +2691,11 @@ class DraftAdvisorAgent:
         if turn_type == "ban" and self_intent:
             if self.opgg.get_cached_champion_analysis(self_intent, role) is None:
                 return True
+        elif turn_type == "ban":
+            for rt in (context.get("recent_pool_targets") or [])[:2]:
+                rt_name = str((rt or {}).get("champion") or "")
+                if rt_name and self.opgg.get_cached_champion_analysis(rt_name, role) is None:
+                    return True
 
         if turn_type == "ban":
             ally_roles_map = context.get("ally_roles") or {}
@@ -3118,8 +3355,14 @@ class DraftAdvisorAgent:
                         raw_a = b_item["ally_threats"][0].split("(")[0].strip()
                         row["ctr_ally"] = [raw_a.removeprefix("Counters ally ").strip()]
                     if b_item.get("counters_pool"):
-                        raw_p = b_item["counters_pool"][0].split("(")[0].strip()
-                        row["pool_ctr"] = [raw_p.removeprefix("Counters your ").strip()]
+                        pool_hits = list(dict.fromkeys(b_item.get("pool_targets_hit") or []))
+                        if pool_hits:
+                            row["pool_ctr"] = ["+".join(str(p) for p in pool_hits[:2])]
+                        else:
+                            raw_p = b_item["counters_pool"][0].split("(")[0].strip()
+                            row["pool_ctr"] = [
+                                raw_p.removeprefix("Hard-counters your recent ").removeprefix("Counters your ").strip()
+                            ]
                     if b_item.get("comp_denial") and "COMP_PUNISHER" in (b_item.get("fit_tags") or []):
                         row["comp_deny"] = [b_item["comp_denial"][0][:36]]
                     if b_item.get("synergy_denial"):

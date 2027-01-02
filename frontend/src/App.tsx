@@ -1871,6 +1871,7 @@ export default function App() {
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           <span className="meta-pill">
             {profile.recent_win_rate}% WR ({profile.total_recent_games}g)
+            {profile.account_streak ? ` · ${profile.account_streak}` : ""}
           </span>
           {profile.playstyle?.archetype && (
             <span className="meta-pill" title={`Source: ${profile.data_source}`}>
@@ -1897,13 +1898,17 @@ export default function App() {
         <div className="pool-chips">
           {profile.recent_champions.slice(0, 6).map((c) => {
             const m = profile.masteries.find((x) => x.champion_id === c.champion_id);
+            const recentTip =
+              c.recent_games && c.recent_games < c.games
+                ? ` · Last 30: ${c.recent_games}g (${c.recent_win_rate ?? c.win_rate}%) vs Season: ${c.games}g (${c.win_rate}%)`
+                : "";
             return (
               <button
                 key={c.champion_id}
                 type="button"
                 className="pool-chip pool-chip--interactive"
                 onClick={() => copyChampionName(c.champion_name)}
-                title={`Click to copy ${c.champion_name}`}
+                title={`Click to copy ${c.champion_name}${recentTip}`}
               >
                 <ChampionPortrait name={c.champion_name} iconUrl={c.icon_url} size="sm" />
                 <div className="pool-chip-text">

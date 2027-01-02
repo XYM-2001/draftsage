@@ -336,6 +336,10 @@ export interface RecentChampionPerf {
   avg_cs_per_min: number;
   primary_role: string;
   recent_streak: string;
+  recent_games?: number;
+  recent_win_rate?: number | null;
+  last_played_ms?: number;
+  trend_delta?: number;
 }
 
 export interface PlaystyleAxes {
@@ -354,6 +358,26 @@ export interface GameLengthBucket {
   avg_dpm: number;
 }
 
+export interface WinConditionProfile {
+  win_games: number;
+  loss_games: number;
+  lane_win_method: string;
+  win_lane_avg: number;
+  loss_lane_avg: number;
+  win_tf_avg: number;
+  loss_tf_avg: number;
+  win_surv_avg: number;
+  loss_surv_avg: number;
+  ahead_lane_games: number;
+  ahead_lane_win_rate: number | null;
+  behind_lane_games: number;
+  behind_lane_win_rate: number | null;
+  account_streak: string;
+  recent_10_win_rate: number | null;
+  momentum_delta: number;
+  primary_win_path: string;
+}
+
 export interface PlayerPlaystyleProfile {
   archetype: string;
   summary: string;
@@ -363,6 +387,7 @@ export interface PlayerPlaystyleProfile {
   by_role: Record<string, PlaystyleAxes>;
   by_role_games: Record<string, number>;
   duration_curve: Record<string, GameLengthBucket>;
+  win_conditions?: WinConditionProfile;
   highlights: string[];
   preferred_traits: string[];
   ban_vulnerabilities: string[];
@@ -382,6 +407,9 @@ export interface PlayerProfile {
   primary_role: string;
   total_recent_games: number;
   recent_win_rate: number;
+  account_streak?: string;
+  recent_10_win_rate?: number | null;
+  momentum_delta?: number;
   masteries: ChampionMasterySummary[];
   recent_champions: RecentChampionPerf[];
   comfort_pool: string[];
