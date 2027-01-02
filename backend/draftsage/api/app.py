@@ -45,11 +45,13 @@ from draftsage.config import (
 from draftsage.llm.router import LLMRouter
 from draftsage.llm.schemas import DraftRecommendationResponse, FailoverEvent
 from draftsage.services.cache import SqliteCache
+from draftsage.services.comp_scorer import score_team_comps, should_score_comp
 from draftsage.services.ddragon import DataDragonService
 from draftsage.services.draft_simulator import DraftSimulator
 from draftsage.services.lcu_watcher import (
     BanEntry,
     BenchChampion,
+    CompScorecard,
     DraftState,
     LcuWatcher,
     _compute_auto_push_turn_key,
@@ -293,6 +295,7 @@ class AppStateContainer:
         self.last_locked_mode: str = ""
         self.last_locked_queue_id: int = 0
         self.last_locked_queue_name: str = ""
+        self._comp_score_cache: tuple[str, CompScorecard] | None = None
         self.latest_recommendation: DraftRecommendationResponse | None = None
         self._recommend_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
@@ -1696,6 +1699,41 @@ class AppStateContainer:
     async def _handle_failover(self, event: FailoverEvent) -> None:
         await self.ws_manager.broadcast_model("provider_failover", event)
 
+    async def _attach_comp_scorecard(
+        self,
+        draft: DraftState,
+        fetch_live_matchups: bool = True,
+    ) -> None:
+        """Compute and cache post-ban/pick team comp scorecard when ready."""
+        if not should_score_comp(draft):
+            draft.comp_scorecard = None
+            return
+        profile = self.current_profile
+        key = (
+            f"{draft.draft_fingerprint}|"
+            f"{profile.riot_id if profile else ''}|"
+            f"{profile.data_source if profile else ''}|"
+            f"{profile.synced_at if profile else 0.0}|"
+            f"{self.opgg.tier}"
+        )
+        cached = self._comp_score_cache
+        if cached is not None and cached[0] == key:
+            draft.comp_scorecard = cached[1]
+            return
+        try:
+            scorecard = await score_team_comps(
+                draft,
+                self.ddragon,
+                self.opgg,
+                profile=profile,
+                fetch_live_matchups=fetch_live_matchups,
+            )
+            self._comp_score_cache = (key, scorecard)
+            draft.comp_scorecard = scorecard
+        except Exception as exc:
+            logger.debug("Comp scorecard calculation skipped: %s", exc)
+            draft.comp_scorecard = None
+
     async def _handle_lcu_update(self, draft: DraftState, auto_push: bool) -> None:
         """Handle live updates from the League Client watcher without ever blocking future polls."""
         ls = getattr(self.lcu_watcher, "local_summoner", None)
@@ -1745,6 +1783,10 @@ class AppStateContainer:
             self.latest_recommendation = None
             await self.ws_manager.broadcast("recommendation_cleared", {"reason": "LiveChampSelect"})
 
+        if entering_champ_select:
+            await self._attach_comp_scorecard(draft)
+        else:
+            draft.comp_scorecard = None
         self.current_draft = draft
         if entering_champ_select:
             self._record_champ_select_context(draft)
@@ -1869,6 +1911,7 @@ class AppStateContainer:
     ) -> None:
         had_bg = bool(self._bg_llm_task and not self._bg_llm_task.done())
         self._cancel_background_llm()
+        await self._attach_comp_scorecard(draft)
         self.current_draft = draft
         if draft.game_mode == "aram_mayhem":
             self._record_champ_select_context(draft)
@@ -1980,6 +2023,10 @@ class RiotSyncRequest(BaseModel):
 
 class ProviderOrderRequest(BaseModel):
     provider_order: list[str] = Field(min_length=1)
+
+
+class ProviderResetRequest(BaseModel):
+    provider_id: str | None = None
 
 
 class BoardSlotEditRequest(BaseModel):
@@ -2131,6 +2178,8 @@ def create_app(
 
     @app.get("/api/bootstrap")
     async def bootstrap() -> dict[str, Any]:
+        if should_score_comp(state.current_draft) and state.current_draft.comp_scorecard is None:
+            await state._attach_comp_scorecard(state.current_draft)
         statuses = await state.router.get_provider_statuses()
         return {
             "app": APP_NAME,
@@ -2178,6 +2227,12 @@ def create_app(
                 prev_gemini.soft_token_budget,
             )
             if prev_gemini
+            else None
+        )
+        prev_agy = state.config.llm.providers.get("antigravity_cli")
+        prev_agy_sig = (
+            (prev_agy.model, prev_agy.soft_token_budget, prev_agy.enabled)
+            if prev_agy
             else None
         )
 
@@ -2281,6 +2336,14 @@ def create_app(
             state.router.reset_exhaustion("antigravity_sdk")
         elif "GEMINI_RELAY_PASSCODE" in saved_secrets or new_gemini_sig != prev_gemini_sig:
             state.router.reset_exhaustion("gemini_api")
+        new_agy = state.config.llm.providers.get("antigravity_cli")
+        new_agy_sig = (
+            (new_agy.model, new_agy.soft_token_budget, new_agy.enabled)
+            if new_agy
+            else None
+        )
+        if new_agy_sig != prev_agy_sig:
+            state.router.clear_provider_blocks("antigravity_cli")
         new_openai = state.config.llm.providers.get("openai_compatible")
         new_openai_sig = (new_openai.base_url, new_openai.model) if new_openai else ("", "")
         if saved_secrets.get("OPENAI_API_KEY") or new_openai_sig != prev_openai_sig:
@@ -2349,8 +2412,9 @@ def create_app(
         }
 
     @app.post("/api/providers/reset")
-    async def reset_providers() -> dict[str, Any]:
-        state.router.reset_exhaustion()
+    async def reset_providers(req: ProviderResetRequest | None = None) -> dict[str, Any]:
+        target_id = req.provider_id.strip() if (req and req.provider_id and req.provider_id.strip()) else None
+        state.router.reset_exhaustion(target_id)
         statuses = await state.router.get_provider_statuses()
         await state.ws_manager.broadcast(
             "provider_status", [s.model_dump(mode="json") for s in statuses]
@@ -2431,6 +2495,9 @@ def create_app(
         await state.ws_manager.broadcast_model("player_profile", profile)
         state._on_profile_changed(old_profile, profile)
         state._schedule_ai_playstyle_refinement()
+        if should_score_comp(state.current_draft):
+            await state._attach_comp_scorecard(state.current_draft)
+            await state.ws_manager.broadcast_model("draft_state", state.current_draft)
         return profile.model_dump(mode="json")
 
     @app.get("/api/player/playstyle")
@@ -2459,6 +2526,32 @@ def create_app(
     @app.get("/api/draft/state")
     async def get_draft_state() -> dict[str, Any]:
         return state.current_draft.model_dump(mode="json")
+
+    @app.get("/api/draft/comp-score")
+    async def get_comp_score() -> dict[str, Any]:
+        """Return post-ban/pick 5v5 Team Comp Scorecard (computes on demand when picks exist)."""
+        draft = state.current_draft
+        if draft.game_mode != "draft":
+            return {"comp_scorecard": None}
+        my_locked = sum(1 for s in draft.my_team if s.champion_name)
+        enemy_locked = sum(1 for s in draft.their_team if s.champion_name)
+        if my_locked < 1 or enemy_locked < 1:
+            return {"comp_scorecard": None}
+        if draft.comp_scorecard is not None and should_score_comp(draft):
+            await state._attach_comp_scorecard(draft)
+            return {
+                "comp_scorecard": draft.comp_scorecard.model_dump(mode="json")
+                if draft.comp_scorecard
+                else None
+            }
+        scorecard = await score_team_comps(
+            draft,
+            state.ddragon,
+            state.opgg,
+            profile=state.current_profile,
+            fetch_live_matchups=True,
+        )
+        return {"comp_scorecard": scorecard.model_dump(mode="json")}
 
     @app.post("/api/draft/live")
     async def return_to_live_sync() -> dict[str, Any]:

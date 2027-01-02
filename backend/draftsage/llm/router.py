@@ -198,6 +198,17 @@ class LLMRouter:
             self.config.llm.simulate_antigravity_exhausted = False
         self._response_cache.clear()
 
+    def clear_provider_blocks(self, provider_id: str) -> None:
+        """Clear cooldowns/warnings/budget-event dedup for a provider without zeroing session tokens."""
+        self._exhausted_until.pop(provider_id, None)
+        self._exhausted_reason.pop(provider_id, None)
+        self._unavailable_until.pop(provider_id, None)
+        self._unavailable_reason.pop(provider_id, None)
+        self._emitted_budget_events = {
+            k for k in self._emitted_budget_events if k[0] != provider_id
+        }
+        self._response_cache.clear()
+
     def _record_usage(self, provider_id: str, model: str, usage: TokenUsage) -> None:
         """Record remote call tokens and estimated USD into memory and persistent SQLite."""
         in_tok = max(0, int(usage.input_tokens or 0))

@@ -20,6 +20,7 @@ interface SettingsDrawerProps {
   onSyncRiot: (gameName: string, tagLine: string, platform: string, role: RoleName) => Promise<PlayerProfile | void>;
   onCheckUpdates: () => Promise<void>;
   onInstallUpdate: () => Promise<void>;
+  onResetProviders?: (providerId?: string) => Promise<void>;
   onOpenCompliance?: () => void;
 }
 
@@ -74,6 +75,30 @@ function isSafeBaseUrl(url: string): boolean {
   const low = trimmed.toLowerCase();
   if (low.startsWith("https://") && trimmed.length > 8 && trimmed[8] !== "/") return true;
   return /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(trimmed);
+}
+
+function formatAgyUsageLine(
+  health?: ProviderHealth
+): { text: string; warn: boolean; canReset: boolean } | null {
+  if (!health) return null;
+  const used = health.session_tokens_used ?? 0;
+  const cap = health.soft_token_budget ?? 0;
+  const blockReason = (health.budget_blocked_reason || "").trim();
+  const isExhausted = health.status === "exhausted";
+  if (used <= 0 && !blockReason && !isExhausted) return null;
+
+  const summary =
+    cap > 0
+      ? `Antigravity ${used.toLocaleString()}/${cap.toLocaleString()} tok`
+      : `Antigravity ${used.toLocaleString()} tok (unlimited)`;
+  if (blockReason) {
+    return { text: `${summary} — ${blockReason}`, warn: true, canReset: true };
+  }
+  if (isExhausted) {
+    const r = (health.reason || "Token limit active.").trim();
+    return { text: `${summary} — ${r}`, warn: true, canReset: true };
+  }
+  return { text: summary, warn: false, canReset: used > 0 };
 }
 
 function formatGeminiUsageLine(health?: ProviderHealth): { text: string; warn: boolean } | null {
@@ -151,9 +176,16 @@ export function SettingsDrawer({
   onSyncRiot,
   onCheckUpdates,
   onInstallUpdate,
+  onResetProviders,
   onOpenCompliance,
 }: SettingsDrawerProps) {
+  const agyConfig = config.llm.providers.antigravity_cli;
   const geminiCfg = config.llm.providers.gemini_api;
+  const healthById = Object.fromEntries(providers.map((p) => [p.provider_id, p]));
+  const agyHealth = healthById.antigravity_cli;
+  const geminiHealth = healthById.gemini_api;
+
+  const initialAgyBudget = agyConfig?.soft_token_budget ?? 500000;
   const initialDailyReqCap = geminiCfg?.daily_request_cap ?? 0;
   const initialMonthlyUsdCap = geminiCfg?.monthly_usd_cap ?? 0;
   const initialGeminiBaseUrl = geminiCfg?.base_url || "";
@@ -163,12 +195,14 @@ export function SettingsDrawer({
       (geminiCfg?.daily_token_cap ?? 0) > 0 ||
       (geminiCfg?.monthly_request_cap ?? 0) > 0 ||
       (geminiCfg?.monthly_token_cap ?? 0) > 0 ||
-      initialGeminiBaseUrl.trim()
+      initialGeminiBaseUrl.trim() ||
+      agyHealth?.status === "exhausted"
   );
 
   const [agyModel, setAgyModel] = useState(
-    config.llm.providers.antigravity_cli?.model || "gemini-helium-low"
+    agyConfig?.model || "gemini-helium-low"
   );
+  const [agyTokenLimitInput, setAgyTokenLimitInput] = useState(String(initialAgyBudget));
   const [geminiModel, setGeminiModel] = useState(geminiCfg?.model || "gemini-helium");
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [limitsOpen, setLimitsOpen] = useState(hasConfiguredLimitsOrRelay);
@@ -196,23 +230,22 @@ export function SettingsDrawer({
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [saving, setSaving] = useState(false);
   const [clearingKey, setClearingKey] = useState<string>("");
+  const [resettingAgy, setResettingAgy] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [feedback, setFeedback] = useState<string>("");
   const [feedbackTone, setFeedbackTone] = useState<"success" | "error">("success");
 
-  const healthById = Object.fromEntries(providers.map((p) => [p.provider_id, p]));
-  const geminiHealth = healthById.gemini_api;
   const activeHealth =
     providers.find((p) => p.status === "active") ||
     providers.find((p) => p.provider_id === "antigravity_cli" && p.status === "ready") ||
     providers.find((p) => p.provider_id === "gemini_api" && p.status === "ready") ||
+    (agyHealth && agyHealth.status === "exhausted" ? agyHealth : undefined) ||
     (geminiHealth && geminiHealth.status === "exhausted" ? geminiHealth : undefined) ||
     providers.find((p) => p.status === "ready") ||
     healthById.statistical_fallback;
+  const agyUsageLine = formatAgyUsageLine(agyHealth);
   const geminiUsageLine = formatGeminiUsageLine(geminiHealth);
 
-  const agyConfig = config.llm.providers.antigravity_cli;
-  const agyHealth = healthById.antigravity_cli;
   const showAgyModel = Boolean(
     agyConfig &&
       (agyHealth?.status === "ready" ||
@@ -260,6 +293,22 @@ export function SettingsDrawer({
     }
   };
 
+  const handleResetAgy = async () => {
+    if (!onResetProviders) return;
+    setResettingAgy(true);
+    setFeedback("");
+    try {
+      await onResetProviders("antigravity_cli");
+      setFeedbackTone("success");
+      setFeedback("Antigravity session tokens reset.");
+    } catch (err) {
+      setFeedbackTone("error");
+      setFeedback(err instanceof Error ? err.message : "Failed to reset Antigravity session.");
+    } finally {
+      setResettingAgy(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setFeedback("");
@@ -274,6 +323,11 @@ export function SettingsDrawer({
           "Gemini Relay URL must start with https://, http://127.0.0.1, or http://localhost."
         );
       }
+
+      const rawAgyLimit = agyTokenLimitInput.trim();
+      const parsedAgyLimit = rawAgyLimit ? Number.parseInt(rawAgyLimit, 10) : 0;
+      const nextAgyBudget =
+        Number.isFinite(parsedAgyLimit) && parsedAgyLimit > 0 ? parsedAgyLimit : 0;
 
       let nextDailyReqCap = initialDailyReqCap;
       let nextMonthlyUsdCap = initialMonthlyUsdCap;
@@ -300,10 +354,17 @@ export function SettingsDrawer({
 
       const nextProviders: Record<string, Partial<AppConfig["llm"]["providers"][string]>> = {};
       if (config.llm.providers.antigravity_cli) {
+        const agyPatch: Partial<AppConfig["llm"]["providers"][string]> = {};
         const nextAgyModel =
           agyModel || config.llm.providers.antigravity_cli.model || "gemini-helium-low";
         if (nextAgyModel !== config.llm.providers.antigravity_cli.model) {
-          nextProviders.antigravity_cli = { model: nextAgyModel };
+          agyPatch.model = nextAgyModel;
+        }
+        if (nextAgyBudget !== initialAgyBudget) {
+          agyPatch.soft_token_budget = nextAgyBudget;
+        }
+        if (Object.keys(agyPatch).length > 0) {
+          nextProviders.antigravity_cli = agyPatch;
         }
       }
       if (geminiCfg) {
@@ -355,6 +416,7 @@ export function SettingsDrawer({
       setGeminiApiKey("");
       setRelayPasscode("");
       setGeminiBaseUrl(trimmedBaseUrl);
+      setAgyTokenLimitInput(String(nextAgyBudget));
       setFeedbackTone("success");
       setFeedback(Object.keys(secrets).length > 0 ? "Settings and API keys saved." : "Settings saved.");
     } catch (err) {
@@ -460,6 +522,28 @@ export function SettingsDrawer({
                 </span>
               )}
             </div>
+            {agyUsageLine && (
+              <div
+                id="antigravity-usage-status-line"
+                className={`settings-usage-line${
+                  agyUsageLine.warn ? " settings-usage-line--warn" : ""
+                }`}
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+              >
+                <span>{agyUsageLine.text}</span>
+                {agyUsageLine.canReset && onResetProviders && (
+                  <button
+                    id="reset-antigravity-tokens-btn"
+                    type="button"
+                    className="secret-clear-btn"
+                    disabled={resettingAgy}
+                    onClick={() => void handleResetAgy()}
+                  >
+                    {resettingAgy ? "Resetting..." : "Reset"}
+                  </button>
+                )}
+              </div>
+            )}
             {geminiUsageLine && (
               <div
                 id="gemini-usage-status-line"
@@ -546,6 +630,35 @@ export function SettingsDrawer({
             >
               <summary className="settings-disclosure-summary">Limits &amp; Relay</summary>
               <div className="settings-disclosure-body">
+                {agyConfig && (
+                  <div className="field">
+                    <div className="secret-field-label">
+                      <label htmlFor="antigravity-soft-token-budget">
+                        Antigravity Token Limit (0 = unlimited)
+                      </label>
+                      {agyTokenLimitInput.trim() !== "0" && (
+                        <button
+                          id="antigravity-unlimited-btn"
+                          type="button"
+                          className="secret-clear-btn"
+                          onClick={() => setAgyTokenLimitInput("0")}
+                        >
+                          Unlimited
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id="antigravity-soft-token-budget"
+                      type="number"
+                      min={0}
+                      step={25000}
+                      value={agyTokenLimitInput}
+                      onChange={(e) => setAgyTokenLimitInput(e.target.value)}
+                      placeholder="0 = unlimited"
+                    />
+                  </div>
+                )}
+
                 <div className="field">
                   <label htmlFor="gemini-budget-preset">Budget Guard</label>
                   <select
@@ -762,7 +875,7 @@ export function SettingsDrawer({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12.5, color: "var(--text-primary)" }}>Updates</span>
-                <span className="meta-pill">v{updateStatus?.current_version || "0.5.18"}</span>
+                <span className="meta-pill">v{updateStatus?.current_version || "0.5.19"}</span>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button

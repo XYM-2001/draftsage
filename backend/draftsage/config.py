@@ -206,11 +206,11 @@ class ProviderConfig(BaseModel):
 
 
 def default_providers() -> dict[str, ProviderConfig]:
-    raw_agy_budget = os.getenv("DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET", "150000").strip()
+    raw_agy_budget = os.getenv("DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET", "500000").strip()
     try:
-        agy_budget = max(0, int(raw_agy_budget)) if raw_agy_budget else 150000
+        agy_budget = max(0, int(raw_agy_budget)) if raw_agy_budget else 500000
     except ValueError:
-        agy_budget = 150000
+        agy_budget = 500000
     raw_gemini_base_url = os.getenv("DRAFTSAGE_GEMINI_BASE_URL", "").strip()
     gemini_base_url = raw_gemini_base_url if is_safe_provider_base_url(raw_gemini_base_url) else ""
     return {
@@ -386,6 +386,15 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         parsed = [p.strip() for p in order.split(",") if p.strip()]
         if parsed:
             cfg.llm.provider_order = parsed
+    agy_cfg = cfg.llm.providers.get("antigravity_cli")
+    if agy_cfg is not None:
+        if os.getenv("DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET"):
+            agy_cfg.soft_token_budget = max(
+                0,
+                _safe_env_int(
+                    "DRAFTSAGE_ANTIGRAVITY_SOFT_TOKEN_BUDGET", agy_cfg.soft_token_budget
+                ),
+            )
     gemini_cfg = cfg.llm.providers.get("gemini_api")
     if gemini_cfg is not None:
         if os.getenv("DRAFTSAGE_GEMINI_BASE_URL") is not None:

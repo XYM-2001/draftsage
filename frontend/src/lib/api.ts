@@ -181,6 +181,13 @@ export const api = {
       timeoutMs: 20_000,
     }),
 
+  resetProviders: (provider_id?: string) =>
+    request<{ providers: ProviderHealth[] }>("/api/providers/reset", {
+      method: "POST",
+      body: JSON.stringify(provider_id ? { provider_id } : {}),
+      timeoutMs: 10_000,
+    }),
+
   syncPlayer: (payload: PlayerSyncRequest) =>
     request<PlayerProfile>("/api/player/sync", {
       method: "POST",

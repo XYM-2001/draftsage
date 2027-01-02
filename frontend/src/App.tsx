@@ -33,6 +33,7 @@ import {
 const ChampionPickerModal = lazy(() =>
   import("./components/ChampionPickerModal").then((m) => ({ default: m.ChampionPickerModal }))
 );
+import { CompScoreCard } from "./components/CompScoreCard";
 const ComplianceModal = lazy(() =>
   import("./components/ComplianceModal").then((m) => ({ default: m.ComplianceModal }))
 );
@@ -224,6 +225,14 @@ function formatGameflowStatus(phase: string | undefined, lcuConnected: boolean):
 
 function sameDraftSnapshot(prev: DraftState | null, next: DraftState): boolean {
   if (!prev) return false;
+  const pScore = prev.comp_scorecard;
+  const nScore = next.comp_scorecard;
+  const sameScore =
+    (!pScore && !nScore) ||
+    (Boolean(pScore && nScore) &&
+      pScore?.my_team.score === nScore?.my_team.score &&
+      pScore?.enemy_team.score === nScore?.enemy_team.score &&
+      pScore?.personal_delta === nScore?.personal_delta);
   return (
     prev.draft_fingerprint === next.draft_fingerprint &&
     prev.time_left_ms === next.time_left_ms &&
@@ -234,7 +243,8 @@ function sameDraftSnapshot(prev: DraftState | null, next: DraftState): boolean {
     prev.local_role === next.local_role &&
     prev.phase === next.phase &&
     prev.source === next.source &&
-    prev.game_mode === next.game_mode
+    prev.game_mode === next.game_mode &&
+    sameScore
   );
 }
 
@@ -1624,6 +1634,12 @@ export default function App() {
     }
   };
 
+  const handleResetProviders = async (providerId?: string) => {
+    const res = await api.resetProviders(providerId);
+    setProviders(res.providers);
+    pushToast("Provider session limits reset", "success");
+  };
+
   const handleSyncRiot = async (gameName: string, tagLine: string, platform: string, role: RoleName) => {
     const synced = await api.syncPlayer({
       game_name: gameName,
@@ -2436,6 +2452,7 @@ export default function App() {
                 slots={draft.my_team}
                 bans={draft.my_bans}
                 comp={draft.team_comp}
+                compScore={draft.comp_scorecard?.my_team}
                 isAram={isAramMode}
                 anonymized={draft.anonymized}
                 editable={isPracticeActive}
@@ -2832,6 +2849,14 @@ export default function App() {
                       </span>
                     </div>
                   ) : recommendation ? (
+                    <>
+                    {draft?.comp_scorecard && (
+                      <CompScoreCard
+                        scorecard={draft.comp_scorecard}
+                        mySide={draft.my_side}
+                        compact
+                      />
+                    )}
                     <div className={`rec-list ${aiFlashActive ? "rec-list--ai-flash" : ""}`}>
                       {recommendations.map((rec, idx) => {
                         const isBan = recommendation.turn_type === "ban";
@@ -3130,6 +3155,9 @@ export default function App() {
                         );
                       })}
                     </div>
+                    </>
+                  ) : draft?.comp_scorecard ? (
+                    <CompScoreCard scorecard={draft.comp_scorecard} mySide={draft.my_side} />
                   ) : (
                     <div className="empty-state" style={{ display: "grid", gap: 10, justifyItems: "center" }}>
                       <p style={{ margin: 0 }}>
@@ -3171,6 +3199,7 @@ export default function App() {
                 slots={draft.their_team}
                 bans={draft.their_bans}
                 comp={draft.enemy_comp}
+                compScore={draft.comp_scorecard?.enemy_team}
                 isEnemyComp={true}
                 isAram={isAramMode}
                 anonymized={draft.anonymized}
@@ -3262,6 +3291,7 @@ export default function App() {
             onSyncRiot={handleSyncRiot}
             onCheckUpdates={handleCheckUpdates}
             onInstallUpdate={handleInstallUpdate}
+            onResetProviders={handleResetProviders}
             onOpenCompliance={() => {
               setSettingsOpen(false);
               void openCompliance();

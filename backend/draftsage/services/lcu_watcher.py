@@ -137,6 +137,31 @@ class TeamCompSummary(BaseModel):
     gap_summary: str = "Early draft — balanced composition options open."
 
 
+class TeamCompScore(BaseModel):
+    score: int = 70
+    grade: str = "B"
+    win_rate_score: int = 70
+    matchup_score: int = 70
+    synergy_score: int = 70
+    structure_score: int = 70
+    avg_meta_wr: float = 50.0
+    archetype: str = ""
+    highlights: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class CompScorecard(BaseModel):
+    my_team: TeamCompScore
+    enemy_team: TeamCompScore
+    edge_score: int = 0
+    verdict: str = "Even Draft"
+    personal_delta: float = 0.0
+    personal_champion: str = ""
+    personal_note: str = ""
+    key_matchup_note: str = ""
+    generated_at: float = 0.0
+
+
 class DraftState(BaseModel):
     source: Literal["lcu", "simulator", "idle"] = "idle"
     lcu_connected: bool = False
@@ -163,6 +188,7 @@ class DraftState(BaseModel):
     rerolls_remaining: int = 0
     team_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
     enemy_comp: TeamCompSummary = Field(default_factory=TeamCompSummary)
+    comp_scorecard: CompScorecard | None = None
     anonymized: bool = True
     draft_fingerprint: str = ""
     scenario_name: str = ""

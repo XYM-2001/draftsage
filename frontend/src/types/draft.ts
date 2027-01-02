@@ -72,6 +72,31 @@ export interface TeamCompSummary {
   gap_summary: string;
 }
 
+export interface TeamCompScore {
+  score: number;
+  grade: string;
+  win_rate_score: number;
+  matchup_score: number;
+  synergy_score: number;
+  structure_score: number;
+  avg_meta_wr: number;
+  archetype: string;
+  highlights: string[];
+  warnings: string[];
+}
+
+export interface CompScorecard {
+  my_team: TeamCompScore;
+  enemy_team: TeamCompScore;
+  edge_score: number;
+  verdict: string;
+  personal_delta: number;
+  personal_champion: string;
+  personal_note: string;
+  key_matchup_note: string;
+  generated_at: number;
+}
+
 export interface DraftState {
   source: "lcu" | "simulator" | "idle";
   lcu_connected: boolean;
@@ -98,6 +123,7 @@ export interface DraftState {
   rerolls_remaining?: number;
   team_comp: TeamCompSummary;
   enemy_comp: TeamCompSummary;
+  comp_scorecard?: CompScorecard | null;
   anonymized: boolean;
   draft_fingerprint: string;
   scenario_name: string;

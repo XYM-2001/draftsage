@@ -1,6 +1,12 @@
 import { AlertTriangle, ShieldCheck } from "lucide-react";
 import { memo } from "react";
-import type { BanEntry, DraftSlot, EnemySlotInference, TeamCompSummary } from "../types/draft";
+import type {
+  BanEntry,
+  DraftSlot,
+  EnemySlotInference,
+  TeamCompScore,
+  TeamCompSummary,
+} from "../types/draft";
 import { ChampionPortrait } from "./ChampionPortrait";
 
 interface TeamRailProps {
@@ -9,6 +15,7 @@ interface TeamRailProps {
   slots: DraftSlot[];
   bans: BanEntry[];
   comp?: TeamCompSummary;
+  compScore?: TeamCompScore;
   isEnemyComp?: boolean;
   isAram?: boolean;
   anonymized: boolean;
@@ -34,6 +41,7 @@ export const TeamRail = memo(function TeamRail({
   slots,
   bans,
   comp,
+  compScore,
   isEnemyComp = false,
   isAram = false,
   anonymized,
@@ -51,11 +59,22 @@ export const TeamRail = memo(function TeamRail({
     <section className="panel" aria-label={title}>
       <div className="panel-header">
         <h2 className={`panel-title panel-title--${side}`}>{title}</h2>
-        {canEdit && (
-          <span className="role-tag role-tag--edit" title="Practice mode: click any slot or ban to edit">
-            Edit
-          </span>
-        )}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          {!isAram && compScore && (
+            <span
+              className={`comp-score-pill comp-score-pill--${compScore.grade.toLowerCase()}`}
+              title={`Win Rate ${compScore.win_rate_score} (${compScore.avg_meta_wr.toFixed(1)}%) · Counters ${compScore.matchup_score} · Synergy ${compScore.synergy_score} · Balance ${compScore.structure_score}`}
+            >
+              <strong className="mono">{compScore.score}</strong>
+              <span>{compScore.grade}</span>
+            </span>
+          )}
+          {canEdit && (
+            <span className="role-tag role-tag--edit" title="Practice mode: click any slot or ban to edit">
+              Edit
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Ban Row (Summoner's Rift Draft only — ARAM / ARAM: Mayhem has no bans) */}

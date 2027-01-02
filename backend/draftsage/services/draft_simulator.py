@@ -127,6 +127,31 @@ class DraftSimulator:
                     ]
                 ],
             },
+            # Step 3: Finalization — All 10 Picks Locked -> 5v5 Team Comp Score!
+            {
+                "label": "Finalization — All Picks Locked (5v5 Comp Score)",
+                "localPlayerCellId": 2,
+                "timer": {"phase": "FINALIZATION", "adjustedTimeLeftInPhase": 40000},
+                "bans": {
+                    "myTeamBans": [c("Darius"), c("Nautilus"), c("Yasuo"), c("Kha'Zix"), c("Draven")],
+                    "theirTeamBans": [c("Vi"), c("Caitlyn"), c("Zed"), c("Poppy"), c("Lulu")],
+                },
+                "myTeam": [
+                    {"cellId": 0, "assignedPosition": "top", "championId": c("Ornn"), "summonerName": "SecretTopMain"},
+                    {"cellId": 1, "assignedPosition": "jungle", "championId": c("Jarvan IV"), "summonerName": "SecretJgMain"},
+                    {"cellId": 2, "assignedPosition": "middle", "championId": c("Ahri"), "summonerName": "You"},
+                    {"cellId": 3, "assignedPosition": "bottom", "championId": c("Kai'Sa"), "summonerName": "SecretBotMain"},
+                    {"cellId": 4, "assignedPosition": "utility", "championId": c("Rakan"), "summonerName": "SecretSupMain"},
+                ],
+                "theirTeam": [
+                    {"cellId": 5, "assignedPosition": "top", "championId": c("Aatrox"), "summonerName": "EnemyTop"},
+                    {"cellId": 6, "assignedPosition": "jungle", "championId": c("Lee Sin"), "summonerName": "EnemyJg"},
+                    {"cellId": 7, "assignedPosition": "middle", "championId": c("Sylas"), "summonerName": "EnemyMid"},
+                    {"cellId": 8, "assignedPosition": "bottom", "championId": c("Jinx"), "summonerName": "EnemyBot"},
+                    {"cellId": 9, "assignedPosition": "utility", "championId": c("Thresh"), "summonerName": "EnemySup"},
+                ],
+                "actions": [],
+            },
         )
 
         # Scenario 2: Top Lane Counter-Pick vs Enemy Jax & Viego
